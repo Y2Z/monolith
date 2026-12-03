@@ -226,6 +226,8 @@ struct Claim {
     url: Option<Url>,
     /// Where it was said to be, if that's different from where it's turned out to be
     original_url: Option<Url>,
+    /// Credentials for HTTP authentication, given along with the target or learned from redirects
+    credentials: Credentials,
     /// What it is, as who: the same page can be something else for someone who's logged in
     identity: Option<String>,
     path: String,
@@ -481,13 +483,18 @@ fn main() {
         // they link to are called
         let mut claims: Vec<Claim> = vec![];
         for target in &targets {
-            let (title, url, original_url) = match target.as_str() {
-                "-" => (None, None, None),
+            let (title, url, original_url, credentials) = match target.as_str() {
+                "-" => (None, None, None, Credentials::default()),
                 _ => match probe_target(new_session(), target) {
                     Ok(probed) => {
                         let original_url =
                             parse_target(target).ok().filter(|url| *url != probed.url);
-                        (probed.title, Some(probed.url), original_url)
+                        (
+                            probed.title,
+                            Some(probed.url),
+                            original_url,
+                            probed.credentials,
+                        )
                     }
                     Err(error) => {
                         report(target, &error);
@@ -496,10 +503,6 @@ fn main() {
                     }
                 },
             };
-            let mut credentials = Credentials::default();
-            if let Ok(original_url) = parse_target(target) {
-                credentials.take_from(&original_url);
-            }
             let identity = url.as_ref().map(|url| credentials.cache_key(url));
             // Same document given twice (or redirected to) gets saved once
             if identity.is_some() && claims.iter().any(|claim| claim.identity == identity) {
@@ -518,6 +521,7 @@ fn main() {
                     target: target.clone(),
                     url,
                     original_url,
+                    credentials,
                     identity,
                     path,
                 }),
@@ -540,9 +544,7 @@ fn main() {
         for claim in &claims {
             let mut session = new_session();
             // It gets saved from where it has turned out to be, as whoever it was asked for as
-            if let Ok(original_url) = parse_target(&claim.target) {
-                session.take_credentials(&original_url);
-            }
+            session.add_credentials(&claim.credentials);
             session.link_files(Path::new(&claim.path), &files);
             let path = claim.path.clone();
             session.set_destination(Box::new(move |_| {

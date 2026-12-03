@@ -454,6 +454,11 @@ impl Session {
         self.credentials.take_from(url)
     }
 
+    /// Adds credentials from another store, keeping newer ones for the same origin.
+    pub fn add_credentials(&mut self, credentials: &Credentials) {
+        self.credentials.extend_from(credentials);
+    }
+
     /// Makes links to other documents lead to files they get saved in: given the file this
     /// document gets saved in, and files of other documents by their URLs.
     pub fn link_files(&mut self, own_file: &Path, files: &[(Url, PathBuf)]) {
@@ -700,7 +705,7 @@ impl Session {
         }
 
         let cache = self.cache.as_ref().unwrap();
-        let entries = net::prefetch_assets(
+        let (entries, learned) = net::prefetch_assets_with_credentials(
             net::Requester {
                 client: &self.client,
                 cookies: self.cookies.as_deref(),
@@ -714,6 +719,9 @@ impl Session {
             self.prefetch_progress.as_deref(),
             |key| cache.contains_key(key),
         );
+        if !learned.is_empty() {
+            self.credentials.extend_from(&learned);
+        }
 
         for entry in entries {
             if let Some(cache) = self.cache.as_mut() {
@@ -942,8 +950,9 @@ impl Session {
             }
 
             let mut exchanges: Vec<Exchange> = vec![];
+            let mut learned = Credentials::default();
             let is_recording = self.is_recording();
-            let result = net::fetch_cors_asset(
+            let result = net::fetch_cors_asset_with_credentials(
                 &net::Requester {
                     client: &self.client,
                     cookies: self.cookies.as_deref(),
@@ -954,6 +963,7 @@ impl Session {
                 parent_url,
                 url,
                 is_recording.then_some(&mut exchanges),
+                &mut learned,
             );
             for exchange in exchanges {
                 self.record_exchange(exchange);
@@ -961,6 +971,9 @@ impl Session {
             let Some(((data, response_url, media_type, charset), policy)) = result? else {
                 return Ok(None);
             };
+            if !learned.is_empty() {
+                self.credentials.extend_from(&learned);
+            }
             if let Some(policy) = &policy {
                 self.received_policies.insert(
                     clean_url(without_credentials(&response_url)).to_string(),

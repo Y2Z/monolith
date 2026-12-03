@@ -336,4 +336,97 @@ mod passing {
         assert!(!saved.contains("user@"));
         assert_eq!(site.requests(), vec![("/style.css".to_string(), true)]);
     }
+
+    #[test]
+    fn redirect_with_credentials_authenticates_page_and_assets() {
+        let site_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let site_origin = format!("http://{}", site_listener.local_addr().unwrap());
+        let logged_in_target = format!(
+            "{}/page",
+            site_origin.replacen("http://", "http://user:secret@", 1)
+        );
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_origin = format!("http://{}", redirect_listener.local_addr().unwrap());
+
+        thread::spawn(move || {
+            for mut stream in redirect_listener.incoming().map_while(Result::ok) {
+                let mut received = vec![];
+                let mut buffer = [0; 4096];
+                while !received.windows(4).any(|part| part == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(size) => received.extend_from_slice(&buffer[..size]),
+                    }
+                }
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {}\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n",
+                        logged_in_target
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        thread::spawn(move || {
+            for mut stream in site_listener.incoming().map_while(Result::ok) {
+                let mut received = vec![];
+                let mut buffer = [0; 4096];
+                while !received.windows(4).any(|part| part == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(size) => received.extend_from_slice(&buffer[..size]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&received);
+                let path = head.split(' ').nth(1).unwrap_or("");
+                let is_logged_in = head.lines().any(|line| {
+                    line.to_ascii_lowercase().starts_with("authorization:")
+                        && line.ends_with(AUTHORIZATION)
+                });
+
+                if !is_logged_in {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\n\
+                          WWW-Authenticate: Basic realm=\"Restricted\"\r\n\
+                          Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+
+                let (media_type, body) = match path {
+                    "/page" => (
+                        "text/html",
+                        "<title>Redirected</title>\
+                         <link rel=\"stylesheet\" href=\"/style.css\">\
+                         <script src=\"/script.js\"></script>",
+                    ),
+                    "/style.css" => ("text/css", "body{color:purple}"),
+                    "/script.js" => ("application/javascript", "window.ok=2;"),
+                    _ => ("text/plain", ""),
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        media_type,
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let saved = tempfile::tempdir().unwrap();
+        save(saved.path(), &[&format!("{}/go", redirect_origin)]);
+
+        let page = read(saved.path(), "Redirected.html");
+        assert!(page.contains("body{color:purple}"));
+        assert!(page.contains("window.ok=2;"));
+        assert!(!page.contains("secret"));
+        assert!(!page.contains("user@"));
+    }
 }

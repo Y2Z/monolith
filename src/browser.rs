@@ -1873,11 +1873,15 @@ impl<'a> Connection<'a> {
                 }
             }
             Some("network.authRequired") if message["params"]["isBlocked"] == true => {
+                let is_server = message["params"]["response"]["status"].as_u64() == Some(401);
                 let url = message["params"]["request"]["url"].as_str().unwrap_or("");
+                let redirect_count = message["params"]["redirectCount"].as_u64().unwrap_or(0);
+                let attempt_key = format!("{}|{}", request, redirect_count);
                 let response = match Url::parse(url)
                     .ok()
+                    .filter(|_| is_server)
                     .and_then(|url| self.credentials.of(&url))
-                    .filter(|_| self.authenticated_requests.insert(request.to_string()))
+                    .filter(|_| self.authenticated_requests.insert(attempt_key))
                 {
                     Some((user, password)) => json!({
                         "action": "provideCredentials",
@@ -2008,11 +2012,12 @@ impl Connection<'_> {
                     .filter(|url| !url.is_empty())
                     .or_else(|| params["authChallenge"]["origin"].as_str())
                     .unwrap_or("");
+                let attempt_key = format!("{}|{}", key, url);
                 let auth_response = match Url::parse(url)
                     .ok()
                     .filter(|_| is_server)
                     .and_then(|url| self.credentials.of(&url))
-                    .filter(|_| self.authenticated_requests.insert(key.clone()))
+                    .filter(|_| self.authenticated_requests.insert(attempt_key))
                 {
                     Some((user, password)) => json!({
                         "response": "ProvideCredentials",

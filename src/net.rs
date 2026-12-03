@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Mutex, RwLock};
 
 use chrono::Utc;
 use cssparser::{ParseError, Parser, Token};
@@ -86,7 +86,8 @@ struct Fetched {
 struct Ctx<'a> {
     client: &'a Client,
     cookies: Option<&'a [Cookie]>,
-    credentials: &'a Credentials,
+    credentials: RwLock<Credentials>,
+    learned_credentials: Mutex<Credentials>,
     options: &'a MonolithOptions,
     progress: Option<&'a PrefetchProgress>,
     /// Whether what's requested depends on origins of documents (see cors.rs)
@@ -143,6 +144,13 @@ impl Credentials {
     /// Whether any credentials have been kept.
     pub fn is_empty(&self) -> bool {
         self.by_origin.is_empty()
+    }
+
+    /// Adds credentials from another store, keeping newer ones for the same origin.
+    pub fn extend_from(&mut self, other: &Credentials) {
+        for (origin, credentials) in &other.by_origin {
+            self.by_origin.insert(origin.clone(), credentials.clone());
+        }
     }
 
     /// User name and password to authenticate with, for given URL.
@@ -302,7 +310,7 @@ pub fn fetch_remote_asset(
         cors: None,
     };
 
-    match fetch(&requester, options, parent_url, url, exchanges)? {
+    match fetch(&requester, options, parent_url, url, exchanges, None)? {
         Outcome::Asset(data, url, media_type, charset, policy) => {
             Ok(((data, url, media_type, charset), policy))
         }
@@ -320,7 +328,31 @@ pub fn fetch_cors_asset(
     url: &Url,
     exchanges: Option<&mut Vec<Exchange>>,
 ) -> Result<Option<(Asset, Option<String>)>, reqwest::Error> {
-    match fetch(requester, options, parent_url, url, exchanges)? {
+    match fetch(requester, options, parent_url, url, exchanges, None)? {
+        Outcome::Asset(data, url, media_type, charset, policy) => {
+            Ok(Some(((data, url, media_type, charset), policy)))
+        }
+        Outcome::Blocked => Ok(None),
+    }
+}
+
+/// Same as fetch_cors_asset(), also recording any credentials learned from the URL or redirects.
+pub(crate) fn fetch_cors_asset_with_credentials(
+    requester: &Requester,
+    options: &MonolithOptions,
+    parent_url: &Url,
+    url: &Url,
+    exchanges: Option<&mut Vec<Exchange>>,
+    learned_credentials: &mut Credentials,
+) -> Result<Option<(Asset, Option<String>)>, reqwest::Error> {
+    match fetch(
+        requester,
+        options,
+        parent_url,
+        url,
+        exchanges,
+        Some(learned_credentials),
+    )? {
         Outcome::Asset(data, url, media_type, charset, policy) => {
             Ok(Some(((data, url, media_type, charset), policy)))
         }
@@ -359,12 +391,24 @@ enum Outcome {
     Blocked,
 }
 
+fn take_credentials(
+    credentials: &mut Credentials,
+    learned: Option<&mut Credentials>,
+    url: &Url,
+) -> Url {
+    if let Some(learned) = learned {
+        learned.take_from(url);
+    }
+    credentials.take_from(url)
+}
+
 fn fetch(
     requester: &Requester,
     options: &MonolithOptions,
     parent_url: &Url,
     url: &Url,
     mut exchanges: Option<&mut Vec<Exchange>>,
+    mut learned_credentials: Option<&mut Credentials>,
 ) -> Result<Outcome, reqwest::Error> {
     let Requester {
         client,
@@ -374,7 +418,7 @@ fn fetch(
     } = *requester;
     // Credentials that come with the URL itself are for that URL's origin
     let mut credentials = credentials.clone();
-    let url: &Url = &credentials.take_from(url);
+    let url: &Url = &take_credentials(&mut credentials, learned_credentials.as_deref_mut(), url);
     let parent_url: &Url = &without_credentials(parent_url);
     let cache_key: String = clean_url(url.clone()).as_str().to_string();
 
@@ -450,7 +494,8 @@ fn fetch(
 
             return Err(client.get("").send().unwrap_err());
         }
-        current_url = credentials.take_from(&next_url);
+        current_url =
+            take_credentials(&mut credentials, learned_credentials.as_deref_mut(), &next_url);
     };
 
     let exchange: Option<Exchange> = exchanges
@@ -555,6 +600,27 @@ pub fn prefetch_assets(
     progress: Option<&PrefetchProgress>,
     is_cached: impl Fn(&str) -> bool,
 ) -> Vec<CacheEntry> {
+    prefetch_assets_with_credentials(
+        requester,
+        options,
+        document_url,
+        document,
+        origin,
+        progress,
+        is_cached,
+    )
+    .0
+}
+
+pub(crate) fn prefetch_assets_with_credentials(
+    requester: Requester,
+    options: &MonolithOptions,
+    document_url: &Url,
+    document: &Handle,
+    origin: Option<&PageOrigin>,
+    progress: Option<&PrefetchProgress>,
+    is_cached: impl Fn(&str) -> bool,
+) -> (Vec<CacheEntry>, Credentials) {
     let mut jobs: Vec<Job> = vec![];
     collect_html(document, "", document_url, options, origin, &mut jobs);
     for job in &mut jobs {
@@ -568,7 +634,7 @@ pub fn prefetch_assets(
     } = requester;
     jobs.retain(|job| !is_cached(&credentials.cache_key(&job.url)));
     if jobs.is_empty() {
-        return vec![];
+        return (vec![], Credentials::default());
     }
 
     let pool = match ThreadPoolBuilder::new()
@@ -576,7 +642,8 @@ pub fn prefetch_assets(
         .build()
     {
         Ok(pool) => pool,
-        Err(_) => return vec![], // Not fatal: the walk will just fetch everything itself
+        // Not fatal: the walk will just fetch everything itself
+        Err(_) => return (vec![], Credentials::default()),
     };
 
     let (tx, rx) = mpsc::channel();
@@ -585,7 +652,8 @@ pub fn prefetch_assets(
     let ctx = Ctx {
         client,
         cookies,
-        credentials,
+        credentials: RwLock::new(credentials.clone()),
+        learned_credentials: Mutex::new(Credentials::default()),
         options,
         progress,
         checks_origins: origin.is_some(),
@@ -600,8 +668,16 @@ pub fn prefetch_assets(
     });
 
     // Drop the sender so the receiver knows when all workers are done
-    drop(ctx.results_tx);
+    let Ctx {
+        credentials,
+        learned_credentials,
+        results_tx,
+        ..
+    } = ctx;
+    drop(results_tx);
 
+    let credentials = credentials.into_inner().unwrap();
+    let learned = learned_credentials.into_inner().unwrap();
     let mut entries: Vec<CacheEntry> = vec![];
     for fetched in rx {
         let final_key = credentials.cache_key(&fetched.final_url);
@@ -634,11 +710,11 @@ pub fn prefetch_assets(
         });
     }
 
-    entries
+    (entries, learned)
 }
 
 fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
-    let request_key = ctx.credentials.cache_key(&job.url);
+    let request_key = ctx.credentials.read().unwrap().cache_key(&job.url);
     if !ctx.seen.lock().unwrap().insert(request_key.clone()) {
         return; // Already fetched or in flight
     }
@@ -646,22 +722,38 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
 
     s.spawn(move |s| {
         let mut exchanges: Vec<Exchange> = vec![];
+        let mut learned = Credentials::default();
         let is_recording = ctx.options.output_format.is_warc();
-        let ((data, final_url, media_type, charset), policy) = match fetch_remote_asset(
-            ctx.client,
-            ctx.cookies,
-            ctx.credentials,
+        let snapshot = ctx.credentials.read().unwrap().clone();
+        let requester = Requester {
+            client: ctx.client,
+            cookies: ctx.cookies,
+            credentials: &snapshot,
+            cors: None,
+        };
+        let ((data, final_url, media_type, charset), policy) = match fetch(
+            &requester,
             ctx.options,
             &job.parent_url,
             &job.url,
             is_recording.then_some(&mut exchanges),
+            Some(&mut learned),
         ) {
-            Ok(result) => result,
-            Err(_) => {
+            Ok(Outcome::Asset(data, url, media_type, charset, policy)) => {
+                ((data, url, media_type, charset), policy)
+            }
+            Ok(Outcome::Blocked) | Err(_) => {
                 ctx.count_job_done();
                 return; // The walk will retry and report the error as usual
             }
         };
+        if !learned.is_empty() {
+            ctx.credentials.write().unwrap().extend_from(&learned);
+            ctx.learned_credentials
+                .lock()
+                .unwrap()
+                .extend_from(&learned);
+        }
 
         // Discover nested assets while we're still on a worker thread
         let mut more_jobs: Vec<Job> = vec![];
