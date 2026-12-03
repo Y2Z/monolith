@@ -494,8 +494,11 @@ fn fetch(
 
             return Err(client.get("").send().unwrap_err());
         }
-        current_url =
-            take_credentials(&mut credentials, learned_credentials.as_deref_mut(), &next_url);
+        current_url = take_credentials(
+            &mut credentials,
+            learned_credentials.as_deref_mut(),
+            &next_url,
+        );
     };
 
     let exchange: Option<Exchange> = exchanges
