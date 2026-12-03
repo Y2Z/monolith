@@ -728,9 +728,8 @@ pub fn create_monolithic_document(mut session: Session, target: String) -> Monol
         }
     }
 
-    let target_with_credentials = parse_target(&target)?;
     // Credentials go along with requests from now on, and never into what gets saved
-    let mut target_url = session.take_credentials(&target_with_credentials);
+    let mut target_url = session.take_credentials(&parse_target(&target)?);
 
     if session.uses_archives() {
         // Everything comes from archives, nothing from anywhere else
@@ -747,8 +746,7 @@ pub fn create_monolithic_document(mut session: Session, target: String) -> Monol
 
     #[cfg(feature = "browser")]
     if session.options.browser {
-        // Browsers deal with credentials on their own
-        let page = render_page(target_with_credentials.as_str(), &session)
+        let page = render_page(target_url.as_str(), &session)
             .map_err(|error| MonolithError::new(&error))?;
 
         if is_captured_document(&page) || session.is_recording() {
@@ -898,8 +896,7 @@ pub struct ProbedTarget {
 /// way it gets done depends on the session, browsers get used only if it says so. What gets
 /// retrieved stays in the session's cache, saving it afterwards doesn't have to retrieve it again.
 pub fn probe_target(mut session: Session, target: &str) -> Result<ProbedTarget, MonolithError> {
-    let target_with_credentials = parse_target(target)?;
-    let target_url = session.take_credentials(&target_with_credentials);
+    let target_url = session.take_credentials(&parse_target(target)?);
 
     if session.uses_archives() {
         let archive = archive_with(&session, &target_url)?;
@@ -913,12 +910,14 @@ pub fn probe_target(mut session: Session, target: &str) -> Result<ProbedTarget, 
 
     #[cfg(feature = "browser")]
     if session.options.browser {
-        let page = render_page(target_with_credentials.as_str(), &session)
+        let page = render_page(target_url.as_str(), &session)
             .map_err(|error| MonolithError::new(&error))?;
 
         return Ok(ProbedTarget {
             title: Some(page.title).filter(|title| !title.trim().is_empty()),
-            url: Url::parse(&page.url).unwrap_or(target_url),
+            url: Url::parse(&page.url)
+                .map(|url| session.take_credentials(&url))
+                .unwrap_or(target_url),
         });
     }
 
