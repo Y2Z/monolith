@@ -28,6 +28,7 @@ use crate::html::{
 use crate::mhtml::{
     ArchivedAsset, MhtmlArchive, is_mhtml, parse_mhtml, percent_decode, write_mhtml_document,
 };
+use crate::net::Credentials;
 use crate::replay::{
     CapturedAsset, CapturedPage, create_replay_markup, exchanges_of, is_html, is_script,
     rewrite_scripts, rewrite_stylesheets,
@@ -890,6 +891,8 @@ pub struct ProbedTarget {
     pub title: Option<String>,
     /// Where it has ended up being, after redirects
     pub url: Url,
+    /// Credentials for HTTP authentication, given along with the target or learned from redirects
+    pub credentials: Credentials,
 }
 
 /// Finds out what a target is called and where it really is, without saving anything: the
@@ -905,6 +908,7 @@ pub fn probe_target(mut session: Session, target: &str) -> Result<ProbedTarget, 
         return Ok(ProbedTarget {
             title,
             url: url.unwrap_or(target_url),
+            credentials: session.credentials,
         });
     }
 
@@ -912,12 +916,14 @@ pub fn probe_target(mut session: Session, target: &str) -> Result<ProbedTarget, 
     if session.options.browser {
         let page = render_page(target_url.as_str(), &session)
             .map_err(|error| MonolithError::new(&error))?;
+        let url = Url::parse(&page.url)
+            .map(|url| session.take_credentials(&url))
+            .unwrap_or(target_url);
 
         return Ok(ProbedTarget {
             title: Some(page.title).filter(|title| !title.trim().is_empty()),
-            url: Url::parse(&page.url)
-                .map(|url| session.take_credentials(&url))
-                .unwrap_or(target_url),
+            url,
+            credentials: session.credentials,
         });
     }
 
@@ -931,7 +937,11 @@ pub fn probe_target(mut session: Session, target: &str) -> Result<ProbedTarget, 
         false => None,
     };
 
-    Ok(ProbedTarget { title, url })
+    Ok(ProbedTarget {
+        title,
+        url,
+        credentials: session.credentials,
+    })
 }
 
 /// Finds out what a document is called, for documents that have already been obtained:

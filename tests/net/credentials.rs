@@ -91,4 +91,24 @@ mod passing {
             "https://example.com/a"
         );
     }
+
+    #[test]
+    fn extend_from_merges_and_updates_origins() {
+        let mut first = Credentials::default();
+        first.take_from(&url("https://alice:old@example.com/"));
+        let mut second = Credentials::default();
+        second.take_from(&url("https://alice:new@example.com/"));
+        second.take_from(&url("https://bob:secret@other.example/"));
+
+        first.extend_from(&second);
+
+        assert_eq!(
+            first.of(&url("https://example.com/a")),
+            Some(&("alice".to_string(), Some("new".to_string())))
+        );
+        assert_eq!(
+            first.of(&url("https://other.example/b")),
+            Some(&("bob".to_string(), Some("secret".to_string())))
+        );
+    }
 }
