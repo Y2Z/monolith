@@ -183,33 +183,9 @@ impl Session {
             }))
             .danger_accept_invalid_certs(options.insecure)
             .default_headers(header_map)
-            .redirect({
-                // Stop redirects into blocked domains before the request is even made
-                let domains = options.domains.clone();
-                let whitelist_domains = options.whitelist_domains;
-                let is_recording = options.output_format.is_warc();
-                reqwest::redirect::Policy::custom(move |attempt| {
-                    let allowed = match (&domains, attempt.url().host_str()) {
-                        (Some(domains), Some(host)) => {
-                            domains
-                                .iter()
-                                .any(|d| domain_is_within_domain(host, d.trim()))
-                                == whitelist_domains
-                        }
-                        _ => true,
-                    };
-                    // Archives keep every redirect, they get followed by hand to be recorded
-                    if is_recording {
-                        attempt.stop()
-                    } else if !allowed {
-                        attempt.error("redirect target is blocked")
-                    } else if attempt.previous().len() >= 10 {
-                        attempt.error("too many redirects")
-                    } else {
-                        attempt.follow()
-                    }
-                })
-            })
+            // Redirects get followed by hand in net::fetch(), so that each hop gets its own
+            // credentials, cookies, CORS headers, domain check, and (for archives) record
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("Failed to initialize HTTP client");
 

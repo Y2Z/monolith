@@ -278,8 +278,9 @@ fn create_exchange(
 /// Performs the HTTP(S) request for an asset.
 /// It doesn't touch the cache or the Session, so prefetch workers can call it concurrently.
 ///
-/// Whatever gets exchanged ends up in exchanges, if given; the client has to be the one that
-/// doesn't follow redirects then, they get followed here, so that each one gets recorded.
+/// Whatever gets exchanged ends up in exchanges, if given; redirects get followed here (so the
+/// client shouldn't follow them on its own), for each hop to get its own credentials, cookies,
+/// CORS headers, and record.
 pub fn fetch_remote_asset(
     client: &Client,
     cookies: Option<&[Cookie]>,
@@ -416,20 +417,21 @@ fn fetch(
             .then(|| response.headers().get(LOCATION)?.to_str().ok())
             .flatten()
             .and_then(|location| current_url.join(location.trim()).ok());
-        let Some(exchanges) = exchanges.as_deref_mut() else {
-            break (response, sent_headers);
-        };
         let Some(next_url) = next_url.filter(|_| response.status() != StatusCode::NOT_MODIFIED)
         else {
             break (response, sent_headers);
         };
 
-        let mut exchange = create_exchange(options, &current_url, &sent_headers, &response);
-        exchange.body = response.bytes().map(|b| b.to_vec()).unwrap_or_default();
-        exchanges.push(exchange);
+        if let Some(exchanges) = exchanges.as_deref_mut() {
+            let mut exchange = create_exchange(options, &current_url, &sent_headers, &response);
+            exchange.body = response.bytes().map(|b| b.to_vec()).unwrap_or_default();
+            exchanges.push(exchange);
+        }
 
         redirects += 1;
-        let reason = if !is_domain_allowed(&next_url, options) {
+        let reason = if !matches!(next_url.scheme(), "http" | "https") {
+            Some("unsupported redirect target")
+        } else if !is_domain_allowed(&next_url, options) {
             Some("redirect target is blocked")
         } else if redirects > MAX_REDIRECTS {
             Some("too many redirects")
@@ -443,7 +445,7 @@ fn fetch(
 
             return Err(client.get("").send().unwrap_err());
         }
-        current_url = next_url;
+        current_url = credentials.take_from(&next_url);
     };
 
     let exchange: Option<Exchange> = exchanges
