@@ -140,6 +140,11 @@ impl Credentials {
         without_credentials(url)
     }
 
+    /// Whether any credentials have been kept.
+    pub fn is_empty(&self) -> bool {
+        self.by_origin.is_empty()
+    }
+
     /// User name and password to authenticate with, for given URL.
     pub fn of(&self, url: &Url) -> Option<&(String, Option<String>)> {
         self.by_origin.get(&Credentials::origin_of(url)?)

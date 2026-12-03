@@ -31,7 +31,7 @@ use url::Url;
 
 use crate::cookies::Cookie;
 use crate::core::{MonolithOptions, print_error_message, print_info_message};
-use crate::net::is_domain_allowed;
+use crate::net::{Credentials, is_domain_allowed};
 use crate::replay::{
     CapturedAsset, CapturedPage, HttpDetails, Redirect, set_content_type, with_utf8_charset,
 };
@@ -328,7 +328,7 @@ fn visit_page(
     let mut deadline = Instant::now() + timeout;
 
     let connection = browser.connection()?;
-    connection.start_session(session.cookies.as_deref(), deadline)?;
+    connection.start_session(session.cookies.as_deref(), &session.credentials, deadline)?;
     let context = connection.open_page(url, deadline)?;
     connection.wait_for_network_to_settle(deadline);
 
@@ -1089,8 +1089,10 @@ impl Browser<'_> {
 
 /// WebDriver BiDi session.
 struct Connection<'a> {
+    authenticated_requests: HashSet<String>,
     captured_responses: HashMap<String, CapturedResponse>,
     color_scheme: Option<ColorScheme>,
+    credentials: Credentials,
     is_devtools: bool,
     /// Pages get to run nothing
     is_js_disabled: bool,
@@ -1131,8 +1133,10 @@ impl<'a> Connection<'a> {
             .map_err(|_| "could not connect to the browser".to_string())?;
 
         Ok(Connection {
+            authenticated_requests: HashSet::new(),
             captured_responses: HashMap::new(),
             color_scheme,
+            credentials: Credentials::default(),
             is_devtools,
             is_js_disabled,
             is_page_loaded: false,
@@ -1152,8 +1156,10 @@ impl<'a> Connection<'a> {
     fn start_session(
         &mut self,
         cookies: Option<&[Cookie]>,
+        credentials: &Credentials,
         deadline: Instant,
     ) -> Result<(), String> {
+        self.credentials = credentials.clone();
         if self.is_devtools {
             return self.start_devtools_session(cookies, deadline);
         }
@@ -1163,15 +1169,15 @@ impl<'a> Connection<'a> {
             json!({"capabilities": {"alwaysMatch": {"acceptInsecureCerts": self.options.insecure}}}),
             deadline,
         )?;
-        self.command(
-            "session.subscribe",
-            json!({"events": [
-                "network.beforeRequestSent",
-                "network.fetchError",
-                "network.responseCompleted",
-            ]}),
-            deadline,
-        )?;
+        let mut events = vec![
+            "network.beforeRequestSent",
+            "network.fetchError",
+            "network.responseCompleted",
+        ];
+        if !self.credentials.is_empty() {
+            events.push("network.authRequired");
+        }
+        self.command("session.subscribe", json!({"events": events}), deadline)?;
         for cookie in cookies
             .unwrap_or_default()
             .iter()
@@ -1191,12 +1197,15 @@ impl<'a> Connection<'a> {
             })?;
         }
         // Has to work, the alternative is contacting what the user has asked not to be contacted
+        let mut phases: Vec<&str> = vec![];
         if self.is_filtering_requests() {
-            self.command(
-                "network.addIntercept",
-                json!({"phases": ["beforeRequestSent"]}),
-                deadline,
-            )?;
+            phases.push("beforeRequestSent");
+        }
+        if !self.credentials.is_empty() {
+            phases.push("authRequired");
+        }
+        if !phases.is_empty() {
+            self.command("network.addIntercept", json!({"phases": phases}), deadline)?;
         }
         // Older browsers can't do it, assets simply get retrieved by Monolith in that case
         let _ = self.command(
@@ -1213,6 +1222,14 @@ impl<'a> Connection<'a> {
             || self.options.remove_fonts
             || self.options.remove_images
             || self.options.remove_styles
+    }
+
+    fn fetch_enable_params(&self) -> Option<Value> {
+        if self.is_filtering_requests() || !self.credentials.is_empty() {
+            Some(json!({"handleAuthRequests": !self.credentials.is_empty()}))
+        } else {
+            None
+        }
     }
 
     fn start_devtools_session(
@@ -1260,8 +1277,8 @@ impl<'a> Connection<'a> {
             deadline,
         )?;
         // Has to work, the alternative is contacting what the user has asked not to be contacted
-        if self.is_filtering_requests() {
-            self.command("Fetch.enable", json!({}), deadline)?;
+        if let Some(params) = self.fetch_enable_params() {
+            self.command("Fetch.enable", params, deadline)?;
         }
         // Same here, the alternative is running what the user has asked not to be run
         if self.is_js_disabled {
@@ -1855,6 +1872,26 @@ impl<'a> Connection<'a> {
                     response.urls.push(url.to_string());
                 }
             }
+            Some("network.authRequired") if message["params"]["isBlocked"] == true => {
+                let url = message["params"]["request"]["url"].as_str().unwrap_or("");
+                let response = match Url::parse(url)
+                    .ok()
+                    .and_then(|url| self.credentials.of(&url))
+                    .filter(|_| self.authenticated_requests.insert(request.to_string()))
+                {
+                    Some((user, password)) => json!({
+                        "action": "provideCredentials",
+                        "credentials": {
+                            "type": "password",
+                            "username": user,
+                            "password": password.as_deref().unwrap_or(""),
+                        },
+                        "request": request,
+                    }),
+                    None => json!({"action": "cancel", "request": request}),
+                };
+                let _ = self.send("network.continueWithAuth", response);
+            }
             Some("network.responseCompleted") => {
                 self.requests_in_flight.remove(request);
 
@@ -1916,8 +1953,8 @@ impl Connection<'_> {
                 let session = params["sessionId"].as_str().unwrap_or("").to_string();
                 let session = Some(session.as_str());
                 let _ = self.send_to(session, "Network.enable", network_buffers());
-                if self.is_filtering_requests() {
-                    let _ = self.send_to(session, "Fetch.enable", json!({}));
+                if let Some(params) = self.fetch_enable_params() {
+                    let _ = self.send_to(session, "Fetch.enable", params);
                 }
                 // Frames from other websites are pages of their own
                 if self.is_js_disabled
@@ -1963,6 +2000,35 @@ impl Connection<'_> {
                         self.log_error(url, "domain not allowed");
                     }
                 }
+            }
+            Some("Fetch.authRequired") => {
+                let is_server = params["authChallenge"]["source"].as_str() != Some("Proxy");
+                let url = params["request"]["url"]
+                    .as_str()
+                    .filter(|url| !url.is_empty())
+                    .or_else(|| params["authChallenge"]["origin"].as_str())
+                    .unwrap_or("");
+                let auth_response = match Url::parse(url)
+                    .ok()
+                    .filter(|_| is_server)
+                    .and_then(|url| self.credentials.of(&url))
+                    .filter(|_| self.authenticated_requests.insert(key.clone()))
+                {
+                    Some((user, password)) => json!({
+                        "response": "ProvideCredentials",
+                        "username": user,
+                        "password": password.as_deref().unwrap_or(""),
+                    }),
+                    None => json!({"response": "CancelAuth"}),
+                };
+                let _ = self.send_to(
+                    Some(session),
+                    "Fetch.continueWithAuth",
+                    json!({
+                        "requestId": params["requestId"],
+                        "authChallengeResponse": auth_response,
+                    }),
+                );
             }
             Some("Network.requestWillBeSent") => {
                 self.requests_in_flight.insert(key.clone());

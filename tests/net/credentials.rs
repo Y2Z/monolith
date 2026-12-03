@@ -18,9 +18,11 @@ mod passing {
     #[test]
     fn get_taken_out_of_urls() {
         let mut credentials = Credentials::default();
+        assert!(credentials.is_empty());
 
         let taken = credentials.take_from(&url("https://us%40er:p%3Ass@example.com/a#b"));
 
+        assert!(!credentials.is_empty());
         assert_eq!(taken.as_str(), "https://example.com/a#b");
         assert_eq!(
             credentials.of(&url("https://example.com/style.css")),
