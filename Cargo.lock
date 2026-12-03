@@ -2011,6 +2011,7 @@ dependencies = [
  "html5ever",
  "libc",
  "markup5ever_rcdom",
+ "pollster",
  "rayon",
  "redb",
  "reqwest",

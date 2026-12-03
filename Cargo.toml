@@ -51,6 +51,7 @@ flate2 = "=1.1.10" # Used for reading WARC archives
 html5ever = "=0.39.0" # Used for all things DOM
 markup5ever_rcdom = "=0.39.0" # Used for manipulating DOM
 sha2 = "=0.11.0" # Used for calculating checksums during integrity checks
+pollster = { version = "=0.4.0", optional = true } # Used for waiting on GUI file dialogs off the UI thread
 rayon = "=1.12.0" # Used for thread pooling
 redb = "=4.3.0" # Used for on-disk caching of remote assets
 rfd = { version = "=0.17.2", optional = true } # Used for GUI file dialogs
@@ -90,6 +91,7 @@ gui = [
     "ctrlc",
     "directories",
     "eframe",
+    "pollster",
     "rfd",
     "winresource",
 ] # Build a GUI executable that includes main() function
