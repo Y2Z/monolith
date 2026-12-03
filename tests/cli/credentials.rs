@@ -194,4 +194,124 @@ mod passing {
             assert!(!archive.contains("user@"), "{}", format);
         }
     }
+
+    #[test]
+    fn strict_basic_auth_resources_and_redirects_receive_credentials() {
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_origin = format!("http://{}", redirect_listener.local_addr().unwrap());
+        let redirect_auth = Arc::new(Mutex::new(vec![]));
+        let redirect_recorded = Arc::clone(&redirect_auth);
+
+        let site_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let site_origin = format!("http://{}", site_listener.local_addr().unwrap());
+        let site_redirect_target = format!("{}/redirected.css", site_origin);
+
+        thread::spawn(move || {
+            for mut stream in redirect_listener.incoming().map_while(Result::ok) {
+                let mut received = vec![];
+                let mut buffer = [0; 4096];
+                while !received.windows(4).any(|part| part == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(size) => received.extend_from_slice(&buffer[..size]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&received);
+                let has_auth = head
+                    .lines()
+                    .any(|line| line.to_ascii_lowercase().starts_with("authorization:"));
+                redirect_recorded.lock().unwrap().push(has_auth);
+
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {}\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n",
+                        site_redirect_target
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let redirect_css_url = format!("{}/bounce.css", redirect_origin);
+        thread::spawn(move || {
+            for mut stream in site_listener.incoming().map_while(Result::ok) {
+                let mut received = vec![];
+                let mut buffer = [0; 4096];
+                while !received.windows(4).any(|part| part == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(size) => received.extend_from_slice(&buffer[..size]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&received);
+                let path = head.split(' ').nth(1).unwrap_or("");
+                let is_logged_in = head.lines().any(|line| {
+                    line.to_ascii_lowercase().starts_with("authorization:")
+                        && line.ends_with(AUTHORIZATION)
+                });
+
+                if !is_logged_in {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\n\
+                          WWW-Authenticate: Basic realm=\"Restricted\"\r\n\
+                          Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+
+                let (media_type, body) = match path {
+                    "/" => (
+                        "text/html",
+                        format!(
+                            "<title>Protected</title>\
+                             <link rel=\"icon\" href=\"/favicon.svg\">\
+                             <link rel=\"stylesheet\" href=\"/styles/styles.css\">\
+                             <link rel=\"stylesheet\" href=\"{redirect_css_url}\">\
+                             <script src=\"/javascript/script.js\"></script>"
+                        ),
+                    ),
+                    "/favicon.svg" => (
+                        "image/svg+xml",
+                        "<svg><title>FAVICON-OK</title></svg>".to_string(),
+                    ),
+                    "/styles/styles.css" => ("text/css", "body{color:green}".to_string()),
+                    "/redirected.css" => ("text/css", "p{color:blue}".to_string()),
+                    "/javascript/script.js" => {
+                        ("application/javascript", "window.ok=1;".to_string())
+                    }
+                    _ => ("text/plain", String::new()),
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        media_type,
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let saved = tempfile::tempdir().unwrap();
+        let target = format!(
+            "{}/",
+            site_origin.replacen("http://", "http://user:secret@", 1)
+        );
+        save(saved.path(), &["-I", &target]);
+
+        let page = read(saved.path(), "Protected.html");
+        assert!(page.contains("body{color:green}"));
+        assert!(page.contains("p{color:blue}"));
+        assert!(page.contains("window.ok=1;"));
+        assert!(page.contains("FAVICON-OK"));
+        assert!(!page.contains("secret"));
+        assert!(!page.contains("user@"));
+        // Credentials must never be sent to the cross-origin redirector
+        let redirect_requests = redirect_auth.lock().unwrap();
+        assert!(!redirect_requests.is_empty());
+        assert!(redirect_requests.iter().all(|has_auth| !has_auth));
+    }
 }
