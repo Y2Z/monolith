@@ -362,6 +362,21 @@ fn create_monolithic_document_from_bytes(
         (input_data, input_encoding, input_target)
     };
 
+    // Credentials go along with requests from now on, and never into what gets saved
+    let input_target: Option<String> = input_target.map(|target| match Url::parse(&target) {
+        Ok(parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
+            session.take_credentials(&parsed).to_string()
+        }
+        _ => target,
+    });
+    if let Some(custom_base_url) = session.options.base_url.clone()
+        && !is_windows_drive_path(&custom_base_url)
+        && let Ok(parsed_url) = Url::parse(&custom_base_url)
+        && (!parsed_url.username().is_empty() || parsed_url.password().is_some())
+    {
+        session.options.base_url = Some(session.take_credentials(&parsed_url).to_string());
+    }
+
     // Archives need to know where the document came from
     if session.is_recording() {
         let usable = |url: &String| Url::parse(url).ok().filter(|url| url.scheme() != "data");
@@ -453,7 +468,19 @@ fn create_monolithic_document_from_bytes(
         // No custom base URL is specified; try to see if document has BASE element
         if get_base_url(&dom.document).is_some() {
             match base_url_allowed(&session, &dom, &base_url) {
-                Some(allowed_base_url) => base_url = allowed_base_url,
+                Some(allowed_base_url) => {
+                    if !allowed_base_url.username().is_empty()
+                        || allowed_base_url.password().is_some()
+                    {
+                        let cleaned = session.take_credentials(&allowed_base_url);
+                        for base in find_nodes(&dom.document, vec!["html", "head", "base"]) {
+                            set_node_attr(&base, "href", Some(cleaned.to_string()));
+                        }
+                        base_url = cleaned;
+                    } else {
+                        base_url = allowed_base_url;
+                    }
+                }
                 // Browsers ignore what policies don't allow
                 None => {
                     for base in find_nodes(&dom.document, vec!["html", "head", "base"]) {

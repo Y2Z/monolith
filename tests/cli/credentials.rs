@@ -314,4 +314,26 @@ mod passing {
         assert!(!redirect_requests.is_empty());
         assert!(redirect_requests.iter().all(|has_auth| !has_auth));
     }
+
+    #[test]
+    fn custom_base_url_credentials_apply_to_assets_without_leaking() {
+        let site = Site::new("");
+        let html = format!(
+            "<title>Base</title><link rel=\"stylesheet\" href=\"{}/style.css\">",
+            site.origin
+        );
+        let output = crate::cli::monolith()
+            .args(["-q", "-b", &site.logged_in("/"), "-"])
+            .write_stdin(html)
+            .output()
+            .unwrap();
+
+        assert!(output.status.success());
+        let saved = String::from_utf8(output.stdout).unwrap();
+        assert!(saved.contains("LOGGED-IN\"}"));
+        assert!(saved.contains(&format!("<base href=\"{}/\">", site.origin)));
+        assert!(!saved.contains("secret"));
+        assert!(!saved.contains("user@"));
+        assert_eq!(site.requests(), vec![("/style.css".to_string(), true)]);
+    }
 }
