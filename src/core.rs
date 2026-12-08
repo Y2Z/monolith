@@ -20,7 +20,7 @@ use crate::csp::{Destination, Policies, Request};
 use crate::har::{is_har, parse_har};
 use crate::html::{
     add_favicon, base_url_allowed, document_policies, enter_document, find_nodes, get_base_url,
-    get_charset, get_robots, get_title, has_favicon, hash_named_elements, html_to_dom,
+    get_charset, get_robots, get_title, has_favicon, hash_named_elements, html_to_dom, inject_html,
     inline_stylesheets, saved_policies, serialize_document, serialize_document_into, set_base_url,
     set_charset, set_content_security_policies, set_metadata, set_node_attr, set_robots,
     strip_elements, targets_element_anywhere, walk,
@@ -109,6 +109,33 @@ impl FromStr for MonolithOutputFormat {
     }
 }
 
+/// Where an injected HTML fragment gets placed in the saved document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HtmlInsertPosition {
+    /// At the end of HEAD
+    HeadEnd,
+    /// At the start of BODY
+    BodyStart,
+    /// At the end of BODY
+    BodyEnd,
+}
+
+/// An HTML fragment to inject into the saved document (parsed into DOM nodes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtmlInjection {
+    pub position: HtmlInsertPosition,
+    pub html: String,
+}
+
+impl HtmlInjection {
+    pub fn new(position: HtmlInsertPosition, html: impl Into<String>) -> Self {
+        HtmlInjection {
+            position,
+            html: html.into(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct MonolithOptions {
     pub base_url: Option<String>,
@@ -132,6 +159,8 @@ pub struct MonolithOptions {
     pub domains: Option<Vec<String>>,
     pub whitelist_domains: bool,
     pub encoding: Option<String>,
+    /// HTML fragments to inject into the saved document after assets are embedded
+    pub html_injections: Vec<HtmlInjection>,
     pub ignore_errors: bool,
     pub insecure: bool,
     pub isolate: bool,
@@ -663,6 +692,13 @@ fn create_monolithic_document_from_bytes(
             .and_then(|target| Url::parse(target).ok())
             .as_ref(),
     );
+
+    // Inject caller-provided HTML fragments after processing so filters and asset walks leave
+    // them untouched, and before CSP finalization so their styles/scripts stay allowed
+    if !session.options.html_injections.is_empty() {
+        let injections = session.options.html_injections.clone();
+        inject_html(&mut session, &dom, &injections);
+    }
 
     // Policies of the page, made to allow what it's been made of (see csp.rs), and what Monolith
     // keeps it from doing

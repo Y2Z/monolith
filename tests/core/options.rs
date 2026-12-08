@@ -16,6 +16,7 @@ mod passing {
         assert_eq!(options.base_url, None);
         assert!(!options.remove_styles);
         assert_eq!(options.encoding, None);
+        assert!(options.html_injections.is_empty());
         assert!(!options.remove_fonts);
         assert!(!options.remove_images);
         assert!(!options.isolate);
