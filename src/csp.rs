@@ -490,6 +490,13 @@ pub struct Saved {
     /// Hashes of event handlers and STYLE attributes there are
     pub script_attributes: BTreeSet<String>,
     pub style_attributes: BTreeSet<String>,
+    /// Hashes of caller-injected SCRIPT and STYLE elements (allowed even when page styles/scripts
+    /// are stripped)
+    pub injected_script_hashes: BTreeSet<String>,
+    pub injected_style_hashes: BTreeSet<String>,
+    /// Hashes of caller-injected event handlers and STYLE attributes
+    pub injected_script_attributes: BTreeSet<String>,
+    pub injected_style_attributes: BTreeSet<String>,
 }
 
 impl Saved {
@@ -532,10 +539,7 @@ impl Saved {
 
     /// Keeps the hash of code or styles that are in the saved document.
     pub fn add_inline(&mut self, inline: Inline, content: &str) {
-        let hash = format!(
-            "'sha256-{}'",
-            BASE64_STANDARD.encode(Sha256::digest(content.as_bytes()))
-        );
+        let hash = inline_hash(content);
         match inline {
             Inline::Script => self.script_hashes.insert(hash),
             Inline::Style => self.style_hashes.insert(hash),
@@ -543,6 +547,25 @@ impl Saved {
             Inline::StyleAttribute => self.style_attributes.insert(hash),
         };
     }
+
+    /// Keeps the hash of caller-injected code or styles, so restrictions on page styles/scripts
+    /// still let the injected markup work.
+    pub fn add_injected_inline(&mut self, inline: Inline, content: &str) {
+        let hash = inline_hash(content);
+        match inline {
+            Inline::Script => self.injected_script_hashes.insert(hash),
+            Inline::Style => self.injected_style_hashes.insert(hash),
+            Inline::ScriptAttribute => self.injected_script_attributes.insert(hash),
+            Inline::StyleAttribute => self.injected_style_attributes.insert(hash),
+        };
+    }
+}
+
+fn inline_hash(content: &str) -> String {
+    format!(
+        "'sha256-{}'",
+        BASE64_STANDARD.encode(Sha256::digest(content.as_bytes()))
+    )
 }
 
 fn has_keyword(sources: &[String], keyword: &str) -> bool {
@@ -968,8 +991,14 @@ pub struct Restrictions {
 impl Restrictions {
     /// The restrictions, as a policy of their own (for documents that have none).
     pub fn as_policy(&self) -> Option<Policy> {
+        self.as_policy_for(&Saved::default())
+    }
+
+    /// Same as as_policy(), accounting for caller-injected styles or scripts in given saved
+    /// document.
+    pub fn as_policy_for(&self, saved: &Saved) -> Option<Policy> {
         let mut policy = Policy { directives: vec![] };
-        self.apply(&mut policy, &Saved::default());
+        self.apply(&mut policy, saved);
         (!policy.directives.is_empty()).then_some(policy)
     }
 
@@ -1038,7 +1067,12 @@ impl Restrictions {
         if self.no_styles {
             policy.remove("style-src-elem");
             policy.remove("style-src-attr");
-            policy.set("style-src", &["'none'"]);
+            let sources = injected_inline_sources(
+                &saved.injected_style_hashes,
+                &saved.injected_style_attributes,
+            );
+            let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+            policy.set("style-src", &refs);
         }
         if self.no_fonts {
             policy.set("font-src", &["'none'"]);
@@ -1050,7 +1084,12 @@ impl Restrictions {
         if self.no_scripts {
             policy.remove("script-src-elem");
             policy.remove("script-src-attr");
-            policy.set("script-src", &["'none'"]);
+            let sources = injected_inline_sources(
+                &saved.injected_script_hashes,
+                &saved.injected_script_attributes,
+            );
+            let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+            policy.set("script-src", &refs);
         }
         if self.no_scripts || self.no_objects {
             policy.set("object-src", &["'none'"]);
@@ -1064,4 +1103,19 @@ impl Restrictions {
             policy.remove("base-uri");
         }
     }
+}
+
+fn injected_inline_sources(
+    hashes: &BTreeSet<String>,
+    attributes: &BTreeSet<String>,
+) -> Vec<String> {
+    if hashes.is_empty() && attributes.is_empty() {
+        return vec!["'none'".to_string()];
+    }
+    let mut sources: Vec<String> = hashes.iter().cloned().collect();
+    if !attributes.is_empty() {
+        sources.push("'unsafe-hashes'".to_string());
+        sources.extend(attributes.iter().cloned());
+    }
+    sources
 }

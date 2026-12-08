@@ -15,7 +15,8 @@ use std::io::{self, Write};
 use std::rc::Rc;
 
 use crate::core::{
-    MonolithOptions, MonolithOutputFormat, declared_encoding, parse_media_type, print_error_message,
+    HtmlInjection, HtmlInsertPosition, MonolithOptions, MonolithOutputFormat, declared_encoding,
+    parse_media_type, print_error_message,
 };
 use crate::cors::{PageOrigin, RequestMode};
 use crate::csp::{Destination, Inline, Policies, Policy, Request, Restrictions};
@@ -256,7 +257,7 @@ pub fn saved_policies(session: &Session) -> Vec<String> {
     let restrictions = restrictions(&session.options);
     match policies.first_mut() {
         Some(policy) => restrictions.apply(policy, &session.saved_content),
-        None => policies.extend(restrictions.as_policy()),
+        None => policies.extend(restrictions.as_policy_for(&session.saved_content)),
     }
     policies.iter().map(|policy| policy.serialize()).collect()
 }
@@ -716,14 +717,17 @@ fn is_noscript(node: &Handle) -> bool {
 /// Parses HTML as a fragment, as if it were the inner HTML of a `context` element.
 /// Resulting tree is always: Document -> <html> -> [parsed nodes]
 fn parse_fragment_dom(context: &QualName, html: StrTendril) -> RcDom {
-    parse_fragment(
+    let dom = parse_fragment(
         RcDom::default(),
         Default::default(),
         context.clone(),
         vec![],
         true,
     )
-    .one(html)
+    .one(html);
+    move_template_contents(&dom.document);
+
+    dom
 }
 
 /// Same as parse_fragment_dom(), but returns the parsed nodes detached from the throwaway DOM
@@ -733,6 +737,125 @@ fn parse_html_fragment(context: &QualName, html: StrTendril) -> Vec<Handle> {
     let root: Option<Handle> = fragment.document.children.borrow().first().cloned();
     root.map(|html_node| html_node.children.take())
         .unwrap_or_default()
+}
+
+/// Parses and inserts caller-provided HTML fragments into the document's HEAD or BODY,
+/// registering their inline styles, scripts, and data URLs with the document's CSP.
+pub fn inject_html(session: &mut Session, dom: &RcDom, injections: &[HtmlInjection]) {
+    let Some(html) = get_child_node_by_name(&dom.document, "html") else {
+        return;
+    };
+    let head = get_child_node_by_name(&html, "head");
+    let body = get_child_node_by_name(&html, "body");
+    let head_context = QualName::new(None, ns!(html), LocalName::from("head"));
+    let body_context = QualName::new(None, ns!(html), LocalName::from("body"));
+    let mut body_start_offset: usize = 0;
+
+    for injection in injections {
+        if injection.html.is_empty() {
+            continue;
+        }
+        let (target, context) = match injection.position {
+            HtmlInsertPosition::HeadEnd => (head.as_ref(), &head_context),
+            HtmlInsertPosition::BodyStart | HtmlInsertPosition::BodyEnd => {
+                (body.as_ref(), &body_context)
+            }
+        };
+        let Some(target) = target else {
+            continue;
+        };
+
+        let nodes = parse_html_fragment(context, StrTendril::from(injection.html.as_str()));
+        if nodes.is_empty() {
+            continue;
+        }
+        for node in &nodes {
+            node.parent.set(Some(Rc::downgrade(target)));
+            register_injected_csp(session, node);
+        }
+
+        match injection.position {
+            HtmlInsertPosition::HeadEnd | HtmlInsertPosition::BodyEnd => {
+                target.children.borrow_mut().extend(nodes);
+            }
+            HtmlInsertPosition::BodyStart => {
+                let inserted = nodes.len();
+                target
+                    .children
+                    .borrow_mut()
+                    .splice(body_start_offset..body_start_offset, nodes);
+                body_start_offset += inserted;
+            }
+        }
+    }
+}
+
+fn register_injected_csp(session: &mut Session, node: &Handle) {
+    if let NodeData::Element {
+        ref name,
+        ref attrs,
+        ..
+    } = node.data
+    {
+        match name.local.as_ref() {
+            "style" => {
+                name_by_nonce(session, node, Destination::Style);
+                let content = node_text_content(node);
+                if !content.trim().is_empty() {
+                    session
+                        .saved_content
+                        .add_injected_inline(Inline::Style, &content);
+                }
+            }
+            "script" => {
+                name_by_nonce(session, node, Destination::Script);
+                if get_node_attr(node, "src").is_none() {
+                    let content = node_text_content(node);
+                    if !content.trim().is_empty() {
+                        session
+                            .saved_content
+                            .add_injected_inline(Inline::Script, &content);
+                    }
+                }
+            }
+            "img" => {
+                let is_data = get_node_attr(node, "src")
+                    .is_some_and(|src| src.trim().to_ascii_lowercase().starts_with("data:"));
+                if is_data {
+                    session.saved_content.data.insert(Destination::Image);
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(style) = get_node_attr(node, "style") {
+            if session.names_elements {
+                session
+                    .saved_content
+                    .add_inline(Inline::StyleAttribute, &style);
+            }
+            session
+                .saved_content
+                .add_injected_inline(Inline::StyleAttribute, &style);
+        }
+
+        for attr in attrs.borrow().iter() {
+            if attr_is_event_handler(&attr.name.local) {
+                if session.names_elements {
+                    session
+                        .saved_content
+                        .add_inline(Inline::ScriptAttribute, &attr.value);
+                }
+                session
+                    .saved_content
+                    .add_injected_inline(Inline::ScriptAttribute, &attr.value);
+            }
+        }
+    }
+
+    for child in node.children.borrow().iter() {
+        register_injected_csp(session, child);
+    }
 }
 
 pub fn parse_link_type(link_attr_rel_value: &str) -> Vec<LinkType> {

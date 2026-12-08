@@ -4,6 +4,7 @@ mod create_output_file;
 mod declared_encoding;
 mod detect_media_type;
 mod format_output_path;
+mod html_injections;
 mod numbered_path;
 mod options;
 mod output_file_pattern;
