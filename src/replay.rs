@@ -90,6 +90,78 @@ pub struct ArchivedResponse {
     pub url: String,
 }
 
+/// JavaScript snippet that freezes a live document's runtime state (CSS-in-JS rules,
+/// adopted stylesheets, nonces, form values, and open shadow roots) and returns a JSON
+/// object with `{ contentType, html, adoptedStyleMarker, title, url }` suitable for
+/// building a [`CapturedPage`].
+pub const SNAPSHOT_SCRIPT: &str = r#"(() => {
+    const adoptedStyleMarker = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+        byte.toString(16).padStart(2, "0"),
+    ).join("");
+    const rules = (sheet) => {
+        try {
+            return Array.from(sheet.cssRules, (rule) => rule.cssText).join("\n");
+        } catch (error) {
+            return "";
+        }
+    };
+    const freeze = (root) => {
+        // CSS-in-JS libraries insert their rules directly, those never appear in the markup
+        for (const style of root.querySelectorAll("style")) {
+            if (style.sheet && !style.textContent.trim()) {
+                style.textContent = rules(style.sheet);
+                // What's been allowed in empty can't be checked again with what's in it now
+                style.setAttribute("data-monolith-adopted", adoptedStyleMarker);
+            }
+        }
+        for (const element of root.querySelectorAll("[nonce]")) {
+            if (element.nonce) {
+                element.setAttribute("nonce", element.nonce);
+            }
+        }
+        for (const sheet of root.adoptedStyleSheets || []) {
+            const style = document.createElement("style");
+            style.textContent = rules(sheet);
+            style.setAttribute("data-monolith-adopted", adoptedStyleMarker);
+            (root === document ? document.head : root).appendChild(style);
+        }
+        for (const input of root.querySelectorAll("input")) {
+            if (input.type === "checkbox" || input.type === "radio") {
+                input.toggleAttribute("checked", input.checked);
+            } else if (input.type !== "password" && input.type !== "file") {
+                input.setAttribute("value", input.value);
+            }
+        }
+        for (const textarea of root.querySelectorAll("textarea")) {
+            textarea.textContent = textarea.value;
+        }
+        for (const option of root.querySelectorAll("option")) {
+            option.toggleAttribute("selected", option.selected);
+        }
+        // Web components keep their contents out of the markup, this is what brings them back
+        for (const element of root.querySelectorAll("*")) {
+            if (element.shadowRoot) {
+                freeze(element.shadowRoot);
+                const template = document.createElement("template");
+                template.setAttribute("shadowrootmode", element.shadowRoot.mode);
+                template.innerHTML = element.shadowRoot.innerHTML;
+                element.prepend(template);
+            }
+        }
+    };
+    freeze(document);
+    const doctype = document.doctype
+        ? new XMLSerializer().serializeToString(document.doctype)
+        : "";
+    return JSON.stringify({
+        contentType: document.contentType,
+        html: doctype + document.documentElement.outerHTML,
+        adoptedStyleMarker,
+        title: document.title,
+        url: location.href,
+    });
+})()"#;
+
 const EMULATOR: &str = include_str!("../assets/scripts/replay.js");
 const LOCATION_REPLACEMENT: &str = "__monolithLocation";
 

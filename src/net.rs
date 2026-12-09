@@ -10,7 +10,8 @@ use markup5ever_rcdom::{Handle, NodeData};
 use rayon::{Scope, ThreadPoolBuilder};
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{
-    CONTENT_ENCODING, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER,
+    CONTENT_ENCODING, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, ORIGIN,
+    REFERER, USER_AGENT,
 };
 use reqwest::{StatusCode, Version};
 
@@ -28,6 +29,30 @@ use crate::html::{
 use crate::mhtml::percent_decode;
 use crate::session::{EventObserver, MAX_EXPANSION_DEPTH, MonolithEvent};
 use crate::url::{Url, clean_url, domain_is_within_domain, get_referer_url, resolve_url};
+
+/// Request passed to a custom [`Fetcher`].
+#[derive(Clone, Debug)]
+pub struct FetchRequest {
+    pub url: Url,
+    pub headers: Vec<(String, String)>,
+    pub basic_auth: Option<(String, Option<String>)>,
+}
+
+/// Response returned by a custom [`Fetcher`].
+#[derive(Clone, Debug)]
+pub struct FetchResponse {
+    /// Final URL of the response (usually `request.url` unless the fetcher followed redirects)
+    pub url: Url,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Pluggable HTTP(S) transport for environments that supply their own networking
+/// (such as mobile `URLSession` / `OkHttp` or a Safari Web Extension).
+pub trait Fetcher: Send + Sync {
+    fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, MonolithError>;
+}
 
 /// What Session should put into its cache.
 pub struct CacheEntry {
@@ -140,6 +165,7 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 /// Shared, read-only state handed to every worker.
 struct Ctx<'a> {
     client: &'a Client,
+    fetcher: Option<&'a dyn Fetcher>,
     cookies: Option<&'a [Cookie]>,
     credentials: RwLock<Credentials>,
     learned_credentials: Mutex<Credentials>,
@@ -320,12 +346,126 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
+fn header_map_from_pairs(pairs: &[(String, String)]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (name, value) in pairs {
+        if let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            map.append(header_name, header_value);
+        }
+    }
+    map
+}
+
+fn build_fetch_request_headers(
+    options: &MonolithOptions,
+    sent_headers: &HeaderMap,
+) -> Vec<(String, String)> {
+    let mut merged = HeaderMap::new();
+    if let Some(user_agent) = &options.user_agent
+        && let Ok(value) = HeaderValue::from_str(user_agent)
+    {
+        merged.insert(USER_AGENT, value);
+    }
+    for (name, value) in &options.headers {
+        if let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            merged.insert(header_name, header_value);
+        }
+    }
+    for (name, value) in sent_headers.iter() {
+        merged.insert(name.clone(), value.clone());
+    }
+    header_pairs(&merged)
+}
+
+enum RawResponse {
+    Reqwest(Response),
+    Custom {
+        url: Url,
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Vec<u8>,
+    },
+}
+
+impl RawResponse {
+    fn status(&self) -> StatusCode {
+        match self {
+            RawResponse::Reqwest(response) => response.status(),
+            RawResponse::Custom { status, .. } => *status,
+        }
+    }
+
+    fn url(&self) -> &Url {
+        match self {
+            RawResponse::Reqwest(response) => response.url(),
+            RawResponse::Custom { url, .. } => url,
+        }
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        match self {
+            RawResponse::Reqwest(response) => response.headers(),
+            RawResponse::Custom { headers, .. } => headers,
+        }
+    }
+
+    fn http_version(&self) -> &'static str {
+        match self {
+            RawResponse::Reqwest(response) => match response.version() {
+                Version::HTTP_09 => "HTTP/0.9",
+                Version::HTTP_10 => "HTTP/1.0",
+                Version::HTTP_2 => "HTTP/2",
+                Version::HTTP_3 => "HTTP/3",
+                _ => "HTTP/1.1",
+            },
+            RawResponse::Custom { .. } => "HTTP/1.1",
+        }
+    }
+
+    fn read_body(
+        self,
+        cache_key: &str,
+        options: &MonolithOptions,
+        cancel: Option<&AtomicBool>,
+        size_tracker: Option<&SizeTracker>,
+    ) -> Result<Vec<u8>, MonolithError> {
+        match self {
+            RawResponse::Reqwest(response) => {
+                read_response_body(response, cache_key, options, cancel, size_tracker)
+            }
+            RawResponse::Custom { body, .. } => {
+                if is_cancelled(cancel) {
+                    return Err(MonolithError::Cancelled);
+                }
+                if let Some(limit) = options.max_asset_size
+                    && body.len() as u64 > limit
+                {
+                    return Err(MonolithError::SizeLimitExceeded {
+                        url: cache_key.to_string(),
+                        limit,
+                    });
+                }
+                if let Some(tracker) = size_tracker {
+                    tracker.add_bytes(body.len() as u64, options.max_total_size, cache_key)?;
+                }
+                Ok(body)
+            }
+        }
+    }
+}
+
 /// What was sent and received, the way archives keep it.
 fn create_exchange(
     options: &MonolithOptions,
     url: &Url,
     sent_headers: &HeaderMap,
-    response: &Response,
+    response: &RawResponse,
 ) -> Exchange {
     let mut request_headers = vec![(
         "Host".to_string(),
@@ -334,19 +474,13 @@ fn create_exchange(
     if let Some(user_agent) = &options.user_agent {
         request_headers.push(("User-Agent".to_string(), user_agent.clone()));
     }
+    request_headers.extend(options.headers.iter().cloned());
     request_headers.push(("Accept".to_string(), "*/*".to_string()));
     request_headers.extend(header_pairs(sent_headers));
 
     Exchange {
         date: Utc::now(),
-        http_version: match response.version() {
-            Version::HTTP_09 => "HTTP/0.9",
-            Version::HTTP_10 => "HTTP/1.0",
-            Version::HTTP_2 => "HTTP/2",
-            Version::HTTP_3 => "HTTP/3",
-            _ => "HTTP/1.1",
-        }
-        .to_string(),
+        http_version: response.http_version().to_string(),
         method: "GET".to_string(),
         request_headers,
         response_headers: header_pairs(response.headers()),
@@ -539,6 +673,7 @@ fn fetch(
 ) -> Result<Outcome, MonolithError> {
     let Requester {
         client,
+        fetcher,
         cookies,
         credentials,
         cors,
@@ -609,27 +744,63 @@ fn fetch(
         {
             sent_headers.insert(ORIGIN, value);
         }
-        let mut request = client
-            .get(current_url.as_str())
-            .headers(sent_headers.clone());
-        if let Some((user, password)) = credentials.of(&current_url).filter(|_| sends_credentials) {
-            request = request.basic_auth(user, password.as_ref());
-        }
-        let response = match request.send() {
-            Ok(response) => response,
-            Err(error) => {
-                if !options.silent {
-                    print_error_message(&format!("{} ({})", cache_key, error));
-                }
-                emit(
-                    observer,
-                    MonolithEvent::Failed {
-                        url: cache_key.clone(),
-                        reason: error.to_string(),
-                    },
-                );
+        let basic_auth = credentials
+            .of(&current_url)
+            .filter(|_| sends_credentials)
+            .cloned();
+        let response = if let Some(fetcher) = fetcher {
+            let fetch_request = FetchRequest {
+                url: current_url.clone(),
+                headers: build_fetch_request_headers(options, &sent_headers),
+                basic_auth,
+            };
+            match fetcher.fetch(&fetch_request) {
+                Ok(response) => RawResponse::Custom {
+                    url: response.url,
+                    status: StatusCode::from_u16(response.status)
+                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    headers: header_map_from_pairs(&response.headers),
+                    body: response.body,
+                },
+                Err(MonolithError::Cancelled) => return Err(MonolithError::Cancelled),
+                Err(error) => {
+                    if !options.silent {
+                        print_error_message(&format!("{} ({})", cache_key, error));
+                    }
+                    emit(
+                        observer,
+                        MonolithEvent::Failed {
+                            url: cache_key,
+                            reason: error.to_string(),
+                        },
+                    );
 
-                return Err(MonolithError::Network(format!("{} ({})", cache_key, error)));
+                    return Err(error);
+                }
+            }
+        } else {
+            let mut request = client
+                .get(current_url.as_str())
+                .headers(sent_headers.clone());
+            if let Some((user, password)) = basic_auth {
+                request = request.basic_auth(user, password);
+            }
+            match request.send() {
+                Ok(response) => RawResponse::Reqwest(response),
+                Err(error) => {
+                    if !options.silent {
+                        print_error_message(&format!("{} ({})", cache_key, error));
+                    }
+                    emit(
+                        observer,
+                        MonolithEvent::Failed {
+                            url: cache_key.clone(),
+                            reason: error.to_string(),
+                        },
+                    );
+
+                    return Err(MonolithError::Network(format!("{} ({})", cache_key, error)));
+                }
             }
         };
 
@@ -646,9 +817,9 @@ fn fetch(
 
         if let Some(exchanges) = exchanges.as_deref_mut() {
             let mut exchange = create_exchange(options, &current_url, &sent_headers, &response);
-            exchange.body =
-                read_response_body(response, &cache_key, options, cancel, size_tracker)
-                    .unwrap_or_default();
+            exchange.body = response
+                .read_body(&cache_key, options, cancel, size_tracker)
+                .unwrap_or_default();
             exchanges.push(exchange);
         }
 
@@ -706,9 +877,9 @@ fn fetch(
 
         // Archives keep what went wrong too
         if let (Some(exchanges), Some(mut exchange)) = (exchanges, exchange) {
-            exchange.body =
-                read_response_body(response, &cache_key, options, cancel, size_tracker)
-                    .unwrap_or_default();
+            exchange.body = response
+                .read_body(&cache_key, options, cancel, size_tracker)
+                .unwrap_or_default();
             exchanges.push(exchange);
         }
 
@@ -719,6 +890,24 @@ fn fetch(
     }
 
     let response_url: Url = response.url().clone();
+
+    if response_url != current_url && !is_domain_allowed(&response_url, options) {
+        if !options.silent {
+            print_error_message(&format!("{} (redirect target is blocked)", cache_key));
+        }
+        emit(
+            observer,
+            MonolithEvent::Failed {
+                url: cache_key.clone(),
+                reason: "redirect target is blocked".to_string(),
+            },
+        );
+
+        return Err(MonolithError::Blocked(format!(
+            "{} (redirect target is blocked)",
+            cache_key
+        )));
+    }
 
     if let Some(cors) = cors
         && !cors.allows(&response_url, response.headers())
@@ -736,9 +925,9 @@ fn fetch(
 
         // Archives keep what has been received, even if the page didn't get to use it
         if let (Some(exchanges), Some(mut exchange)) = (exchanges, exchange) {
-            exchange.body =
-                read_response_body(response, &cache_key, options, cancel, size_tracker)
-                    .unwrap_or_default();
+            exchange.body = response
+                .read_body(&cache_key, options, cancel, size_tracker)
+                .unwrap_or_default();
             exchanges.push(exchange);
         }
 
@@ -758,13 +947,7 @@ fn fetch(
     let policy: Option<String> = content_security_policy(response.headers());
 
     // Convert response into a byte array, what broke off partway is no use
-    let data: Vec<u8> = match read_response_body(
-        response,
-        &cache_key,
-        options,
-        cancel,
-        size_tracker,
-    ) {
+    let data: Vec<u8> = match response.read_body(&cache_key, options, cancel, size_tracker) {
         Ok(data) => data,
         Err(MonolithError::Cancelled) => return Err(MonolithError::Cancelled),
         Err(error) => {
@@ -823,6 +1006,7 @@ fn fetch(
 #[derive(Clone, Copy)]
 pub struct Requester<'a> {
     pub client: &'a Client,
+    pub(crate) fetcher: Option<&'a dyn Fetcher>,
     pub cookies: Option<&'a [Cookie]>,
     pub credentials: &'a Credentials,
     /// For requests made in CORS mode
@@ -840,6 +1024,7 @@ impl<'a> Requester<'a> {
     ) -> Self {
         Requester {
             client,
+            fetcher: None,
             cookies,
             credentials,
             cors: None,
@@ -887,6 +1072,7 @@ pub(crate) fn prefetch_assets_with_credentials(
     }
     let Requester {
         client,
+        fetcher,
         cookies,
         credentials,
         cancel,
@@ -918,6 +1104,7 @@ pub(crate) fn prefetch_assets_with_credentials(
     seen.insert(credentials.cache_key(document_url));
     let ctx = Ctx {
         client,
+        fetcher,
         cookies,
         credentials: RwLock::new(credentials.clone()),
         learned_credentials: Mutex::new(Credentials::default()),
@@ -1006,6 +1193,7 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
         let snapshot = ctx.credentials.read().unwrap().clone();
         let requester = Requester {
             client: ctx.client,
+            fetcher: ctx.fetcher,
             cookies: ctx.cookies,
             credentials: &snapshot,
             cors: None,

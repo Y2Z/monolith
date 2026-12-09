@@ -191,6 +191,8 @@ pub struct MonolithOptions {
     pub domains: Option<Vec<String>>,
     pub whitelist_domains: bool,
     pub encoding: Option<String>,
+    /// Extra HTTP request headers sent with every network request
+    pub headers: Vec<(String, String)>,
     /// HTML fragments to inject into the saved document after assets are embedded
     pub html_injections: Vec<HtmlInjection>,
     pub ignore_errors: bool,
