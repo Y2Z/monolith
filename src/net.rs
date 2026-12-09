@@ -1,6 +1,4 @@
-use std::collections::HashMap;
-#[cfg(feature = "threads")]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "http")]
 use std::io::{self, Read};
 use std::sync::OnceLock;
@@ -11,44 +9,39 @@ use std::sync::mpsc;
 use std::sync::{Mutex, RwLock};
 
 use chrono::Utc;
-#[cfg(feature = "threads")]
 use cssparser::{ParseError, Parser, Token};
-use markup5ever_rcdom::Handle;
-#[cfg(feature = "threads")]
-use markup5ever_rcdom::NodeData;
+use markup5ever_rcdom::{Handle, NodeData};
 #[cfg(feature = "threads")]
 use rayon::{Scope, ThreadPoolBuilder};
+#[cfg(feature = "http")]
+use reqwest::Version;
 #[cfg(feature = "http")]
 use reqwest::blocking::{Client, Response};
 #[cfg(feature = "http")]
 use reqwest::header::{
     CONTENT_ENCODING, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, REFERER,
 };
-#[cfg(feature = "http")]
-use reqwest::Version;
 
 use crate::cache::Exchange;
 use crate::cookies::Cookie;
 use crate::core::{
     MonolithError, MonolithOptions, parse_media_type, print_error_message, print_info_message,
 };
+use crate::cors::{CorsRequest, PageOrigin, RequestMode};
 #[cfg(feature = "threads")]
-use crate::cors::RequestMode;
-use crate::cors::{CorsRequest, PageOrigin};
+use crate::css::decode_css;
+use crate::css::is_image_url_prop;
 #[cfg(feature = "threads")]
-use crate::css::{decode_css, is_image_url_prop};
-#[cfg(feature = "threads")]
+use crate::html::document_policies;
 use crate::html::{
-    LinkType, document_policies, get_node_attr, html_to_dom, parse_link_type, parse_srcset,
+    LinkType, get_base_url, get_node_attr, html_to_dom, parse_link_type, parse_srcset,
     source_request_mode, strip_elements,
 };
 use crate::mhtml::percent_decode;
 #[cfg(feature = "threads")]
 use crate::session::MAX_EXPANSION_DEPTH;
 use crate::session::{EventObserver, MonolithEvent};
-#[cfg(feature = "threads")]
-use crate::url::resolve_url;
-use crate::url::{Url, clean_url, domain_is_within_domain, get_referer_url};
+use crate::url::{Url, clean_url, domain_is_within_domain, get_referer_url, resolve_url};
 
 /// Request passed to a custom [`Fetcher`].
 #[derive(Clone, Debug)]
@@ -106,21 +99,34 @@ impl PrefetchProgress {
     }
 }
 
-#[cfg(feature = "threads")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AssetKind {
-    Css,   // Will be parsed for further url()s and @imports
-    Html,  // (i)frame document; will be parsed for further assets
-    Svg,   // <use> target; may be reparented and walked as part of the document
-    Other, // Images, scripts, fonts, media...
+/// Kind of subresource discovered in an HTML document or CSS stylesheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AssetKind {
+    /// Stylesheet that may reference further `url(...)` / `@import` assets
+    Css,
+    /// Nested HTML document (`<iframe>` / `<frame>`) that may reference further assets
+    Html,
+    /// External SVG document (`<use href="...">`)
+    Svg,
+    /// Leaf asset (image, font, script, media, manifest, etc.)
+    Other,
 }
 
-#[cfg(feature = "threads")]
+/// A subresource URL discovered by [`discover_html_assets`] or [`discover_css_assets`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredAsset {
+    pub url: Url,
+    pub kind: AssetKind,
+}
+
 struct Job {
     url: Url,
+    #[cfg(feature = "threads")]
     parent_url: Url,
     kind: AssetKind,
     /// How deeply the asset is nested, the document's own assets are at depth 1
+    #[cfg(feature = "threads")]
     depth: usize,
 }
 
@@ -1268,7 +1274,13 @@ pub(crate) fn prefetch_assets_with_credentials(
     is_cached: impl Fn(&str) -> bool,
 ) -> (Vec<CacheEntry>, Credentials) {
     let mut jobs: Vec<Job> = vec![];
-    collect_html(document, "", document_url, options, origin, &mut jobs);
+    let html_ctx = HtmlCollectCtx {
+        base_url: document_url,
+        options,
+        origin,
+        include_cors: false,
+    };
+    collect_html(document, "", &html_ctx, &mut jobs);
     for job in &mut jobs {
         job.depth = 1;
     }
@@ -1440,7 +1452,7 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
 
                     // Decode exactly the way the walk will, so both discover the same URLs
                     let stylesheet = decode_css(&data, &charset);
-                    collect_css_str(&stylesheet, &final_url, ctx.options, &mut more_jobs);
+                    collect_css_str(&stylesheet, &final_url, ctx.options, false, &mut more_jobs);
                 }
                 AssetKind::Html => {
                     // RcDom is !Send, but it's created and dropped right here on this thread
@@ -1460,14 +1472,13 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
                             .checks_origins
                             .then(|| PageOrigin::of(&final_url))
                             .flatten();
-                        collect_html(
-                            &frame_dom.document,
-                            "",
-                            &final_url,
-                            ctx.options,
-                            origin.as_ref(),
-                            &mut more_jobs,
-                        );
+                        let html_ctx = HtmlCollectCtx {
+                            base_url: &final_url,
+                            options: ctx.options,
+                            origin: origin.as_ref(),
+                            include_cors: false,
+                        };
+                        collect_html(&frame_dom.document, "", &html_ctx, &mut more_jobs);
                     }
                 }
                 AssetKind::Svg | AssetKind::Other => {}
@@ -1498,7 +1509,84 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
     });
 }
 
-#[cfg(feature = "threads")]
+/// Parses an HTML document and returns the deduplicated HTTP(S) subresource URLs that
+/// Monolith would retrieve for it under the given `options`.
+///
+/// Intended for WASM and async callers (such as browser extensions) that fetch assets
+/// concurrently outside Monolith and supply them via `Session::add_asset` or `CapturedPage`.
+/// For each returned [`AssetKind::Css`] or [`AssetKind::Html`] asset, callers can invoke
+/// [`discover_css_assets`] or [`discover_html_assets`] again on the fetched bytes to discover
+/// nested dependencies.
+pub fn discover_html_assets(
+    html: &[u8],
+    encoding: Option<&str>,
+    base_url: &Url,
+    options: &MonolithOptions,
+) -> Vec<DiscoveredAsset> {
+    let dom = html_to_dom(html, encoding.unwrap_or("utf-8").to_string());
+    strip_elements(
+        &dom.document,
+        &options.remove_elements,
+        &options.wipe_elements,
+    );
+    let effective_base = get_base_url(&dom.document)
+        .map(|href| resolve_url(base_url, &href))
+        .unwrap_or_else(|| base_url.clone());
+    let origin = PageOrigin::of(base_url);
+    let html_ctx = HtmlCollectCtx {
+        base_url: &effective_base,
+        options,
+        origin: origin.as_ref(),
+        include_cors: true,
+    };
+    let mut jobs: Vec<Job> = vec![];
+    collect_html(&dom.document, "", &html_ctx, &mut jobs);
+    dedup_discovered_assets(jobs, options)
+}
+
+/// Parses a CSS stylesheet and returns the deduplicated HTTP(S) subresource URLs that
+/// Monolith would retrieve for it under the given `options`.
+pub fn discover_css_assets(
+    css: &str,
+    base_url: &Url,
+    options: &MonolithOptions,
+) -> Vec<DiscoveredAsset> {
+    let mut jobs: Vec<Job> = vec![];
+    collect_css_str(css, base_url, options, true, &mut jobs);
+    dedup_discovered_assets(jobs, options)
+}
+
+fn dedup_discovered_assets(jobs: Vec<Job>, options: &MonolithOptions) -> Vec<DiscoveredAsset> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut assets: Vec<DiscoveredAsset> = Vec::new();
+    for job in jobs {
+        if !is_domain_allowed(&job.url, options) {
+            continue;
+        }
+        let cleaned = clean_url(job.url);
+        if seen.insert(cleaned.as_str().to_string()) {
+            assets.push(DiscoveredAsset {
+                url: cleaned,
+                kind: job.kind,
+            });
+        }
+    }
+    assets
+}
+
+struct HtmlCollectCtx<'a> {
+    base_url: &'a Url,
+    options: &'a MonolithOptions,
+    origin: Option<&'a PageOrigin>,
+    include_cors: bool,
+}
+
+struct CssCollectCtx<'a> {
+    base_url: &'a Url,
+    options: &'a MonolithOptions,
+    include_cors: bool,
+}
+
 fn push_job(jobs: &mut Vec<Job>, base_url: &Url, value: &str, kind: AssetKind) {
     let value = value.trim();
     if value.is_empty() || value.starts_with('#') {
@@ -1511,22 +1599,22 @@ fn push_job(jobs: &mut Vec<Job>, base_url: &Url, value: &str, kind: AssetKind) {
     if url.scheme() == "http" || url.scheme() == "https" {
         jobs.push(Job {
             url,
+            #[cfg(feature = "threads")]
             parent_url: base_url.clone(),
             kind,
             // Filled in once the jobs of a whole document or stylesheet are known
+            #[cfg(feature = "threads")]
             depth: 0,
         });
     }
 }
 
-#[cfg(feature = "threads")]
 fn push_srcset(jobs: &mut Vec<Job>, base_url: &Url, srcset: &str) {
     for item in parse_srcset(srcset) {
         push_job(jobs, base_url, item.path, AssetKind::Other);
     }
 }
 
-#[cfg(feature = "threads")]
 fn node_text(node: &Handle) -> Vec<String> {
     node.children
         .borrow()
@@ -1541,30 +1629,29 @@ fn node_text(node: &Handle) -> Vec<String> {
 /// Read-only mirror of html::walk(): must request the same things.
 /// If the walk learns to embed something new, add it here too (or it just won't be
 /// prefetched; nothing breaks).
-#[cfg(feature = "threads")]
-fn collect_html(
-    node: &Handle,
-    parent_name: &str,
-    base_url: &Url,
-    options: &MonolithOptions,
-    origin: Option<&PageOrigin>,
-    jobs: &mut Vec<Job>,
-) {
+fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs: &mut Vec<Job>) {
+    let HtmlCollectCtx {
+        base_url,
+        options,
+        origin,
+        include_cors,
+    } = *ctx;
+
     match node.data {
         NodeData::Document => {
             for child in node.children.borrow().iter() {
-                collect_html(child, "", base_url, options, origin, jobs);
+                collect_html(child, "", ctx, jobs);
             }
         }
         NodeData::Element { ref name, .. } => {
             let name: &str = name.local.as_ref();
-            let is_cors = has_cors_mode(node, name);
+            let skip_cors = !include_cors && has_cors_mode(node, name);
 
             match name {
                 "link" => {
                     let types: Vec<LinkType> =
                         parse_link_type(&get_node_attr(node, "rel").unwrap_or_default());
-                    if let Some(href) = get_node_attr(node, "href").filter(|_| !is_cors) {
+                    if let Some(href) = get_node_attr(node, "href").filter(|_| !skip_cors) {
                         if types.contains(&LinkType::Favicon)
                             || types.contains(&LinkType::AppleTouchIcon)
                         {
@@ -1586,7 +1673,7 @@ fn collect_html(
                     }
                 }
                 "img" => {
-                    if !options.remove_images && !is_cors {
+                    if !options.remove_images && !skip_cors {
                         let src = get_node_attr(node, "src").unwrap_or_default();
                         push_job(jobs, base_url, &src, AssetKind::Other);
 
@@ -1633,13 +1720,14 @@ fn collect_html(
                 }
                 "source" => {
                     // What's requested in CORS mode is left for when it's needed (see cors.rs)
-                    let is_cors = source_request_mode(node) != RequestMode::NoCors;
-                    if let Some(src) = get_node_attr(node, "src").filter(|_| !is_cors) {
+                    let skip_source_cors =
+                        !include_cors && source_request_mode(node) != RequestMode::NoCors;
+                    if let Some(src) = get_node_attr(node, "src").filter(|_| !skip_source_cors) {
                         push_job(jobs, base_url, &src, AssetKind::Other);
                     }
                     if parent_name == "picture"
                         && !options.remove_images
-                        && !is_cors
+                        && !skip_source_cors
                         && let Some(srcset) = get_node_attr(node, "srcset")
                     {
                         push_srcset(jobs, base_url, &srcset);
@@ -1647,7 +1735,7 @@ fn collect_html(
                 }
                 "script" => {
                     if !options.remove_js
-                        && !is_cors
+                        && !skip_cors
                         && let Some(src) = get_node_attr(node, "src")
                     {
                         push_job(jobs, base_url, &src, AssetKind::Other);
@@ -1656,7 +1744,7 @@ fn collect_html(
                 "style" => {
                     if !options.remove_styles {
                         for css in node_text(node) {
-                            collect_css_str(&css, base_url, options, jobs);
+                            collect_css_str(&css, base_url, options, include_cors, jobs);
                         }
                     }
                 }
@@ -1666,12 +1754,12 @@ fn collect_html(
                     }
                 }
                 "audio" => {
-                    if let Some(src) = get_node_attr(node, "src").filter(|_| !is_cors) {
+                    if let Some(src) = get_node_attr(node, "src").filter(|_| !skip_cors) {
                         push_job(jobs, base_url, &src, AssetKind::Other);
                     }
                 }
                 "video" => {
-                    if let Some(src) = get_node_attr(node, "src").filter(|_| !is_cors) {
+                    if let Some(src) = get_node_attr(node, "src").filter(|_| !skip_cors) {
                         push_job(jobs, base_url, &src, AssetKind::Other);
                     }
                     if !options.remove_images
@@ -1683,7 +1771,7 @@ fn collect_html(
                 "noscript" => {
                     for contents in node_text(node) {
                         let noscript_dom = html_to_dom(&contents.into_bytes(), "".to_string());
-                        collect_html(&noscript_dom.document, "", base_url, options, origin, jobs);
+                        collect_html(&noscript_dom.document, "", ctx, jobs);
                     }
                 }
                 _ => {}
@@ -1692,11 +1780,11 @@ fn collect_html(
             if !options.remove_styles
                 && let Some(style) = get_node_attr(node, "style")
             {
-                collect_css_str(&style, base_url, options, jobs);
+                collect_css_str(&style, base_url, options, include_cors, jobs);
             }
 
             for child in node.children.borrow().iter() {
-                collect_html(child, name, base_url, options, origin, jobs);
+                collect_html(child, name, ctx, jobs);
             }
         }
         _ => {}
@@ -1705,13 +1793,11 @@ fn collect_html(
 
 /// Fonts get requested in CORS mode, and what's cached for such requests isn't what's cached for
 /// others: those get left for when they're needed (see cors.rs).
-#[cfg(feature = "threads")]
 fn is_requested_with_cors(rule_name: &str) -> bool {
     rule_name == "font-face"
 }
 
 /// Whether the element gets what it points at in CORS mode (crossorigin, module scripts).
-#[cfg(feature = "threads")]
 fn has_cors_mode(node: &Handle, name: &str) -> bool {
     let crossorigin = get_node_attr(node, "crossorigin");
     match name {
@@ -1725,24 +1811,37 @@ fn has_cors_mode(node: &Handle, name: &str) -> bool {
     }
 }
 
-#[cfg(feature = "threads")]
-fn collect_css_str(css: &str, base_url: &Url, options: &MonolithOptions, jobs: &mut Vec<Job>) {
+fn collect_css_str(
+    css: &str,
+    base_url: &Url,
+    options: &MonolithOptions,
+    include_cors: bool,
+    jobs: &mut Vec<Job>,
+) {
     let mut parser = Parser::new(css);
-    collect_css(&mut parser, base_url, options, "", "", "", jobs);
+    let ctx = CssCollectCtx {
+        base_url,
+        options,
+        include_cors,
+    };
+    collect_css(&mut parser, &ctx, "", "", "", jobs);
 }
 
 /// Read-only mirror of css::process_css(): tracks the same rule/property/function
 /// state to decide which URLs would be requested.
-#[cfg(feature = "threads")]
 fn collect_css(
     parser: &mut Parser,
-    base_url: &Url,
-    options: &MonolithOptions,
+    ctx: &CssCollectCtx<'_>,
     rule_name: &str,
     prop_name: &str,
     func_name: &str,
     jobs: &mut Vec<Job>,
 ) {
+    let CssCollectCtx {
+        base_url,
+        options,
+        include_cors,
+    } = *ctx;
     let mut curr_rule: String = rule_name.to_string();
     let mut curr_prop: String = prop_name.to_string();
 
@@ -1761,7 +1860,7 @@ fn collect_css(
                     false => rule_name,
                 };
                 let _ = parser.parse_nested_block(|parser| -> Result<(), ParseError<()>> {
-                    collect_css(parser, base_url, options, rule, &prop, func_name, jobs);
+                    collect_css(parser, ctx, rule, &prop, func_name, jobs);
                     Ok(())
                 });
             }
@@ -1773,7 +1872,7 @@ fn collect_css(
                 };
                 let prop = curr_prop.clone();
                 let _ = parser.parse_nested_block(|parser| -> Result<(), ParseError<()>> {
-                    collect_css(parser, base_url, options, &rule, &prop, &name, jobs);
+                    collect_css(parser, ctx, &rule, &prop, &name, jobs);
                     Ok(())
                 });
             }
@@ -1793,7 +1892,7 @@ fn collect_css(
                     push_job(jobs, base_url, value, AssetKind::Css);
                 } else if func_name == "url"
                     && !(options.remove_images && is_image_url_prop(&curr_prop))
-                    && !is_requested_with_cors(rule_name)
+                    && (include_cors || !is_requested_with_cors(rule_name))
                 {
                     push_job(jobs, base_url, value, AssetKind::Other);
                 }
@@ -1803,7 +1902,7 @@ fn collect_css(
                     curr_rule = "".to_string();
                     push_job(jobs, base_url, value, AssetKind::Css);
                 } else if !(options.remove_images && is_image_url_prop(&curr_prop))
-                    && !is_requested_with_cors(rule_name)
+                    && (include_cors || !is_requested_with_cors(rule_name))
                 {
                     push_job(jobs, base_url, value, AssetKind::Other);
                 }
