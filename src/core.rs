@@ -168,7 +168,7 @@ impl HtmlInjection {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MonolithOptions {
     pub base_url: Option<String>,
     #[cfg(feature = "browser")]

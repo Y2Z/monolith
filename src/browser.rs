@@ -1463,17 +1463,10 @@ impl<'a> Connection<'a> {
             .map_err(|_| "could not read the rendered page".to_string())?;
         let snapshot = snapshot
             .as_str()
-            .and_then(|value| serde_json::from_str::<Value>(value).ok())
             .ok_or("could not read the rendered page")?;
 
-        Ok(CapturedPage {
-            assets: vec![],
-            content_type: snapshot["contentType"].as_str().unwrap_or("").to_string(),
-            html: snapshot["html"].as_str().unwrap_or("").to_string(),
-            adopted_style_marker: snapshot["adoptedStyleMarker"].as_str().map(str::to_string),
-            title: snapshot["title"].as_str().unwrap_or("").to_string(),
-            url: snapshot["url"].as_str().unwrap_or("").to_string(),
-        })
+        CapturedPage::from_snapshot_json(snapshot)
+            .map_err(|_| "could not read the rendered page".to_string())
     }
 
     /// Body of a response, along with whether it's text that has already been decoded.
