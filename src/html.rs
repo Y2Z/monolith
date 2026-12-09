@@ -22,6 +22,7 @@ use crate::cors::{PageOrigin, RequestMode};
 use crate::csp::{Destination, Inline, Policies, Policy, Request, Restrictions};
 use crate::css::{embed_css, embed_stylesheet};
 use crate::js::{attr_is_event_handler, escape_script_end_tag};
+use crate::net::without_credentials;
 use crate::replay::rewrite_imports;
 use crate::session::Session;
 use crate::source_maps::{remove_source_map_reference, remove_source_map_reference_from_text};
@@ -1837,7 +1838,12 @@ pub fn retrieve_and_embed_asset(
                 }
             }
 
-            if ok_to_include {
+            if !ok_to_include {
+                session.emit_failed(
+                    &clean_url(without_credentials(&final_url)).to_string(),
+                    "integrity check failed",
+                );
+            } else {
                 if is_stylesheet_link {
                     // Stylesheet LINK elements require special treatment
                     let alias = session.enter_expansion_alias(&resolved_url, &final_url);
@@ -2616,6 +2622,12 @@ pub fn walk(session: &mut Session, document_url: &Url, node: &Handle) {
                                 || session
                                     .original_data(&script_url)
                                     .is_some_and(|data| check_integrity(data, &integrity));
+                            if !is_intact {
+                                session.emit_failed(
+                                    &clean_url(without_credentials(&script_url)).to_string(),
+                                    "integrity check failed",
+                                );
+                            }
                             let import = script_url.as_str().replace('"', "%22");
                             set_node_attr(
                                 node,

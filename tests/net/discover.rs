@@ -201,4 +201,52 @@ mod passing {
         assert!(output.contains("data:image/png"));
         assert!(doc.failed_assets.is_empty());
     }
+
+    #[test]
+    fn discovers_html_assets_with_meta_charset_and_base_url_override() {
+        let html = b"<meta charset=\"windows-1252\"><img src=\"caf\xe9.png\">";
+        let base = Url::parse("https://example.com/page").unwrap();
+        let options = MonolithOptions {
+            base_url: Some("https://cdn.example.com/assets/".to_string()),
+            ..Default::default()
+        };
+
+        let assets = discover_html_assets(html, None, &base, &options);
+        assert_eq!(
+            assets,
+            vec![DiscoveredAsset {
+                url: Url::parse("https://cdn.example.com/assets/caf%C3%A9.png").unwrap(),
+                kind: AssetKind::Other,
+            }]
+        );
+    }
+
+    #[test]
+    fn discovers_object_embed_and_srcdoc_assets() {
+        let html = br#"<html><body>
+            <object data="/movie.swf"></object>
+            <embed src="/clip.pdf">
+            <iframe srcdoc="<base href='https://sub.example.com/'><img src='pic.png'>"></iframe>
+        </body></html>"#;
+        let base = Url::parse("https://example.com/").unwrap();
+        let assets = discover_html_assets(html, None, &base, &MonolithOptions::default());
+
+        assert_eq!(
+            assets,
+            vec![
+                DiscoveredAsset {
+                    url: Url::parse("https://example.com/movie.swf").unwrap(),
+                    kind: AssetKind::Other,
+                },
+                DiscoveredAsset {
+                    url: Url::parse("https://example.com/clip.pdf").unwrap(),
+                    kind: AssetKind::Other,
+                },
+                DiscoveredAsset {
+                    url: Url::parse("https://sub.example.com/pic.png").unwrap(),
+                    kind: AssetKind::Other,
+                },
+            ]
+        );
+    }
 }

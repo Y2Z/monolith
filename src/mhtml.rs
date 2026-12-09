@@ -301,6 +301,9 @@ pub(crate) fn write_mhtml_document(
     let mut packed: Vec<String> = Vec::new();
 
     for asset_url in session.asset_urls.clone().iter() {
+        if session.should_stop() {
+            break;
+        }
         let mode = session.asset_mode(asset_url);
         let asset_url: Url = match Url::parse(asset_url) {
             Ok(asset_url) => clean_url(asset_url),

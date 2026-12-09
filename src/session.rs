@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -124,7 +124,7 @@ pub struct Session {
     /// Custom HTTP(S) transport used instead of the built-in client, if set
     fetcher: Option<Arc<dyn Fetcher>>,
     /// Subresources that failed to load or were blocked while saving
-    failed_assets: Vec<FailedAsset>,
+    failed_assets: Mutex<Vec<FailedAsset>>,
     pub(crate) cookies: Option<Vec<Cookie>>,
     /// Credentials for HTTP authentication, given along with URLs
     pub(crate) credentials: Credentials,
@@ -279,7 +279,7 @@ impl Session {
             #[cfg(feature = "http")]
             client,
             fetcher: None,
-            failed_assets: Vec::new(),
+            failed_assets: Mutex::new(Vec::new()),
             credentials: Credentials::default(),
             destination: None,
             environment_encoding: None,
@@ -341,16 +341,20 @@ impl Session {
         }
     }
 
-    fn record_failed_asset(&mut self, url: &str, reason: impl Into<String>) {
-        if !self.failed_assets.iter().any(|item| item.url == url) {
-            self.failed_assets.push(FailedAsset {
+    fn record_failed_asset(&self, url: &str, reason: impl Into<String>) {
+        let mut failed = self
+            .failed_assets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !failed.iter().any(|item| item.url == url) {
+            failed.push(FailedAsset {
                 url: url.to_string(),
                 reason: reason.into(),
             });
         }
     }
 
-    fn emit_failed(&mut self, url: &str, reason: impl Into<String>) {
+    pub(crate) fn emit_failed(&self, url: &str, reason: impl Into<String>) {
         let reason = reason.into();
         self.record_failed_asset(url, reason.clone());
         self.emit(MonolithEvent::Failed {
@@ -360,15 +364,26 @@ impl Session {
     }
 
     pub(crate) fn failed_assets_len(&self) -> usize {
-        self.failed_assets.len()
+        self.failed_assets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
     }
 
     pub(crate) fn truncate_failed_assets(&mut self, len: usize) {
-        self.failed_assets.truncate(len);
+        self.failed_assets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .truncate(len);
     }
 
     pub(crate) fn take_failed_assets(&mut self) -> Vec<FailedAsset> {
-        std::mem::take(&mut self.failed_assets)
+        std::mem::take(
+            &mut *self
+                .failed_assets
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
     }
 
     /// Whether the session should stop doing work (cancelled or exceeded max_total_size).
@@ -548,11 +563,15 @@ impl Session {
             request.integrity,
             false,
         );
-        if !is_allowed && !self.options.silent {
-            print_error_message(&format!(
-                "{} (blocked by Content Security Policy)",
-                clean_url(without_credentials(url))
-            ));
+        if !is_allowed {
+            let blocked_url = clean_url(without_credentials(url)).to_string();
+            if !self.options.silent {
+                print_error_message(&format!(
+                    "{} (blocked by Content Security Policy)",
+                    blocked_url
+                ));
+            }
+            self.emit_failed(&blocked_url, "blocked by Content Security Policy");
         }
         is_allowed
     }
@@ -583,12 +602,14 @@ impl Session {
                 true,
             )
         {
+            let blocked_url = clean_url(without_credentials(final_url)).to_string();
             if !self.options.silent {
                 print_error_message(&format!(
                     "{} (blocked by Content Security Policy)",
-                    clean_url(without_credentials(final_url))
+                    blocked_url
                 ));
             }
+            self.emit_failed(&blocked_url, "blocked by Content Security Policy");
             return Ok(None);
         }
         if asset.is_some() {
@@ -970,6 +991,36 @@ impl Session {
 
         if url.scheme() == "data" {
             let (media_type, charset, data) = parse_data_url(url);
+            if parent_url == url {
+                if let Some(limit) = self.options.max_asset_size
+                    && data.len() as u64 > limit
+                {
+                    let reason = format!("exceeds {} byte limit", limit);
+                    if !self.options.silent {
+                        print_error_message(&format!("{} ({})", cache_key, reason));
+                    }
+                    self.emit_failed(&cache_key, reason);
+
+                    return Err(MonolithError::SizeLimitExceeded {
+                        url: cache_key,
+                        limit,
+                    });
+                }
+                if let Err(error) = self.account_bytes(data.len() as u64, &cache_key) {
+                    let reason = match &error {
+                        MonolithError::SizeLimitExceeded { limit, .. } => {
+                            format!("exceeds {} byte limit", limit)
+                        }
+                        other => other.to_string(),
+                    };
+                    if !self.options.silent {
+                        print_error_message(&format!("{} ({})", cache_key, reason));
+                    }
+                    self.emit_failed(&cache_key, reason);
+
+                    return Err(error);
+                }
+            }
             Ok(Some((data, url.clone(), media_type, charset)))
         } else if let Some(archive) = &self.archive {
             // Documents that come from MHTML archives get assets from the archive, never from the network or filesystem
@@ -1081,9 +1132,10 @@ impl Session {
                         url: cache_key.clone(),
                     });
 
-                    let file_len = fs::metadata(path)?.len();
+                    // Metadata provides an early fast-path; actual bytes are enforced while reading
                     if let Some(limit) = self.options.max_asset_size
-                        && file_len > limit
+                        && let Ok(metadata) = fs::metadata(path)
+                        && metadata.len() > limit
                     {
                         let reason = format!("exceeds {} byte limit", limit);
                         if !self.options.silent {
@@ -1096,22 +1148,56 @@ impl Session {
                             limit,
                         });
                     }
-                    if let Err(error) = self.account_bytes(file_len, &cache_key) {
-                        let reason = match &error {
-                            MonolithError::SizeLimitExceeded { limit, .. } => {
-                                format!("exceeds {} byte limit", limit)
-                            }
-                            other => other.to_string(),
-                        };
-                        if !self.options.silent {
-                            print_error_message(&format!("{} ({})", cache_key, reason));
+
+                    let mut file = fs::File::open(path)?;
+                    let mut file_blob: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        if self.is_cancelled() {
+                            return Err(MonolithError::Cancelled);
                         }
-                        self.emit_failed(&cache_key, reason);
+                        let read = match file.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(error) => {
+                                if !self.options.silent {
+                                    print_error_message(&format!("{} ({})", cache_key, error));
+                                }
+                                self.emit_failed(&cache_key, error.to_string());
+                                return Err(MonolithError::Io(error));
+                            }
+                        };
+                        if let Some(limit) = self.options.max_asset_size
+                            && (file_blob.len() + read) as u64 > limit
+                        {
+                            let reason = format!("exceeds {} byte limit", limit);
+                            if !self.options.silent {
+                                print_error_message(&format!("{} ({})", cache_key, reason));
+                            }
+                            self.emit_failed(&cache_key, reason);
 
-                        return Err(error);
+                            return Err(MonolithError::SizeLimitExceeded {
+                                url: cache_key,
+                                limit,
+                            });
+                        }
+                        if let Err(error) = self.account_bytes(read as u64, &cache_key) {
+                            let reason = match &error {
+                                MonolithError::SizeLimitExceeded { limit, .. } => {
+                                    format!("exceeds {} byte limit", limit)
+                                }
+                                other => other.to_string(),
+                            };
+                            if !self.options.silent {
+                                print_error_message(&format!("{} ({})", cache_key, reason));
+                            }
+                            self.emit_failed(&cache_key, reason);
+
+                            return Err(error);
+                        }
+                        file_blob.extend_from_slice(&buf[..read]);
                     }
-
-                    let file_blob: Vec<u8> = fs::read(path)?;
                     if !self.options.silent {
                         print_info_message(&cache_key.to_string());
                     }

@@ -266,6 +266,7 @@ fn finish(
     final_url: Option<Url>,
     encoding: Option<String>,
 ) -> MonolithResult {
+    session.check_abort()?;
     let data = session.finish_output(title.as_deref())?;
     let failed_assets = session.take_failed_assets();
     Ok(SavedDocument {
@@ -512,10 +513,11 @@ fn create_monolithic_document_from_bytes(
         );
     }
 
-    let mut base_url: Url = if input_target.is_some() {
-        Url::parse(&input_target.clone().unwrap()).unwrap()
-    } else {
-        Url::parse("data:text/html,").unwrap()
+    let mut base_url: Url = match &input_target {
+        Some(target) => Url::parse(target).map_err(|error| {
+            MonolithError::InvalidInput(format!("invalid target URL \"{}\": {}", target, error))
+        })?,
+        None => Url::parse("data:text/html,").unwrap(),
     };
     // A BOM or a charset from the transport layer takes precedence over META
     let authoritative_encoding = Encoding::for_bom(&input_data)
