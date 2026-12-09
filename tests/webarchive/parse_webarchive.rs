@@ -61,14 +61,14 @@ mod passing {
             ..Default::default()
         };
         let archive = include_bytes!("../_data_/webarchive/scripts.webarchive").to_vec();
-        let (result, _) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             Session::new(None, None, options).unwrap(),
             archive,
             None,
             None,
         )
         .unwrap();
-        let result = String::from_utf8(result).unwrap();
+        let result = String::from_utf8(doc.data).unwrap();
 
         // Decoded the way its archive says it's encoded
         assert!(

@@ -63,10 +63,11 @@ mod passing {
 
     #[test]
     fn replays_responses_if_scripts_are_kept() {
-        let (data, title) = create_monolithic_document_from_capture(session(), page()).unwrap();
-        let html = String::from_utf8_lossy(&data);
+        let doc = create_monolithic_document_from_capture(session(), page()).unwrap();
+        let html = String::from_utf8_lossy(&doc.data);
 
-        assert_eq!(title, Some("After".to_string()));
+        assert_eq!(doc.title, Some("After".to_string()));
+        assert_eq!(doc.final_url.unwrap().as_str(), "https://a.b/");
         assert!(html.contains("data-monolith-url=\"https://a.b/api\""));
         assert!(html.contains("PAGE_URL=\"https://a.b/\""));
         assert!(html.contains("run(__monolithLocation.href);"));
@@ -78,10 +79,10 @@ mod passing {
         let mut session = session();
         session.options.remove_js = true;
 
-        let (data, title) = create_monolithic_document_from_capture(session, page()).unwrap();
-        let html = String::from_utf8_lossy(&data);
+        let doc = create_monolithic_document_from_capture(session, page()).unwrap();
+        let html = String::from_utf8_lossy(&doc.data);
 
-        assert_eq!(title, Some("After".to_string()));
+        assert_eq!(doc.title, Some("After".to_string()));
         assert!(html.contains("Rendered"));
         assert!(!html.contains("data-monolith-url"));
     }
@@ -91,9 +92,9 @@ mod passing {
         let mut session = session();
         session.options.output_format = MonolithOutputFormat::MHTML;
 
-        let (data, _) = create_monolithic_document_from_capture(session, page()).unwrap();
+        let doc = create_monolithic_document_from_capture(session, page()).unwrap();
 
-        assert!(!String::from_utf8_lossy(&data).contains("data-monolith-url"));
+        assert!(!String::from_utf8_lossy(&doc.data).contains("data-monolith-url"));
     }
 
     #[test]
@@ -101,9 +102,9 @@ mod passing {
         let mut page = page();
         page.assets.remove(0);
 
-        let (data, _) = create_monolithic_document_from_capture(session(), page).unwrap();
+        let doc = create_monolithic_document_from_capture(session(), page).unwrap();
 
-        assert!(String::from_utf8_lossy(&data).contains("Rendered"));
+        assert!(String::from_utf8_lossy(&doc.data).contains("Rendered"));
     }
 
     #[test]
@@ -119,8 +120,8 @@ mod passing {
         page.html =
             "<html><head><link rel=\"stylesheet\" href=\"a.css\"></head></html>".to_string();
 
-        let (data, _) = create_monolithic_document_from_capture(session(), page).unwrap();
+        let doc = create_monolithic_document_from_capture(session(), page).unwrap();
 
-        assert!(String::from_utf8_lossy(&data).contains("<style>"));
+        assert!(String::from_utf8_lossy(&doc.data).contains("<style>"));
     }
 }

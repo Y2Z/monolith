@@ -18,3 +18,17 @@ pub mod source_maps;
 pub mod url;
 pub mod warc;
 pub mod webarchive;
+
+#[cfg(feature = "browser")]
+pub use crate::browser::ColorScheme;
+pub use crate::cache::{Cache, Exchange};
+pub use crate::cookies::{Cookie, CookieFileContentsParseError, parse_cookie_file_contents};
+pub use crate::core::{
+    FailedAsset, HtmlInjection, HtmlInsertPosition, MonolithError, MonolithOptions,
+    MonolithOutputFormat, ProbedTarget, SavedDocument, create_monolithic_document,
+    create_monolithic_document_from_capture, create_monolithic_document_from_data, parse_target,
+    probe_target,
+};
+pub use crate::net::{Credentials, FetchRequest, FetchResponse, Fetcher, PrefetchProgress};
+pub use crate::replay::{CapturedAsset, CapturedPage, HttpDetails, Redirect, SNAPSHOT_SCRIPT};
+pub use crate::session::{EventObserver, MonolithEvent, OutputOpener, Records, Session};

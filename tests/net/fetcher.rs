@@ -96,11 +96,14 @@ mod passing {
             log.lock().unwrap().push(event);
         }));
 
-        let (result, title) =
+        let doc =
             create_monolithic_document(session, "https://example.com/".to_string()).unwrap();
-        let html = String::from_utf8(result).unwrap();
+        let html = String::from_utf8(doc.data).unwrap();
 
-        assert_eq!(title.as_deref(), Some("Mock"));
+        assert_eq!(doc.title.as_deref(), Some("Mock"));
+        assert_eq!(doc.final_url.unwrap().as_str(), "https://example.com/");
+        assert_eq!(doc.encoding.as_deref(), Some("utf-8"));
+        assert!(doc.failed_assets.is_empty());
         assert!(html.contains("body{color:red}"));
 
         let requests = requests.lock().unwrap();

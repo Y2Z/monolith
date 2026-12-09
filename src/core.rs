@@ -233,18 +233,55 @@ const PLAINTEXT_MEDIA_TYPES: &[&str] = &[
     "image/svg+xml",                   // .svg
 ];
 
-type MonolithResult = Result<(Vec<u8>, Option<String>), MonolithError>;
+/// An asset that could not be retrieved or embedded while saving a document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedAsset {
+    pub url: String,
+    pub reason: String,
+}
+
+/// Result of saving a web page or document.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SavedDocument {
+    /// Serialized document bytes (empty when written to a streaming destination via
+    /// [`Session::set_destination`])
+    pub data: Vec<u8>,
+    /// Document title, if one was found
+    pub title: Option<String>,
+    /// Final URL of the saved document after redirects, if known
+    pub final_url: Option<Url>,
+    /// Character encoding used to serialize the document, if applicable
+    pub encoding: Option<String>,
+    /// Subresources that failed to load or were blocked while saving
+    pub failed_assets: Vec<FailedAsset>,
+}
+
+type MonolithResult = Result<SavedDocument, MonolithError>;
 
 /// Done with what has been recorded, or written in other ways.
-fn finish(mut session: Session, title: Option<String>) -> MonolithResult {
-    Ok((session.finish_output(title.as_deref())?, title))
+fn finish(
+    mut session: Session,
+    title: Option<String>,
+    final_url: Option<Url>,
+    encoding: Option<String>,
+) -> MonolithResult {
+    let data = session.finish_output(title.as_deref())?;
+    let failed_assets = session.take_failed_assets();
+    Ok(SavedDocument {
+        data,
+        title,
+        final_url,
+        encoding,
+        failed_assets,
+    })
 }
 
 /// Provides what has been obtained the way it is, without processing it (the way browsers do).
-fn finish_as_is(mut session: Session, data: &[u8]) -> MonolithResult {
+fn finish_as_is(mut session: Session, data: &[u8], final_url: Option<Url>) -> MonolithResult {
     session.open_output(None)?;
     session.write_output(data);
-    finish(session, None)
+    finish(session, None, final_url, None)
 }
 
 fn record_captured_page(session: &mut Session, page: &CapturedPage) {
@@ -363,7 +400,7 @@ fn create_monolithic_document_from_bytes(
 
         if session.is_recording() {
             record_captured_page(&mut session, &page);
-            return finish(session, None);
+            return finish(session, None, Url::parse(&page.url).ok(), None);
         }
 
         if !is_html(&page.content_type) {
@@ -371,7 +408,11 @@ fn create_monolithic_document_from_bytes(
                 .assets
                 .into_iter()
                 .find(|asset| asset.destination == "document");
-            return finish_as_is(session, &root.map(|root| root.data).unwrap_or_default());
+            return finish_as_is(
+                session,
+                &root.map(|root| root.data).unwrap_or_default(),
+                Url::parse(&page.url).ok(),
+            );
         }
         if !session.options.remove_js
             && !session.options.simplify
@@ -420,10 +461,10 @@ fn create_monolithic_document_from_bytes(
                 let url = url.clone();
                 session.load_archive(archive);
                 session.record_resource(&url, &data, &media_type, &charset);
-                return finish(session, None);
+                return finish(session, None, Some(url), None);
             }
 
-            return finish_as_is(session, &root.data);
+            return finish_as_is(session, &root.data, root.url.clone());
         }
         let data: Cow<'_, [u8]> = Cow::Owned(root.data.clone());
         let encoding: Option<String> = Some(root.charset.clone()).filter(|c| !c.is_empty());
@@ -675,9 +716,13 @@ fn create_monolithic_document_from_bytes(
 
     session.check_abort()?;
 
+    let final_url: Option<Url> = input_target
+        .as_deref()
+        .and_then(|target| Url::parse(target).ok());
+
     if session.is_recording() {
         // What has been put together only served to find out what it's made of
-        return finish(session, document_title);
+        return finish(session, document_title, final_url, None);
     }
 
     // Stylesheets go where they can be as long as they need to be
@@ -701,6 +746,7 @@ fn create_monolithic_document_from_bytes(
         && !has_favicon(&dom.document)
     {
         let favicon_ico_url: Url = resolve_url(&base_url, "/favicon.ico");
+        let failed_before = session.failed_assets_len();
 
         match session.retrieve_asset_for(
             &base_url,
@@ -713,7 +759,8 @@ fn create_monolithic_document_from_bytes(
                 dom = add_favicon(&dom.document, favicon_data_url);
             }
             Err(_) => {
-                // Failed to retrieve /favicon.ico
+                // Failed to retrieve /favicon.ico (speculative probe, not referenced by the page)
+                session.truncate_failed_assets(failed_before);
             }
         }
     }
@@ -730,10 +777,6 @@ fn create_monolithic_document_from_bytes(
     if let Some(custom_encoding) = session.options.encoding.clone() {
         document_encoding = custom_encoding;
         dom = set_charset(dom, document_encoding.clone());
-    }
-
-    if let Some(output_encoding) = &session.output_encoding {
-        let _ = output_encoding.set(document_encoding.clone());
     }
 
     // Say what has saved it, when, and where from: documents without a location of their own
@@ -783,7 +826,7 @@ fn create_monolithic_document_from_bytes(
         let markup = session.replay_markup.take();
         let result = serialize_document_into(
             dom,
-            document_encoding,
+            document_encoding.clone(),
             &session.options,
             markup.as_deref().map(str::as_bytes),
             &mut output,
@@ -797,7 +840,7 @@ fn create_monolithic_document_from_bytes(
         result?;
     }
 
-    finish(session, document_title)
+    finish(session, document_title, final_url, Some(document_encoding))
 }
 
 pub fn create_monolithic_document(mut session: Session, target: String) -> MonolithResult {
@@ -885,10 +928,10 @@ pub fn create_monolithic_document(mut session: Session, target: String) -> Monol
                             &media_type,
                             &charset,
                         );
-                        return finish(session, None);
+                        return finish(session, None, Some(final_url), None);
                     }
 
-                    return finish_as_is(session, &retrieved_data);
+                    return finish_as_is(session, &retrieved_data, Some(final_url));
                 }
 
                 // If got redirected, set target_url to that
@@ -1270,7 +1313,7 @@ pub fn create_monolithic_document_from_capture(
             session.record_resource(&url, page.html.as_bytes(), "text/html", "utf-8");
         }
         let title = Some(page.title).filter(|title| !title.is_empty());
-        return finish(session, title);
+        return finish(session, title, Url::parse(&page.url).ok(), None);
     }
 
     let source_document = page
