@@ -50,7 +50,7 @@ mod passing {
                 format!("@import url({});", asset),
                 format!("@import url(\"{}\");", asset),
             ] {
-                let mut session = Session::new(None, None, MonolithOptions::default());
+                let mut session = Session::new(None, None, MonolithOptions::default()).unwrap();
                 let result = embed_css(&mut session, &url, &source);
 
                 assert_eq!(
@@ -77,7 +77,7 @@ mod passing {
             &url,
             None,
         );
-        let mut session = Session::new(None, None, MonolithOptions::default());
+        let mut session = Session::new(None, None, MonolithOptions::default()).unwrap();
         let result = embed_css(&mut session, &url, &format!("@import \"{}\";", asset));
 
         assert_eq!(
@@ -99,7 +99,7 @@ mod passing {
             &url,
             None,
         );
-        let mut session = Session::new(None, None, MonolithOptions::default());
+        let mut session = Session::new(None, None, MonolithOptions::default()).unwrap();
         session.environment_encoding = Some(encoding_rs::SHIFT_JIS);
 
         let result = embed_css(&mut session, &url, &format!("@import \"{}\";", asset));
@@ -132,7 +132,7 @@ mod passing {
             &url,
             None,
         );
-        let mut session = Session::new(None, None, MonolithOptions::default());
+        let mut session = Session::new(None, None, MonolithOptions::default()).unwrap();
         session.environment_encoding = Some(encoding_rs::SHIFT_JIS);
 
         let result = embed_css(&mut session, &url, &format!("@import \"{}\";", outer));
@@ -151,7 +151,7 @@ mod passing {
     fn empty_input() {
         let document_url: Url = Url::parse("data:,").unwrap();
         let options = MonolithOptions::default();
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         assert_eq!(embed_css(&mut session, &document_url, ""), "");
     }
@@ -160,7 +160,7 @@ mod passing {
     fn trim_if_empty() {
         let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
         let options = MonolithOptions::default();
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         assert_eq!(embed_css(&mut session, &document_url, "\t     \t   "), "");
     }
@@ -173,7 +173,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         const STYLE: &str = "/* border: none;*/\
             background-image: url(https://somewhere.com/bg.png); \
@@ -206,7 +206,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         const STYLE: &str = "/* border: none;*/\
             background-image: url('https://somewhere.com/bg.png'); \
@@ -238,7 +238,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         const CSS: &str = "\
             #id.class-name:not(:nth-child(3n+0)) {\n  \
@@ -258,7 +258,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         const CSS: &str = "\
             [data-value] {
@@ -300,7 +300,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         const CSS: &str = "\
             @charset 'UTF-8';\n\
@@ -329,7 +329,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         const CSS: &str = "\
             body {\n    \
@@ -351,7 +351,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         const CSS: &str = "\
             div {\n    \
@@ -371,7 +371,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         const CSS: &str = "\
             .is\\:good:hover {\n    \
@@ -394,7 +394,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         const CSS: &str = "\
             @font-face {\n    \
@@ -439,7 +439,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         const CSS: &str = "\
             #language a[href=\"#translations\"]:before {\n\
@@ -466,7 +466,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         session.add_asset(
             &url,
             &self_importing.as_bytes().to_vec(),
@@ -493,7 +494,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         session.add_asset(
             &url_b,
             &b"@import \"a.css\";.b{color:blue}".to_vec(),
@@ -525,7 +527,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         session.add_asset(
             &stylesheet_url,
             &b".shared{color:green}".to_vec(),
@@ -558,7 +561,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
 
         for level in 0..depth {
             let url = Url::parse(&format!("https://example.com/s{level}.css")).unwrap();
@@ -592,7 +596,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         const CSS: &str = "\
             div#p>svg>foreignObject>section:not(\\9) {\n\

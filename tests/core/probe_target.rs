@@ -17,7 +17,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        Session::new(None, None, options)
+        Session::new(None, None, options).unwrap()
     }
 
     #[test]
@@ -80,7 +80,7 @@ mod failing {
 
     #[test]
     fn empty_target() {
-        let session = Session::new(None, None, MonolithOptions::default());
+        let session = Session::new(None, None, MonolithOptions::default()).unwrap();
 
         assert_eq!(
             probe_target(session, "").err().unwrap().to_string(),

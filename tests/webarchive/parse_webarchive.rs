@@ -62,7 +62,7 @@ mod passing {
         };
         let archive = include_bytes!("../_data_/webarchive/scripts.webarchive").to_vec();
         let (result, _) = create_monolithic_document_from_data(
-            Session::new(None, None, options),
+            Session::new(None, None, options).unwrap(),
             archive,
             None,
             None,

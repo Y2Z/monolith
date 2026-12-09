@@ -427,12 +427,12 @@ fn main() {
         Some(destination) => destination,
         None => DEFAULT_OUTPUT.to_string(),
     };
-    let new_session = || {
-        let mut session = Session::new(cache.clone(), cookies.clone(), options.clone());
+    let new_session = || -> Result<Session, monolith::core::MonolithError> {
+        let mut session = Session::new(cache.clone(), cookies.clone(), options.clone())?;
         if !archives.is_empty() {
             session.use_archives(&archives);
         }
-        session
+        Ok(session)
     };
     let save = |session: Session, target: &str| match target {
         "-" => create_monolithic_document_from_data(session, read_stdin(), None, None),
@@ -446,7 +446,14 @@ fn main() {
         // What one target has put into the archive, others don't put in again
         let records = Records::default();
         for target in &targets {
-            let mut session = new_session();
+            let mut session = match new_session() {
+                Ok(session) => session,
+                Err(error) => {
+                    report(target, &error);
+                    exit_code = 1;
+                    continue;
+                }
+            };
             session.share_records(&records);
             let shared = output.clone();
             let destination = destination.clone();
@@ -485,7 +492,7 @@ fn main() {
         for target in &targets {
             let (title, url, original_url, credentials) = match target.as_str() {
                 "-" => (None, None, None, Credentials::default()),
-                _ => match probe_target(new_session(), target) {
+                _ => match new_session().and_then(|session| probe_target(session, target)) {
                     Ok(probed) => {
                         let original_url =
                             parse_target(target).ok().filter(|url| *url != probed.url);
@@ -542,7 +549,14 @@ fn main() {
             })
             .collect();
         for claim in &claims {
-            let mut session = new_session();
+            let mut session = match new_session() {
+                Ok(session) => session,
+                Err(error) => {
+                    report(&claim.target, &error);
+                    exit_code = 1;
+                    continue;
+                }
+            };
             // It gets saved from where it has turned out to be, as whoever it was asked for as
             session.add_credentials(&claim.credentials);
             session.link_files(Path::new(&claim.path), &files);

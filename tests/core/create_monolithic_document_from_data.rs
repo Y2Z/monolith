@@ -24,7 +24,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let session = Session::new(None, None, options);
+        let session = Session::new(None, None, options).unwrap();
 
         let (result, _title) =
             create_monolithic_document_from_data(session, html.into_bytes(), None, None).unwrap();
@@ -66,7 +66,7 @@ mod destination {
             silent: true,
             ..Default::default()
         };
-        let mut session = Session::new(None, None, options);
+        let mut session = Session::new(None, None, options).unwrap();
         let written = Shared::default();
         let titles = Arc::new(Mutex::new(vec![]));
         let (writer, opened) = (written.clone(), Arc::clone(&titles));
@@ -176,7 +176,7 @@ mod destination {
             silent: true,
             ..Default::default()
         };
-        let mut session = Session::new(None, None, options);
+        let mut session = Session::new(None, None, options).unwrap();
         session.set_destination(Box::new(|_| {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "no way"))
         }));

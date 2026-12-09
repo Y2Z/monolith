@@ -14,7 +14,7 @@ use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use crate::cache::{Cache, Exchange};
 use crate::cookies::Cookie;
 use crate::core::{
-    MonolithOptions, MonolithOutputFormat, detect_media_type, print_error_message,
+    MonolithError, MonolithOptions, MonolithOutputFormat, detect_media_type, print_error_message,
     print_info_message,
 };
 use crate::cors::{CorsRequest, PageOrigin, RequestMode};
@@ -23,7 +23,7 @@ use crate::mhtml::MhtmlArchive;
 use crate::net::{
     self, Credentials, PrefetchProgress, recorded_content_security_policy, without_credentials,
 };
-use crate::url::{Url, clean_url, domain_is_within_domain, parse_data_url};
+use crate::url::{Url, clean_url, parse_data_url};
 use crate::warc::WarcStream;
 
 /// URLs of what has been recorded into an archive: sessions that write into the same archive
@@ -165,13 +165,13 @@ impl Session {
         cache: Option<Cache>,
         cookies: Option<Vec<Cookie>>,
         options: MonolithOptions,
-    ) -> Self {
+    ) -> Result<Self, MonolithError> {
         let mut header_map = HeaderMap::new();
         if let Some(user_agent) = &options.user_agent {
-            header_map.insert(
-                USER_AGENT,
-                HeaderValue::from_str(user_agent).expect("Invalid User-Agent header specified"),
-            );
+            let value = HeaderValue::from_str(user_agent).map_err(|error| {
+                MonolithError::InvalidInput(format!("invalid User-Agent header: {}", error))
+            })?;
+            header_map.insert(USER_AGENT, value);
         }
         let client = Client::builder()
             .timeout(Duration::from_secs(if options.timeout > 0 {
@@ -187,9 +187,11 @@ impl Session {
             // credentials, cookies, CORS headers, domain check, and (for archives) record
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to initialize HTTP client");
+            .map_err(|error| {
+                MonolithError::Network(format!("failed to initialize HTTP client: {}", error))
+            })?;
 
-        Session {
+        Ok(Session {
             archive: None,
             asset_urls: Vec::new(),
             asset_modes: HashMap::new(),
@@ -226,7 +228,7 @@ impl Session {
             received_policies: HashMap::new(),
             title: None,
             warc: None,
-        }
+        })
     }
 
     /// Makes the given asset available without requesting it: pages rendered by a browser come with
@@ -395,7 +397,7 @@ impl Session {
         url: &Url,
         mode: RequestMode,
         request: &Request,
-    ) -> Result<Option<net::Asset>, reqwest::Error> {
+    ) -> Result<Option<net::Asset>, MonolithError> {
         let url: Url = self.content_security.upgrade(url, request.destination);
         if !self.is_allowed(&url, request) {
             return Ok(None);
@@ -437,10 +439,13 @@ impl Session {
         parent_url: &Url,
         url: &Url,
         request: &Request,
-    ) -> Result<net::Asset, reqwest::Error> {
+    ) -> Result<net::Asset, MonolithError> {
         match self.retrieve_for(parent_url, url, RequestMode::NoCors, request)? {
             Some(asset) => Ok(asset),
-            None => Err(self.client.get("").send().unwrap_err()),
+            None => Err(MonolithError::Blocked(format!(
+                "{} (blocked)",
+                clean_url(without_credentials(url))
+            ))),
         }
     }
 
@@ -744,11 +749,14 @@ impl Session {
         &mut self,
         parent_url: &Url,
         url: &Url,
-    ) -> Result<(Vec<u8>, Url, String, String), reqwest::Error> {
+    ) -> Result<(Vec<u8>, Url, String, String), MonolithError> {
         match self.retrieve(parent_url, url, RequestMode::NoCors)? {
             Some(asset) => Ok(asset),
             // Only CORS requests get blocked
-            None => Err(self.client.get("").send().unwrap_err()),
+            None => Err(MonolithError::Blocked(format!(
+                "{} (blocked by CORS)",
+                clean_url(without_credentials(url))
+            ))),
         }
     }
 
@@ -765,7 +773,7 @@ impl Session {
         parent_url: &Url,
         url: &Url,
         mode: RequestMode,
-    ) -> Result<Option<net::Asset>, reqwest::Error> {
+    ) -> Result<Option<net::Asset>, MonolithError> {
         // CORS is about origins, pages without one have nothing to check
         let cors: Option<CorsRequest> = match (mode, &self.page_origin) {
             (RequestMode::Cors { with_credentials }, Some(origin)) => Some(CorsRequest {
@@ -823,17 +831,19 @@ impl Session {
 
                     Ok(Some(asset))
                 }
-                Some(_) => {
-                    // Provoke error
-                    Err(self.client.get("").send().unwrap_err())
-                }
+                Some(_) => Err(MonolithError::Blocked(format!(
+                    "{} (domain not allowed)",
+                    cache_key
+                ))),
                 None => {
                     if !self.options.silent {
                         print_error_message(&format!("{} (not found in archive)", cache_key));
                     }
 
-                    // Provoke error
-                    Err(self.client.get("").send().unwrap_err())
+                    Err(MonolithError::Archive(format!(
+                        "{} (not found in archive)",
+                        cache_key
+                    )))
                 }
             }
         } else if url.scheme() == "file" && !self.is_offline {
@@ -843,8 +853,10 @@ impl Session {
                     print_error_message(&format!("{} (security error)", cache_key));
                 }
 
-                // Provoke error
-                self.client.get("").send()?;
+                return Err(MonolithError::Blocked(format!(
+                    "{} (security error)",
+                    cache_key
+                )));
             }
 
             // Files outside of the page's directory aren't the page's own (the way Firefox has it)
@@ -858,7 +870,12 @@ impl Session {
                 return Ok(None);
             }
 
-            let path_buf: PathBuf = url.to_file_path().unwrap().clone();
+            let Ok(path_buf) = url.to_file_path() else {
+                return Err(MonolithError::InvalidInput(format!(
+                    "invalid file URL \"{}\"",
+                    cache_key
+                )));
+            };
             let path: &Path = path_buf.as_path();
             if path.exists() {
                 if path.is_dir() {
@@ -866,14 +883,16 @@ impl Session {
                         print_error_message(&format!("{} (is a directory)", cache_key));
                     }
 
-                    // Provoke error
-                    Err(self.client.get("").send().unwrap_err())
+                    Err(MonolithError::InvalidInput(format!(
+                        "{} (is a directory)",
+                        cache_key
+                    )))
                 } else {
                     if !self.options.silent {
                         print_info_message(&cache_key.to_string());
                     }
 
-                    let file_blob: Vec<u8> = fs::read(path).expect("unable to read file");
+                    let file_blob: Vec<u8> = fs::read(path)?;
                     let media_type = detect_media_type(&file_blob, url);
                     // Targets get recorded for what's in them, they may be archives
                     if parent_url != url {
@@ -887,12 +906,16 @@ impl Session {
                     print_error_message(&format!("{} (file not found)", url));
                 }
 
-                // Provoke error
-                Err(self.client.get("").send().unwrap_err())
+                Err(MonolithError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{} (file not found)", url),
+                )))
             }
         } else if !net::is_domain_allowed(url, &self.options) {
-            // Provoke error
-            Err(self.client.get("").send().unwrap_err())
+            Err(MonolithError::Blocked(format!(
+                "{} (domain not allowed)",
+                cache_key
+            )))
         } else if let Some(cors) = cors.as_ref()
             && (self.is_captured || self.is_offline)
             && let Some((data, media_type, charset, final_url)) =
@@ -937,18 +960,11 @@ impl Session {
                 print_error_message(&format!("{} (not found in archive)", cache_key));
             }
 
-            // Provoke error
-            Err(self.client.get("").send().unwrap_err())
+            Err(MonolithError::Archive(format!(
+                "{} (not found in archive)",
+                cache_key
+            )))
         } else {
-            if let Some(domains) = &self.options.domains {
-                let domain_matches = domains
-                    .iter()
-                    .any(|d| domain_is_within_domain(url.host_str().unwrap(), d.trim()));
-                if domain_matches != self.options.whitelist_domains {
-                    return Err(self.client.get("").send().unwrap_err());
-                }
-            }
-
             let mut exchanges: Vec<Exchange> = vec![];
             let mut learned = Credentials::default();
             let is_recording = self.is_recording();

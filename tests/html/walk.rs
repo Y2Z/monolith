@@ -75,7 +75,7 @@ mod passing {
             let asset = monolith::url::create_data_url("text/css", charset, bytes, &url, None);
             let source = format!("<link rel=\"stylesheet\" href=\"{}\">", asset);
             let dom = html::html_to_dom(&source.into_bytes(), "utf-8".to_string());
-            let mut session = Session::new(None, None, MonolithOptions::default());
+            let mut session = Session::new(None, None, MonolithOptions::default()).unwrap();
 
             html::walk(&mut session, &url, &dom.document);
 
@@ -113,7 +113,7 @@ mod passing {
         let asset = monolith::url::create_data_url("text/css", "", SHIFT_JIS_CSS, &url, None);
         let source = format!("<link rel=\"stylesheet\" href=\"{}\">", asset);
         let dom = html::html_to_dom(&source.into_bytes(), "utf-8".to_string());
-        let mut session = Session::new(None, None, MonolithOptions::default());
+        let mut session = Session::new(None, None, MonolithOptions::default()).unwrap();
         session.environment_encoding = Some(encoding_rs::SHIFT_JIS);
 
         html::walk(&mut session, &url, &dom.document);
@@ -142,7 +142,7 @@ mod passing {
         let frame = monolith::url::create_data_url("text/html", "", frame_html, &url, None);
         let source = format!("<iframe src=\"{}\"></iframe>", frame);
         let dom = html::html_to_dom(&source.into_bytes(), "utf-8".to_string());
-        let mut session = Session::new(None, None, MonolithOptions::default());
+        let mut session = Session::new(None, None, MonolithOptions::default()).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -175,7 +175,7 @@ mod passing {
                 silent: true,
                 ..Default::default()
             };
-            let mut session = Session::new(None, None, options);
+            let mut session = Session::new(None, None, options).unwrap();
 
             html::walk(&mut session, &url, &dom.document);
 
@@ -200,7 +200,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -229,7 +229,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -258,7 +258,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -293,7 +293,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -335,7 +335,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -378,7 +378,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -407,7 +407,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::strip_elements(&dom.document, &[], &["frame".to_string()]);
         html::walk(&mut session, &url, &dom.document);
@@ -445,7 +445,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::strip_elements(&dom.document, &[], &["iframe".to_string()]);
         html::walk(&mut session, &url, &dom.document);
@@ -488,7 +488,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -528,7 +528,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -571,7 +571,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -615,7 +615,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -666,7 +666,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -711,7 +711,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -752,7 +752,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         session.add_asset(
             &url,
             &html.as_bytes().to_vec(),
@@ -781,7 +782,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         session.add_asset(
             &url_b,
             &html_b.as_bytes().to_vec(),
@@ -825,7 +827,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         session.add_asset(
             &child_url,
             &child.as_bytes().to_vec(),
@@ -862,7 +865,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         session.add_asset(
             &url,
             &svg.as_bytes().to_vec(),
@@ -900,7 +904,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         session.add_asset(
             &url_b,
             &svg_b.as_bytes().to_vec(),
@@ -941,7 +946,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         session.add_asset(
             &icon_url,
             &icon.as_bytes().to_vec(),
@@ -981,7 +987,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         session.add_asset(
             &icon_url,
             &icon.as_bytes().to_vec(),
@@ -1010,7 +1017,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -1050,7 +1057,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         html::walk(&mut session, &url, &dom.document);
 
@@ -1092,7 +1099,8 @@ mod passing {
                 silent: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         session.add_asset(
             &Url::parse("https://example.com/doc.pdf").unwrap(),
             &b"%PDF".to_vec(),

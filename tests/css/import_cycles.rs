@@ -33,7 +33,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session = Session::new(None, None, options);
+        let mut session = Session::new(None, None, options).unwrap();
         let url = Url::from_file_path(directory.join("index.html")).unwrap();
 
         embed_css(&mut session, &url, css)
@@ -150,7 +150,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session = Session::new(None, None, options);
+        let mut session = Session::new(None, None, options).unwrap();
         let url = Url::parse(&format!("{}/", origin)).unwrap();
 
         let result = embed_css(&mut session, &url, "@import \"a.css\";");

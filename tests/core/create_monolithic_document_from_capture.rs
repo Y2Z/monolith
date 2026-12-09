@@ -20,7 +20,7 @@ mod passing {
             ..Default::default()
         };
 
-        Session::new(None, None, options)
+        Session::new(None, None, options).unwrap()
     }
 
     fn asset(url: &str, destination: &str, content_type: &str, data: &str) -> CapturedAsset {
