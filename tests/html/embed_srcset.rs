@@ -7,12 +7,10 @@
 
 #[cfg(test)]
 mod passing {
-    use reqwest::Url;
-
     use monolith::core::MonolithOptions;
     use monolith::html;
     use monolith::session::Session;
-    use monolith::url::EMPTY_IMAGE_DATA_URL;
+    use monolith::url::{EMPTY_IMAGE_DATA_URL, Url};
 
     #[test]
     fn small_medium_large() {
@@ -162,12 +160,10 @@ mod passing {
 
 #[cfg(test)]
 mod failing {
-    use reqwest::Url;
-
     use monolith::core::MonolithOptions;
     use monolith::html;
     use monolith::session::Session;
-    use monolith::url::EMPTY_IMAGE_DATA_URL;
+    use monolith::url::{EMPTY_IMAGE_DATA_URL, Url};
 
     #[test]
     fn trailing_comma() {

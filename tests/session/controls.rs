@@ -11,8 +11,7 @@ mod passing {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use reqwest::Url;
-
+    use monolith::url::Url;
     use monolith::{
         FetchRequest, FetchResponse, Fetcher, MonolithError, MonolithEvent, MonolithOptions,
         MonolithOutputFormat, SNAPSHOT_SCRIPT, SavedDocument, Session, create_monolithic_document,

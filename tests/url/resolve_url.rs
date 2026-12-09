@@ -7,9 +7,7 @@
 
 #[cfg(test)]
 mod passing {
-    use reqwest::Url;
-
-    use monolith::url;
+    use monolith::url::{self, Url};
 
     #[test]
     fn basic_httsp_relative() {
@@ -209,9 +207,7 @@ mod passing {
 
 #[cfg(test)]
 mod failing {
-    use reqwest::Url;
-
-    use monolith::url;
+    use monolith::url::{self, Url};
 
     #[test]
     fn from_data_url_to_url_with_no_protocol() {

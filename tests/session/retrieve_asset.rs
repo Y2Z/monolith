@@ -7,12 +7,11 @@
 
 #[cfg(test)]
 mod passing {
-    use reqwest::Url;
     use std::env;
 
     use monolith::core::MonolithOptions;
     use monolith::session::Session;
-    use monolith::url;
+    use monolith::url::{self, Url};
 
     #[test]
     fn read_data_url() {
@@ -100,10 +99,9 @@ mod passing {
 
 #[cfg(test)]
 mod failing {
-    use reqwest::Url;
-
     use monolith::core::{MonolithError, MonolithOptions};
     use monolith::session::Session;
+    use monolith::url::Url;
 
     #[test]
     fn reject_invalid_user_agent() {

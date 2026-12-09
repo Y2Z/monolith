@@ -7,9 +7,7 @@
 
 #[cfg(test)]
 mod passing {
-    use reqwest::Url;
-
-    use monolith::url;
+    use monolith::url::{self, Url};
 
     #[test]
     fn encode_string_with_specific_media_type() {

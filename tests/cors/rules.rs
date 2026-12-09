@@ -7,6 +7,7 @@
 
 #[cfg(test)]
 mod passing {
+    #[cfg(feature = "http")]
     use reqwest::header::{HeaderMap, HeaderValue};
     use url::Url;
 
@@ -16,6 +17,7 @@ mod passing {
         Url::parse(url).unwrap()
     }
 
+    #[cfg(feature = "http")]
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
         let mut headers = HeaderMap::new();
         for (name, value) in pairs {
@@ -107,6 +109,7 @@ mod passing {
         assert!(!file.is_same_origin(&url("https://example.com/font.woff")));
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn what_other_origins_allow() {
         let font = url("https://cdn.test/font.woff");
@@ -149,6 +152,7 @@ mod passing {
         assert!(anonymous.allows(&url("https://site.test/font.woff"), &headers(&[])));
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn pages_with_no_origin_of_their_own() {
         let font = url("https://cdn.test/font.woff");

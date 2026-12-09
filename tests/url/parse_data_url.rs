@@ -7,9 +7,7 @@
 
 #[cfg(test)]
 mod passing {
-    use reqwest::Url;
-
-    use monolith::url;
+    use monolith::url::{self, Url};
 
     #[test]
     fn parse_text_html_base64() {
@@ -138,9 +136,7 @@ mod passing {
 
 #[cfg(test)]
 mod failing {
-    use reqwest::Url;
-
-    use monolith::url;
+    use monolith::url::{self, Url};
 
     #[test]
     fn empty_data_url() {

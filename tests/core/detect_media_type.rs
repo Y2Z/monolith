@@ -7,9 +7,8 @@
 
 #[cfg(test)]
 mod passing {
-    use reqwest::Url;
-
     use monolith::core::detect_media_type;
+    use monolith::url::Url;
 
     // Signatures are padded, since some formats are only recognized with enough of their header present
     // (e.g. WebM needs more than 256 bytes to be told apart from other Matroska files)
@@ -115,9 +114,8 @@ mod passing {
 
 #[cfg(test)]
 mod failing {
-    use reqwest::Url;
-
     use monolith::core::detect_media_type;
+    use monolith::url::Url;
 
     #[test]
     fn unknown_media_type() {
