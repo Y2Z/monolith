@@ -10,7 +10,7 @@ use chrono::Utc;
 use encoding_rs::Encoding;
 use markup5ever_rcdom::Handle;
 use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 
 use crate::cache::{Cache, Exchange};
 use crate::cookies::Cookie;
@@ -22,7 +22,7 @@ use crate::cors::{CorsRequest, PageOrigin, RequestMode};
 use crate::csp::{Destination, Policies, Request, Saved};
 use crate::mhtml::MhtmlArchive;
 use crate::net::{
-    self, Credentials, PrefetchProgress, SizeTracker, recorded_content_security_policy,
+    self, Credentials, Fetcher, PrefetchProgress, SizeTracker, recorded_content_security_policy,
     without_credentials,
 };
 use crate::url::{Url, clean_url, parse_data_url};
@@ -117,6 +117,8 @@ pub struct Session {
     /// Cooperative cancellation flag checked before and during network/DOM work
     cancel: Option<Arc<AtomicBool>>,
     client: Client,
+    /// Custom HTTP(S) transport used instead of the built-in client, if set
+    fetcher: Option<Arc<dyn Fetcher>>,
     pub(crate) cookies: Option<Vec<Cookie>>,
     /// Credentials for HTTP authentication, given along with URLs
     pub(crate) credentials: Credentials,
@@ -202,6 +204,18 @@ impl Session {
             })?;
             header_map.insert(USER_AGENT, value);
         }
+        for (name, value) in &options.headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                MonolithError::InvalidInput(format!("invalid header name \"{}\": {}", name, error))
+            })?;
+            let header_value = HeaderValue::from_str(value).map_err(|error| {
+                MonolithError::InvalidInput(format!(
+                    "invalid header value for \"{}\": {}",
+                    name, error
+                ))
+            })?;
+            header_map.insert(header_name, header_value);
+        }
         let client = Client::builder()
             .timeout(Duration::from_secs(if options.timeout > 0 {
                 options.timeout
@@ -229,6 +243,7 @@ impl Session {
             cancel: None,
             cookies,
             client,
+            fetcher: None,
             credentials: Credentials::default(),
             destination: None,
             environment_encoding: None,
@@ -278,6 +293,11 @@ impl Session {
     /// Installs a callback to receive progress and diagnostic events while saving.
     pub fn set_observer(&mut self, observer: EventObserver) {
         self.observer = Some(observer);
+    }
+
+    /// Installs a custom HTTP(S) fetcher to handle network requests instead of the built-in client.
+    pub fn set_fetcher(&mut self, fetcher: Arc<dyn Fetcher>) {
+        self.fetcher = Some(fetcher);
     }
 
     pub(crate) fn emit(&self, event: MonolithEvent) {
@@ -797,6 +817,7 @@ impl Session {
         let (entries, learned) = net::prefetch_assets_with_credentials(
             net::Requester {
                 client: &self.client,
+                fetcher: self.fetcher.as_deref(),
                 cookies: self.cookies.as_deref(),
                 credentials: &self.credentials,
                 cors: None,
@@ -1151,6 +1172,7 @@ impl Session {
             let result = net::fetch_cors_asset_with_credentials(
                 &net::Requester {
                     client: &self.client,
+                    fetcher: self.fetcher.as_deref(),
                     cookies: self.cookies.as_deref(),
                     credentials: &self.credentials,
                     cors: cors.as_ref(),

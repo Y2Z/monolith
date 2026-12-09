@@ -33,7 +33,8 @@ use crate::cookies::Cookie;
 use crate::core::{MonolithOptions, print_error_message, print_info_message};
 use crate::net::{Credentials, is_domain_allowed};
 use crate::replay::{
-    CapturedAsset, CapturedPage, HttpDetails, Redirect, set_content_type, with_utf8_charset,
+    CapturedAsset, CapturedPage, HttpDetails, Redirect, SNAPSHOT_SCRIPT, set_content_type,
+    with_utf8_charset,
 };
 use crate::session::Session;
 
@@ -205,80 +206,6 @@ const SCROLL_TO_TOP_SCRIPT: &str = r#"(() => {
             element.scrollTop = 0;
         }
     }
-})()"#;
-
-// Makes the document's current state a part of its HTML, then serializes it.
-// Passwords stay out, that's the only thing here which could've been typed in by a script
-// and yet shouldn't end up in a file.
-// Nonces are hidden from the markup, they get to be in it again (policies of the page name
-// elements by them, see csp.rs); STYLE elements made out of constructed stylesheets aren't up to
-// policies, they get marked as such.
-const SNAPSHOT_SCRIPT: &str = r#"(() => {
-    const adoptedStyleMarker = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-        byte.toString(16).padStart(2, "0"),
-    ).join("");
-    const rules = (sheet) => {
-        try {
-            return Array.from(sheet.cssRules, (rule) => rule.cssText).join("\n");
-        } catch (error) {
-            return "";
-        }
-    };
-    const freeze = (root) => {
-        // CSS-in-JS libraries insert their rules directly, those never appear in the markup
-        for (const style of root.querySelectorAll("style")) {
-            if (style.sheet && !style.textContent.trim()) {
-                style.textContent = rules(style.sheet);
-                // What's been allowed in empty can't be checked again with what's in it now
-                style.setAttribute("data-monolith-adopted", adoptedStyleMarker);
-            }
-        }
-        for (const element of root.querySelectorAll("[nonce]")) {
-            if (element.nonce) {
-                element.setAttribute("nonce", element.nonce);
-            }
-        }
-        for (const sheet of root.adoptedStyleSheets || []) {
-            const style = document.createElement("style");
-            style.textContent = rules(sheet);
-            style.setAttribute("data-monolith-adopted", adoptedStyleMarker);
-            (root === document ? document.head : root).appendChild(style);
-        }
-        for (const input of root.querySelectorAll("input")) {
-            if (input.type === "checkbox" || input.type === "radio") {
-                input.toggleAttribute("checked", input.checked);
-            } else if (input.type !== "password" && input.type !== "file") {
-                input.setAttribute("value", input.value);
-            }
-        }
-        for (const textarea of root.querySelectorAll("textarea")) {
-            textarea.textContent = textarea.value;
-        }
-        for (const option of root.querySelectorAll("option")) {
-            option.toggleAttribute("selected", option.selected);
-        }
-        // Web components keep their contents out of the markup, this is what brings them back
-        for (const element of root.querySelectorAll("*")) {
-            if (element.shadowRoot) {
-                freeze(element.shadowRoot);
-                const template = document.createElement("template");
-                template.setAttribute("shadowrootmode", element.shadowRoot.mode);
-                template.innerHTML = element.shadowRoot.innerHTML;
-                element.prepend(template);
-            }
-        }
-    };
-    freeze(document);
-    const doctype = document.doctype
-        ? new XMLSerializer().serializeToString(document.doctype)
-        : "";
-    return JSON.stringify({
-        contentType: document.contentType,
-        html: doctype + document.documentElement.outerHTML,
-        adoptedStyleMarker,
-        title: document.title,
-        url: location.href,
-    });
 })()"#;
 
 // Anything larger than this has to be retrieved again by Monolith
