@@ -124,4 +124,27 @@ mod passing {
 
         assert!(String::from_utf8_lossy(&doc.data).contains("<style>"));
     }
+
+    #[test]
+    fn parses_snapshot_json() {
+        let json = r#"{
+            "contentType": "text/html",
+            "html": "<!doctype html><html><head><title>Snap</title></head><body>Hi</body></html>",
+            "adoptedStyleMarker": "abc123",
+            "title": "Snap",
+            "url": "https://example.com/page"
+        }"#;
+
+        let page = CapturedPage::from_snapshot_json(json).unwrap();
+
+        assert_eq!(page.content_type, "text/html");
+        assert_eq!(page.title, "Snap");
+        assert_eq!(page.url, "https://example.com/page");
+        assert_eq!(page.adopted_style_marker.as_deref(), Some("abc123"));
+        assert!(page.html.contains("<body>Hi</body>"));
+        assert!(page.assets.is_empty());
+
+        assert!(CapturedPage::from_snapshot_json("not json").is_err());
+        assert!(CapturedPage::from_snapshot_json("[]").is_err());
+    }
 }

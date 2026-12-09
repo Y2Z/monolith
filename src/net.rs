@@ -212,7 +212,7 @@ impl Ctx<'_> {
 /// Credentials for HTTP authentication, by origin: once given for a site, they go along with
 /// everything that gets retrieved from it, the way browsers do it. URLs never keep them,
 /// they'd end up in saved documents otherwise.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Credentials {
     by_origin: HashMap<String, (String, Option<String>)>,
 }

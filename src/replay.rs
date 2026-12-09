@@ -7,11 +7,11 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use chrono::{DateTime, TimeZone, Utc};
 use encoding_rs::Encoding;
-use serde_json::json;
+use serde_json::{Value, json};
 use url::Url;
 
 use crate::cache::Exchange;
-use crate::core::parse_media_type;
+use crate::core::{MonolithError, parse_media_type};
 use crate::cors::was_blocked;
 use crate::css::decode_stylesheet;
 use crate::source_maps::remove_source_map_reference_from_text;
@@ -75,6 +75,30 @@ pub struct CapturedPage {
     pub adopted_style_marker: Option<String>,
     pub title: String,
     pub url: String,
+}
+
+impl CapturedPage {
+    /// Parses the JSON string returned by evaluating [`SNAPSHOT_SCRIPT`] in a browser
+    /// or webview into a [`CapturedPage`].
+    pub fn from_snapshot_json(json: &str) -> Result<CapturedPage, MonolithError> {
+        let snapshot: Value = serde_json::from_str(json).map_err(|error| {
+            MonolithError::InvalidInput(format!("invalid snapshot JSON: {}", error))
+        })?;
+        if !snapshot.is_object() {
+            return Err(MonolithError::InvalidInput(
+                "invalid snapshot JSON: expected an object".to_string(),
+            ));
+        }
+
+        Ok(CapturedPage {
+            assets: vec![],
+            content_type: snapshot["contentType"].as_str().unwrap_or("").to_string(),
+            html: snapshot["html"].as_str().unwrap_or("").to_string(),
+            adopted_style_marker: snapshot["adoptedStyleMarker"].as_str().map(str::to_string),
+            title: snapshot["title"].as_str().unwrap_or("").to_string(),
+            url: snapshot["url"].as_str().unwrap_or("").to_string(),
+        })
+    }
 }
 
 /// A response stored in an archive, the way it left the server.
