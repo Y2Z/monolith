@@ -39,34 +39,66 @@ use crate::url::{clean_url, create_data_url, is_windows_drive_path, resolve_url}
 use crate::warc::{decompress_warc, is_warc, parse_warc};
 use crate::webarchive::{is_webarchive, parse_webarchive};
 
-#[derive(Debug)]
-pub struct MonolithError {
-    details: String,
-}
+const NO_ARCHIVE_URL_ERROR: &str = "document has no URL to be archived under, -b can provide one";
 
-impl MonolithError {
-    fn new(msg: &str) -> MonolithError {
-        MonolithError {
-            details: msg.to_string(),
-        }
-    }
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum MonolithError {
+    /// Invalid or unsupported target URL/path, or invalid configuration option
+    InvalidInput(String),
+    /// Unknown or unsupported character encoding
+    Encoding(String),
+    /// Failed to fetch or read a network resource
+    Network(String),
+    /// Remote server responded with a non-OK HTTP status
+    HttpStatus { url: String, status: u16 },
+    /// Request was blocked by domain rules, CORS, CSP, or security policy
+    Blocked(String),
+    /// Archive parsing or lookup failed
+    Archive(String),
+    /// Browser rendering failed
+    Browser(String),
+    /// Filesystem or stream I/O error
+    Io(io::Error),
+    /// Operation was cancelled before completion
+    Cancelled,
+    /// An asset or the document exceeded a configured size limit
+    SizeLimitExceeded { url: String, limit: u64 },
 }
 
 impl From<io::Error> for MonolithError {
     fn from(error: io::Error) -> MonolithError {
-        MonolithError::new(&error.to_string())
+        MonolithError::Io(error)
     }
 }
 
 impl fmt::Display for MonolithError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.details)
+        match self {
+            MonolithError::InvalidInput(msg)
+            | MonolithError::Encoding(msg)
+            | MonolithError::Network(msg)
+            | MonolithError::Blocked(msg)
+            | MonolithError::Archive(msg)
+            | MonolithError::Browser(msg) => write!(f, "{}", msg),
+            MonolithError::HttpStatus { url, status } => {
+                write!(f, "{} (HTTP {})", url, status)
+            }
+            MonolithError::Io(error) => write!(f, "{}", error),
+            MonolithError::Cancelled => write!(f, "operation cancelled"),
+            MonolithError::SizeLimitExceeded { url, limit } => {
+                write!(f, "{} (exceeds {} byte limit)", url, limit)
+            }
+        }
     }
 }
 
 impl Error for MonolithError {
-    fn description(&self) -> &str {
-        &self.details
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            MonolithError::Io(error) => Some(error),
+            _ => None,
+        }
     }
 }
 
@@ -289,7 +321,7 @@ fn create_monolithic_document_from_bytes(
         if let Some(custom_output_encoding) = session.options.encoding.clone()
             && Encoding::for_label_no_replacement(custom_output_encoding.as_bytes()).is_none()
         {
-            return Err(MonolithError::new(&format!(
+            return Err(MonolithError::Encoding(format!(
                 "unknown encoding \"{}\"",
                 custom_output_encoding
             )));
@@ -306,7 +338,7 @@ fn create_monolithic_document_from_bytes(
             true => parse_warc(&input_data, wanted_url.as_deref()),
             false => parse_har(&input_data, wanted_url.as_deref()),
         }
-        .map_err(|error| MonolithError::new(&error))?;
+        .map_err(MonolithError::Archive)?;
         // Whatever isn't in the archive stays missing
         session.go_offline();
 
@@ -343,15 +375,19 @@ fn create_monolithic_document_from_bytes(
     // the only source of its assets
     if is_mhtml(&input_data) {
         let archive_url: Option<Url> = input_target.as_deref().and_then(|t| Url::parse(t).ok());
-        archive = Some(
-            parse_mhtml(&input_data, archive_url.as_ref())
-                .ok_or(MonolithError::new("could not unpack MHTML archive"))?,
-        );
+        let Some(unpacked) = parse_mhtml(&input_data, archive_url.as_ref()) else {
+            return Err(MonolithError::Archive(
+                "could not unpack MHTML archive".to_string(),
+            ));
+        };
+        archive = Some(unpacked);
     } else if is_webarchive(&input_data) {
-        archive = Some(
-            parse_webarchive(&input_data)
-                .ok_or(MonolithError::new("could not unpack WebArchive"))?,
-        );
+        let Some(unpacked) = parse_webarchive(&input_data) else {
+            return Err(MonolithError::Archive(
+                "could not unpack WebArchive".to_string(),
+            ));
+        };
+        archive = Some(unpacked);
     }
 
     let (input_data, input_encoding, input_target) = if let Some(archive) = archive {
@@ -414,9 +450,7 @@ fn create_monolithic_document_from_bytes(
             .as_ref()
             .and_then(usable)
             .or(session.options.base_url.as_ref().and_then(usable))
-            .ok_or(MonolithError::new(
-                "document has no URL to be archived under, -b can provide one",
-            ))?;
+            .ok_or_else(|| MonolithError::InvalidInput(NO_ARCHIVE_URL_ERROR.to_string()))?;
         session.record_resource(
             &document_url,
             &input_data,
@@ -538,12 +572,15 @@ fn create_monolithic_document_from_bytes(
                     // Relative paths could work for documents saved from filesystem
                     let path: &Path = Path::new(&custom_base_url);
                     if path.exists() {
-                        match Url::from_file_path(fs::canonicalize(path).unwrap()) {
-                            Ok(file_url) => {
+                        match fs::canonicalize(path)
+                            .ok()
+                            .and_then(|canonical| Url::from_file_path(canonical).ok())
+                        {
+                            Some(file_url) => {
                                 base_url = file_url;
                             }
-                            Err(_) => {
-                                return Err(MonolithError::new(&format!(
+                            None => {
+                                return Err(MonolithError::InvalidInput(format!(
                                     "could not map given path to base URL \"{}\"",
                                     custom_base_url
                                 )));
@@ -749,7 +786,9 @@ fn create_monolithic_document_from_bytes(
 pub fn create_monolithic_document(mut session: Session, target: String) -> MonolithResult {
     // Check if target was provided
     if target.is_empty() {
-        return Err(MonolithError::new("no target specified"));
+        return Err(MonolithError::InvalidInput(
+            "no target specified".to_string(),
+        ));
     }
 
     // Validate options
@@ -758,7 +797,7 @@ pub fn create_monolithic_document(mut session: Session, target: String) -> Monol
         if let Some(custom_encoding) = session.options.encoding.clone()
             && Encoding::for_label_no_replacement(custom_encoding.as_bytes()).is_none()
         {
-            return Err(MonolithError::new(&format!(
+            return Err(MonolithError::Encoding(format!(
                 "unknown encoding \"{}\"",
                 custom_encoding
             )));
@@ -783,8 +822,7 @@ pub fn create_monolithic_document(mut session: Session, target: String) -> Monol
 
     #[cfg(feature = "browser")]
     if session.options.browser {
-        let page = render_page(target_url.as_str(), &session)
-            .map_err(|error| MonolithError::new(&error))?;
+        let page = render_page(target_url.as_str(), &session).map_err(MonolithError::Browser)?;
 
         if is_captured_document(&page) || session.is_recording() {
             return create_monolithic_document_from_capture(session, page);
@@ -817,9 +855,9 @@ pub fn create_monolithic_document(mut session: Session, target: String) -> Monol
                                 .as_deref()
                                 .and_then(|url| Url::parse(url).ok())
                                 .filter(|url| url.scheme() != "data")
-                                .ok_or(MonolithError::new(
-                                    "document has no URL to be archived under, -b can provide one",
-                                ))?,
+                                .ok_or_else(|| {
+                                    MonolithError::InvalidInput(NO_ARCHIVE_URL_ERROR.to_string())
+                                })?,
                             false => final_url.clone(),
                         };
                         session.record_resource(
@@ -844,12 +882,14 @@ pub fn create_monolithic_document(mut session: Session, target: String) -> Monol
                 data = retrieved_data;
                 document_encoding = Some(charset);
             }
-            Err(_) => {
-                return Err(MonolithError::new("could not retrieve target document"));
+            Err(error) => {
+                return Err(error);
             }
         }
     } else {
-        return Err(MonolithError::new("unsupported target"));
+        return Err(MonolithError::InvalidInput(
+            "unsupported target".to_string(),
+        ));
     }
 
     create_monolithic_document_from_data(
@@ -864,7 +904,9 @@ pub fn create_monolithic_document(mut session: Session, target: String) -> Monol
 /// and what's neither a URL nor a path is assumed to be a website.
 pub fn parse_target(target: &str) -> Result<Url, MonolithError> {
     if target.is_empty() {
-        return Err(MonolithError::new("no target specified"));
+        return Err(MonolithError::InvalidInput(
+            "no target specified".to_string(),
+        ));
     }
 
     let target_str = target;
@@ -872,7 +914,7 @@ pub fn parse_target(target: &str) -> Result<Url, MonolithError> {
         Ok(target_url) if !is_windows_drive_path(target_str) => match target_url.scheme() {
             "data" | "file" | "http" | "https" => target_url,
             unsupported_scheme => {
-                return Err(MonolithError::new(&format!(
+                return Err(MonolithError::InvalidInput(format!(
                     "unsupported target URL scheme \"{}\"",
                     unsupported_scheme
                 )));
@@ -885,12 +927,12 @@ pub fn parse_target(target: &str) -> Result<Url, MonolithError> {
             match path.exists() {
                 true => match path.is_file() {
                     true => {
-                        let canonical_path = fs::canonicalize(path).unwrap();
+                        let canonical_path = fs::canonicalize(path)?;
 
                         match Url::from_file_path(canonical_path) {
                             Ok(url) => url,
                             Err(_) => {
-                                return Err(MonolithError::new(&format!(
+                                return Err(MonolithError::InvalidInput(format!(
                                     "could not generate file URL out of given path \"{}\"",
                                     target_str
                                 )));
@@ -898,7 +940,7 @@ pub fn parse_target(target: &str) -> Result<Url, MonolithError> {
                         }
                     }
                     false => {
-                        return Err(MonolithError::new(&format!(
+                        return Err(MonolithError::InvalidInput(format!(
                             "local target \"{}\" is not a file",
                             target_str
                         )));
@@ -908,7 +950,7 @@ pub fn parse_target(target: &str) -> Result<Url, MonolithError> {
                     // It is not a FS path, now we do what browsers do:
                     // prepend "http://" and hope it points to a website
                     Url::parse(&format!("http://{}", target_str)).map_err(|_| {
-                        MonolithError::new(&format!(
+                        MonolithError::InvalidInput(format!(
                             "could not make sense of target \"{}\"",
                             target_str
                         ))
@@ -950,8 +992,7 @@ pub fn probe_target(mut session: Session, target: &str) -> Result<ProbedTarget, 
 
     #[cfg(feature = "browser")]
     if session.options.browser {
-        let page = render_page(target_url.as_str(), &session)
-            .map_err(|error| MonolithError::new(&error))?;
+        let page = render_page(target_url.as_str(), &session).map_err(MonolithError::Browser)?;
         let url = Url::parse(&page.url)
             .map(|url| session.take_credentials(&url))
             .unwrap_or(target_url);
@@ -963,9 +1004,7 @@ pub fn probe_target(mut session: Session, target: &str) -> Result<ProbedTarget, 
         });
     }
 
-    let (data, url, media_type, charset) = session
-        .retrieve_asset(&target_url, &target_url)
-        .map_err(|_| MonolithError::new("could not retrieve target document"))?;
+    let (data, url, media_type, charset) = session.retrieve_asset(&target_url, &target_url)?;
     let is_document = media_type.eq_ignore_ascii_case("text/html")
         || media_type.eq_ignore_ascii_case("application/xhtml+xml");
     let title = match is_document || is_archive(&data) {
@@ -1050,7 +1089,7 @@ pub fn read_archives(archives: Vec<Vec<u8>>) -> Result<Vec<Arc<Vec<u8>>>, Monoli
         } else if is_har(&data) || is_mhtml(&data) || is_webarchive(&data) {
             others.push(Arc::new(data));
         } else {
-            return Err(MonolithError::new(&format!(
+            return Err(MonolithError::Archive(format!(
                 "archive #{} is neither WARC, HAR, MHTML, nor WebArchive",
                 index + 1
             )));
@@ -1088,10 +1127,7 @@ fn archive_with(session: &Session, url: &Url) -> Result<Arc<Vec<u8>>, MonolithEr
             .is_some_and(|root_url| clean_url(root_url) == wanted)
         })
         .cloned()
-        .ok_or(MonolithError::new(&format!(
-            "none of the archives have {}",
-            url
-        )))
+        .ok_or_else(|| MonolithError::Archive(format!("none of the archives have {}", url)))
 }
 
 /// Title of an HTML document, decoded the way the document would be.

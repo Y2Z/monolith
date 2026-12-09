@@ -13,7 +13,9 @@ use reqwest::{StatusCode, Version};
 
 use crate::cache::Exchange;
 use crate::cookies::Cookie;
-use crate::core::{MonolithOptions, parse_media_type, print_error_message, print_info_message};
+use crate::core::{
+    MonolithError, MonolithOptions, parse_media_type, print_error_message, print_info_message,
+};
 use crate::cors::{CorsRequest, PageOrigin, RequestMode};
 use crate::css::{decode_css, is_image_url_prop};
 use crate::html::{
@@ -215,21 +217,21 @@ pub fn request_headers(cookies: Option<&[Cookie]>, parent_url: &Url, url: &Url) 
             .filter(|cookie| !cookie.is_expired() && cookie.matches_url(url.as_str()))
             .map(|cookie| format!("{}={}", cookie.name, cookie.value))
             .collect();
-        if !cookie_values.is_empty() {
-            headers.insert(
-                COOKIE,
-                HeaderValue::from_str(&cookie_values.join("; ")).unwrap(),
-            );
+        if !cookie_values.is_empty()
+            && let Ok(value) = HeaderValue::from_str(&cookie_values.join("; "))
+        {
+            headers.insert(COOKIE, value);
         }
     }
     // Add referer header for page resource requests, but never send where secure pages are over
     // connections that aren't
     let is_downgrade = parent_url.scheme() == "https" && url.scheme() != "https";
-    if ["https", "http"].contains(&parent_url.scheme()) && parent_url != url && !is_downgrade {
-        headers.insert(
-            REFERER,
-            HeaderValue::from_str(get_referer_url(parent_url.clone()).as_str()).unwrap(),
-        );
+    if ["https", "http"].contains(&parent_url.scheme())
+        && parent_url != url
+        && !is_downgrade
+        && let Ok(value) = HeaderValue::from_str(get_referer_url(parent_url.clone()).as_str())
+    {
+        headers.insert(REFERER, value);
     }
 
     headers
@@ -302,7 +304,7 @@ pub fn fetch_remote_asset(
     parent_url: &Url,
     url: &Url,
     exchanges: Option<&mut Vec<Exchange>>,
-) -> Result<(Asset, Option<String>), reqwest::Error> {
+) -> Result<(Asset, Option<String>), MonolithError> {
     let requester = Requester {
         client,
         cookies,
@@ -315,7 +317,10 @@ pub fn fetch_remote_asset(
             Ok(((data, url, media_type, charset), policy))
         }
         // Only CORS requests can get blocked
-        Outcome::Blocked => Err(client.get("").send().unwrap_err()),
+        Outcome::Blocked => Err(MonolithError::Blocked(format!(
+            "{} (blocked by CORS)",
+            clean_url(without_credentials(url))
+        ))),
     }
 }
 
@@ -327,7 +332,7 @@ pub fn fetch_cors_asset(
     parent_url: &Url,
     url: &Url,
     exchanges: Option<&mut Vec<Exchange>>,
-) -> Result<Option<(Asset, Option<String>)>, reqwest::Error> {
+) -> Result<Option<(Asset, Option<String>)>, MonolithError> {
     match fetch(requester, options, parent_url, url, exchanges, None)? {
         Outcome::Asset(data, url, media_type, charset, policy) => {
             Ok(Some(((data, url, media_type, charset), policy)))
@@ -344,7 +349,7 @@ pub(crate) fn fetch_cors_asset_with_credentials(
     url: &Url,
     exchanges: Option<&mut Vec<Exchange>>,
     learned_credentials: &mut Credentials,
-) -> Result<Option<(Asset, Option<String>)>, reqwest::Error> {
+) -> Result<Option<(Asset, Option<String>)>, MonolithError> {
     match fetch(
         requester,
         options,
@@ -409,7 +414,7 @@ fn fetch(
     url: &Url,
     mut exchanges: Option<&mut Vec<Exchange>>,
     mut learned_credentials: Option<&mut Credentials>,
-) -> Result<Outcome, reqwest::Error> {
+) -> Result<Outcome, MonolithError> {
     let Requester {
         client,
         cookies,
@@ -427,7 +432,10 @@ fn fetch(
             print_error_message(&format!("{} (domain not allowed)", cache_key));
         }
 
-        return Err(client.get("").send().unwrap_err());
+        return Err(MonolithError::Blocked(format!(
+            "{} (domain not allowed)",
+            cache_key
+        )));
     }
 
     let mut current_url: Url = url.clone();
@@ -440,8 +448,10 @@ fn fetch(
             parent_url,
             &current_url,
         );
-        if let Some(origin) = cors.and_then(|cors| cors.origin_header_for(&current_url)) {
-            sent_headers.insert(ORIGIN, HeaderValue::from_str(origin).unwrap());
+        if let Some(origin) = cors.and_then(|cors| cors.origin_header_for(&current_url))
+            && let Ok(value) = HeaderValue::from_str(origin)
+        {
+            sent_headers.insert(ORIGIN, value);
         }
         let mut request = client
             .get(current_url.as_str())
@@ -456,7 +466,7 @@ fn fetch(
                     print_error_message(&format!("{} ({})", cache_key, error));
                 }
 
-                return Err(client.get("").send().unwrap_err());
+                return Err(MonolithError::Network(format!("{} ({})", cache_key, error)));
             }
         };
 
@@ -492,7 +502,11 @@ fn fetch(
                 print_error_message(&format!("{} ({})", cache_key, reason));
             }
 
-            return Err(client.get("").send().unwrap_err());
+            let message = format!("{} ({})", cache_key, reason);
+            return Err(match reason {
+                "redirect target is blocked" => MonolithError::Blocked(message),
+                _ => MonolithError::Network(message),
+            });
         }
         current_url = take_credentials(
             &mut credentials,
@@ -506,8 +520,9 @@ fn fetch(
         .then(|| create_exchange(options, &current_url, &sent_headers, &response));
 
     if !options.ignore_errors && response.status() != reqwest::StatusCode::OK {
+        let status = response.status();
         if !options.silent {
-            print_error_message(&format!("{} ({})", cache_key, response.status()));
+            print_error_message(&format!("{} ({})", cache_key, status));
         }
 
         // Archives keep what went wrong too
@@ -516,8 +531,10 @@ fn fetch(
             exchanges.push(exchange);
         }
 
-        // Provoke error
-        return Err(client.get("").send().unwrap_err());
+        return Err(MonolithError::HttpStatus {
+            url: cache_key,
+            status: status.as_u16(),
+        });
     }
 
     let response_url: Url = response.url().clone();
@@ -566,7 +583,7 @@ fn fetch(
                 print_error_message(&format!("{} ({})", cache_key, error));
             }
 
-            return Err(error);
+            return Err(MonolithError::Network(format!("{} ({})", cache_key, error)));
         }
     };
 

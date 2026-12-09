@@ -19,7 +19,7 @@ mod passing {
         // Keeps favicons from being requested
         options.remove_images = true;
 
-        Session::new(None, None, options)
+        Session::new(None, None, options).unwrap()
     }
 
     #[test]

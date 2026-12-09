@@ -13,7 +13,7 @@ mod helpers {
             ..Default::default()
         };
 
-        Session::new(None, None, options)
+        Session::new(None, None, options).unwrap()
     }
 
     pub fn response(url: &str, status: u16, headers: &[(&str, &str)], body: &[u8]) -> Exchange {
@@ -220,7 +220,7 @@ mod failing {
 
     #[test]
     fn records_nothing_for_other_formats() {
-        let mut session = Session::new(None, None, Default::default());
+        let mut session = Session::new(None, None, Default::default()).unwrap();
         session.record_exchange(super::helpers::page());
 
         assert!(session.cache().is_none());

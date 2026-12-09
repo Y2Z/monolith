@@ -835,16 +835,20 @@ impl MonolithApp {
                     .as_ref()
                     .map(|file| file.path().display().to_string()),
             );
-            let mut session: Session = Session::new(Some(cache), None, options);
-            let output_encoding = Arc::new(OnceLock::<String>::new());
-            session.output_encoding = Some(Arc::clone(&output_encoding));
-            session.prefetch_progress = Some(progress);
+            let result = Session::new(Some(cache), None, options)
+                .map_err(|error| error.to_string())
+                .and_then(|mut session| {
+                    let output_encoding = Arc::new(OnceLock::<String>::new());
+                    session.output_encoding = Some(Arc::clone(&output_encoding));
+                    session.prefetch_progress = Some(progress);
 
-            let result = save_document(session, target, &output_path, format).map(|path| {
-                let detected_encoding = output_encoding.get().map(|label| encoding_name(label));
-                let encoding = chosen_encoding.map(str::to_string).or(detected_encoding);
-                (path, encoding)
-            });
+                    save_document(session, target, &output_path, format).map(|path| {
+                        let detected_encoding =
+                            output_encoding.get().map(|label| encoding_name(label));
+                        let encoding = chosen_encoding.map(str::to_string).or(detected_encoding);
+                        (path, encoding)
+                    })
+                });
 
             // The session (and its cache database) is gone by now,
             // so dropping the temp file removes the database from disk

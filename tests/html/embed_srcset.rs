@@ -22,7 +22,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
         let embedded_css =
             html::embed_srcset(&mut session, &Url::parse("data:,").unwrap(), srcset_value);
 
@@ -43,7 +43,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
         let embedded_css =
             html::embed_srcset(&mut session, &Url::parse("data:,").unwrap(), srcset_value);
 
@@ -61,7 +61,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
         let embedded_css =
             html::embed_srcset(&mut session, &Url::parse("data:,").unwrap(), srcset_value);
 
@@ -79,7 +79,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
         let embedded_css =
             html::embed_srcset(&mut session, &Url::parse("data:,").unwrap(), srcset_value);
 
@@ -97,7 +97,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
         let embedded_css =
             html::embed_srcset(&mut session, &Url::parse("data:,").unwrap(), srcset_value);
 
@@ -118,7 +118,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
         let embedded_css =
             html::embed_srcset(&mut session, &Url::parse("data:,").unwrap(), srcset_value);
 
@@ -139,7 +139,7 @@ mod passing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
         let embedded_css =
             html::embed_srcset(&mut session, &Url::parse("data:,").unwrap(), srcset_value);
 
@@ -177,7 +177,7 @@ mod failing {
             silent: true,
             ..Default::default()
         };
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
         let embedded_css =
             html::embed_srcset(&mut session, &Url::parse("data:,").unwrap(), srcset_value);
 

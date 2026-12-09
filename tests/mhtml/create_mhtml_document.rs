@@ -32,7 +32,7 @@ mod passing {
             output_format,
             ..Default::default()
         };
-        Session::new(None, None, options)
+        Session::new(None, None, options).unwrap()
     }
 
     #[test]

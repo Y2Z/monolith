@@ -21,7 +21,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         // If both source and target are data URLs,
         //  ensure the result contains target data URL
@@ -50,7 +50,7 @@ mod passing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         let file_url_protocol: &str = if cfg!(windows) { "file:///" } else { "file://" };
 
@@ -102,8 +102,22 @@ mod passing {
 mod failing {
     use reqwest::Url;
 
-    use monolith::core::MonolithOptions;
+    use monolith::core::{MonolithError, MonolithOptions};
     use monolith::session::Session;
+
+    #[test]
+    fn reject_invalid_user_agent() {
+        let options = MonolithOptions {
+            user_agent: Some("bad\r\nheader".to_string()),
+            silent: true,
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            Session::new(None, None, options),
+            Err(MonolithError::InvalidInput(_))
+        ));
+    }
 
     #[test]
     fn read_local_file_with_data_url_parent() {
@@ -112,17 +126,16 @@ mod failing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         // Inclusion of local assets from data URL sources should not be allowed
-        assert!(
-            session
-                .retrieve_asset(
-                    &Url::parse("data:text/html;base64,SoUrCe").unwrap(),
-                    &Url::parse("file:///etc/passwd").unwrap(),
-                )
-                .is_err()
-        );
+        assert!(matches!(
+            session.retrieve_asset(
+                &Url::parse("data:text/html;base64,SoUrCe").unwrap(),
+                &Url::parse("file:///etc/passwd").unwrap(),
+            ),
+            Err(MonolithError::Blocked(_))
+        ));
     }
 
     #[test]
@@ -132,16 +145,15 @@ mod failing {
             ..Default::default()
         };
 
-        let mut session: Session = Session::new(None, None, options);
+        let mut session: Session = Session::new(None, None, options).unwrap();
 
         // Inclusion of local assets from remote sources should not be allowed
-        assert!(
-            session
-                .retrieve_asset(
-                    &Url::parse("https://kernel.org/").unwrap(),
-                    &Url::parse("file:///etc/passwd").unwrap(),
-                )
-                .is_err()
-        );
+        assert!(matches!(
+            session.retrieve_asset(
+                &Url::parse("https://kernel.org/").unwrap(),
+                &Url::parse("file:///etc/passwd").unwrap(),
+            ),
+            Err(MonolithError::Blocked(_))
+        ));
     }
 }

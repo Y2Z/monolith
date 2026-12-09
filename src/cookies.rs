@@ -24,10 +24,9 @@ impl Cookie {
             return false; // Session, never expires
         }
 
-        let start = SystemTime::now();
-        let since_the_epoch = start
-            .duration_since(UNIX_EPOCH)
-            .expect("Time went backwards");
+        let Ok(since_the_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+            return false;
+        };
 
         self.expires < since_the_epoch.as_secs()
     }

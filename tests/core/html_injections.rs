@@ -24,7 +24,7 @@ mod passing {
     }
 
     fn save(html: &str, options: MonolithOptions) -> Vec<u8> {
-        let session = Session::new(None, None, options);
+        let session = Session::new(None, None, options).unwrap();
         create_monolithic_document_from_data(session, html.as_bytes().to_vec(), None, None)
             .unwrap()
             .0
