@@ -7,7 +7,7 @@
 //!
 //! Cargo runs test targets in alphabetical order, this name keeps these after the unit tests.
 
-#![cfg(feature = "browser")]
+#![cfg(all(feature = "browser", feature = "cli"))]
 
 #[path = "system/support.rs"]
 mod support;

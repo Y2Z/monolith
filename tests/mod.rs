@@ -1,6 +1,7 @@
 #[cfg(feature = "browser")]
 mod browser;
 mod cache;
+#[cfg(feature = "cli")]
 mod cli;
 mod cookies;
 mod core;

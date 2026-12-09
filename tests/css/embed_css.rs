@@ -7,12 +7,10 @@
 
 #[cfg(test)]
 mod passing {
-    use reqwest::Url;
-
     use monolith::core::MonolithOptions;
     use monolith::css::{embed_css, embed_stylesheet};
     use monolith::session::Session;
-    use monolith::url::EMPTY_IMAGE_DATA_URL;
+    use monolith::url::{EMPTY_IMAGE_DATA_URL, Url};
 
     /// Extracts the first data URL out of serialized CSS and decodes it
     fn first_embedded_data_url(css: &str) -> (String, String) {

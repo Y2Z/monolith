@@ -10,13 +10,12 @@ mod passing {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use reqwest::Url;
-
     use monolith::cache::Cache;
     use monolith::core::{MonolithError, MonolithOptions, create_monolithic_document};
     use monolith::net::{FetchRequest, FetchResponse, Fetcher};
     use monolith::replay::SNAPSHOT_SCRIPT;
     use monolith::session::{MonolithEvent, Session};
+    use monolith::url::Url;
 
     struct MockFetcher {
         responses: HashMap<String, FetchResponse>,
@@ -119,10 +118,21 @@ mod passing {
         );
 
         let events = events.lock().unwrap();
-        let saw_progress = events
-            .iter()
-            .any(|event| matches!(event, MonolithEvent::Progress { .. }));
-        assert!(saw_progress);
+        let saw_fetched = events.iter().any(|event| {
+            matches!(
+                event,
+                MonolithEvent::Fetched { final_url, .. }
+                    if final_url == "https://example.com/final.css"
+            )
+        });
+        assert!(saw_fetched);
+        #[cfg(feature = "threads")]
+        {
+            let saw_progress = events
+                .iter()
+                .any(|event| matches!(event, MonolithEvent::Progress { .. }));
+            assert!(saw_progress);
+        }
     }
 
     #[test]

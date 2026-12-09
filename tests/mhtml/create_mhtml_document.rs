@@ -7,15 +7,19 @@
 
 #[cfg(test)]
 mod passing {
+    #[cfg(feature = "cli")]
     use std::env;
     use std::fs;
+    #[cfg(feature = "cli")]
     use std::path::MAIN_SEPARATOR;
     use url::Url;
 
     use monolith::core::{
         MonolithOptions, MonolithOutputFormat, create_monolithic_document_from_data,
     };
-    use monolith::mhtml::{MHTML_BOUNDARY, parse_mhtml};
+    #[cfg(feature = "cli")]
+    use monolith::mhtml::MHTML_BOUNDARY;
+    use monolith::mhtml::parse_mhtml;
     use monolith::session::Session;
     use monolith::url::parse_data_url;
 
@@ -94,6 +98,7 @@ mod passing {
         );
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn local_file_to_mhtml_and_back() {
         let cwd: String = env::current_dir()

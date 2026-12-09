@@ -82,6 +82,7 @@ winresource = { version = "=0.1.31", optional = true } # Used for embedding the 
 
 [dev-dependencies]
 assert_cmd = "=2.2.2"
+tempfile = "=3.27.0"
 
 [features]
 default = ["browser", "cli", "disk-cache", "http", "threads"]
