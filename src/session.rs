@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -21,7 +22,8 @@ use crate::cors::{CorsRequest, PageOrigin, RequestMode};
 use crate::csp::{Destination, Policies, Request, Saved};
 use crate::mhtml::MhtmlArchive;
 use crate::net::{
-    self, Credentials, PrefetchProgress, recorded_content_security_policy, without_credentials,
+    self, Credentials, PrefetchProgress, SizeTracker, recorded_content_security_policy,
+    without_credentials,
 };
 use crate::url::{Url, clean_url, parse_data_url};
 use crate::warc::WarcStream;
@@ -45,6 +47,27 @@ impl Records {
         self.urls().contains(url)
     }
 }
+
+/// Progress and diagnostic events emitted while saving a document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MonolithEvent {
+    /// Starting to retrieve an asset
+    Fetching { url: String },
+    /// Successfully retrieved an asset (possibly after redirects)
+    Fetched {
+        url: String,
+        final_url: String,
+        bytes: usize,
+    },
+    /// Failed to retrieve or embed an asset
+    Failed { url: String, reason: String },
+    /// Prefetch progress update (total may grow as stylesheets/frames reveal more assets)
+    Progress { done: usize, total: usize },
+}
+
+/// Callback invoked with progress and diagnostic events during a save operation.
+pub type EventObserver = Arc<dyn Fn(MonolithEvent) + Send + Sync>;
 
 /// Provides what the result gets written into, given the title of the document (if it has one).
 pub type OutputOpener = Box<dyn FnOnce(Option<&str>) -> io::Result<Box<dyn Write + Send>> + Send>;
@@ -91,6 +114,8 @@ pub struct Session {
     /// How logged assets get requested, for those that don't get requested the usual way
     asset_modes: HashMap<String, RequestMode>,
     cache: Option<Cache>,
+    /// Cooperative cancellation flag checked before and during network/DOM work
+    cancel: Option<Arc<AtomicBool>>,
     client: Client,
     pub(crate) cookies: Option<Vec<Cookie>>,
     /// Credentials for HTTP authentication, given along with URLs
@@ -115,6 +140,8 @@ pub struct Session {
     /// URL the document was requested by before it redirected, if it did; the document may still
     /// refer to itself by it.
     redirected_target: Option<Url>,
+    /// Receives progress and diagnostic events during a save operation, if set
+    observer: Option<EventObserver>,
     pub options: MonolithOptions,
     /// What the result has been written into so far, None until it's known what to call it
     output: Option<Output>,
@@ -154,6 +181,8 @@ pub struct Session {
     pub(crate) adopted_style_marker: Option<String>,
     /// What Content-Security-Policy headers have said, by URL (see received_policy())
     received_policies: HashMap<String, String>,
+    /// Shared byte counter for enforcing max_total_size across workers
+    size_tracker: SizeTracker,
     /// Title to name the result by, instead of what the document says
     pub(crate) title: Option<String>,
     /// Records exchanges as they come, once the result has somewhere to go
@@ -197,6 +226,7 @@ impl Session {
             asset_modes: HashMap::new(),
             is_offline: false,
             cache,
+            cancel: None,
             cookies,
             client,
             credentials: Credentials::default(),
@@ -208,6 +238,7 @@ impl Session {
             linked_files: HashMap::new(),
             links_are_absolute: false,
             own_file: None,
+            observer: None,
             options,
             output: None,
             output_encoding: None,
@@ -226,9 +257,61 @@ impl Session {
             names_elements: false,
             adopted_style_marker: None,
             received_policies: HashMap::new(),
+            size_tracker: SizeTracker::default(),
             title: None,
             warc: None,
         })
+    }
+
+    /// Installs a cooperative cancellation flag checked before and during network/DOM work.
+    pub fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = Some(cancel);
+    }
+
+    /// Whether cancellation has been requested for this session.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// Installs a callback to receive progress and diagnostic events while saving.
+    pub fn set_observer(&mut self, observer: EventObserver) {
+        self.observer = Some(observer);
+    }
+
+    pub(crate) fn emit(&self, event: MonolithEvent) {
+        if let Some(observer) = &self.observer {
+            observer(event);
+        }
+    }
+
+    /// Whether the session should stop doing work (cancelled or exceeded max_total_size).
+    pub(crate) fn should_stop(&self) -> bool {
+        self.is_cancelled() || self.size_tracker.exceeded_url().is_some()
+    }
+
+    /// Returns an error if cancellation was requested or max_total_size was exceeded.
+    pub(crate) fn check_abort(&self) -> Result<(), MonolithError> {
+        if self.is_cancelled() {
+            return Err(MonolithError::Cancelled);
+        }
+        if let (Some(url), Some(limit)) = (
+            self.size_tracker.exceeded_url(),
+            self.options.max_total_size,
+        ) {
+            return Err(MonolithError::SizeLimitExceeded {
+                url: url.to_string(),
+                limit,
+            });
+        }
+        Ok(())
+    }
+
+    /// Accounts bytes against max_total_size, latching the limit if exceeded.
+    pub(crate) fn account_bytes(&self, bytes: u64, url: &str) -> Result<(), MonolithError> {
+        self.size_tracker
+            .add_bytes(bytes, self.options.max_total_size, url)
     }
 
     /// Makes the given asset available without requesting it: pages rendered by a browser come with
@@ -700,7 +783,8 @@ impl Session {
     /// for non-HTML output (MHTML handles assets differently, see css.rs), or with an MHTML archive loaded
     /// (everything is already in there).
     pub fn prefetch_assets(&mut self, document_url: &Url, document: &Handle) {
-        if self.options.threads < 2
+        if self.should_stop()
+            || self.options.threads < 2
             || self.options.output_format == MonolithOutputFormat::MHTML
             || self.cache.is_none()
             || self.archive.is_some()
@@ -716,6 +800,9 @@ impl Session {
                 cookies: self.cookies.as_deref(),
                 credentials: &self.credentials,
                 cors: None,
+                cancel: self.cancel.as_deref(),
+                size_tracker: Some(&self.size_tracker),
+                observer: self.observer.as_ref(),
             },
             &self.options,
             document_url,
@@ -774,6 +861,8 @@ impl Session {
         url: &Url,
         mode: RequestMode,
     ) -> Result<Option<net::Asset>, MonolithError> {
+        self.check_abort()?;
+
         // CORS is about origins, pages without one have nothing to check
         let cors: Option<CorsRequest> = match (mode, &self.page_origin) {
             (RequestMode::Cors { with_credentials }, Some(origin)) => Some(CorsRequest {
@@ -820,6 +909,10 @@ impl Session {
                     if !self.options.silent {
                         print_error_message(&format!("{} (blocked by CORS)", cache_key));
                     }
+                    self.emit(MonolithEvent::Failed {
+                        url: cache_key,
+                        reason: "blocked by CORS".to_string(),
+                    });
 
                     Ok(None)
                 }
@@ -827,18 +920,33 @@ impl Session {
                     if !self.options.silent {
                         print_info_message(&cache_key);
                     }
+                    self.emit(MonolithEvent::Fetched {
+                        url: cache_key,
+                        final_url: clean_url(without_credentials(&asset.1)).to_string(),
+                        bytes: asset.0.len(),
+                    });
                     self.record_resource(&asset.1, &asset.0, &asset.2, &asset.3);
 
                     Ok(Some(asset))
                 }
-                Some(_) => Err(MonolithError::Blocked(format!(
-                    "{} (domain not allowed)",
-                    cache_key
-                ))),
+                Some(_) => {
+                    self.emit(MonolithEvent::Failed {
+                        url: cache_key.clone(),
+                        reason: "domain not allowed".to_string(),
+                    });
+                    Err(MonolithError::Blocked(format!(
+                        "{} (domain not allowed)",
+                        cache_key
+                    )))
+                }
                 None => {
                     if !self.options.silent {
                         print_error_message(&format!("{} (not found in archive)", cache_key));
                     }
+                    self.emit(MonolithEvent::Failed {
+                        url: cache_key.clone(),
+                        reason: "not found in archive".to_string(),
+                    });
 
                     Err(MonolithError::Archive(format!(
                         "{} (not found in archive)",
@@ -852,6 +960,10 @@ impl Session {
                 if !self.options.silent {
                     print_error_message(&format!("{} (security error)", cache_key));
                 }
+                self.emit(MonolithEvent::Failed {
+                    url: cache_key.clone(),
+                    reason: "security error".to_string(),
+                });
 
                 return Err(MonolithError::Blocked(format!(
                     "{} (security error)",
@@ -866,6 +978,10 @@ impl Session {
                 if !self.options.silent {
                     print_error_message(&format!("{} (blocked by CORS)", cache_key));
                 }
+                self.emit(MonolithEvent::Failed {
+                    url: cache_key,
+                    reason: "blocked by CORS".to_string(),
+                });
 
                 return Ok(None);
             }
@@ -882,17 +998,65 @@ impl Session {
                     if !self.options.silent {
                         print_error_message(&format!("{} (is a directory)", cache_key));
                     }
+                    self.emit(MonolithEvent::Failed {
+                        url: cache_key.clone(),
+                        reason: "is a directory".to_string(),
+                    });
 
                     Err(MonolithError::InvalidInput(format!(
                         "{} (is a directory)",
                         cache_key
                     )))
                 } else {
-                    if !self.options.silent {
-                        print_info_message(&cache_key.to_string());
+                    self.emit(MonolithEvent::Fetching {
+                        url: cache_key.clone(),
+                    });
+
+                    let file_len = fs::metadata(path)?.len();
+                    if let Some(limit) = self.options.max_asset_size
+                        && file_len > limit
+                    {
+                        let reason = format!("exceeds {} byte limit", limit);
+                        if !self.options.silent {
+                            print_error_message(&format!("{} ({})", cache_key, reason));
+                        }
+                        self.emit(MonolithEvent::Failed {
+                            url: cache_key.clone(),
+                            reason,
+                        });
+
+                        return Err(MonolithError::SizeLimitExceeded {
+                            url: cache_key,
+                            limit,
+                        });
+                    }
+                    if let Err(error) = self.account_bytes(file_len, &cache_key) {
+                        let reason = match &error {
+                            MonolithError::SizeLimitExceeded { limit, .. } => {
+                                format!("exceeds {} byte limit", limit)
+                            }
+                            other => other.to_string(),
+                        };
+                        if !self.options.silent {
+                            print_error_message(&format!("{} ({})", cache_key, reason));
+                        }
+                        self.emit(MonolithEvent::Failed {
+                            url: cache_key,
+                            reason,
+                        });
+
+                        return Err(error);
                     }
 
                     let file_blob: Vec<u8> = fs::read(path)?;
+                    if !self.options.silent {
+                        print_info_message(&cache_key.to_string());
+                    }
+                    self.emit(MonolithEvent::Fetched {
+                        url: cache_key.clone(),
+                        final_url: cache_key,
+                        bytes: file_blob.len(),
+                    });
                     let media_type = detect_media_type(&file_blob, url);
                     // Targets get recorded for what's in them, they may be archives
                     if parent_url != url {
@@ -905,6 +1069,10 @@ impl Session {
                 if !self.options.silent {
                     print_error_message(&format!("{} (file not found)", url));
                 }
+                self.emit(MonolithEvent::Failed {
+                    url: cache_key,
+                    reason: "file not found".to_string(),
+                });
 
                 Err(MonolithError::Io(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -912,6 +1080,10 @@ impl Session {
                 )))
             }
         } else if !net::is_domain_allowed(url, &self.options) {
+            self.emit(MonolithEvent::Failed {
+                url: cache_key.clone(),
+                reason: "domain not allowed".to_string(),
+            });
             Err(MonolithError::Blocked(format!(
                 "{} (domain not allowed)",
                 cache_key
@@ -935,6 +1107,10 @@ impl Session {
                 if !self.options.silent {
                     print_error_message(&format!("{} (blocked by CORS)", cache_key));
                 }
+                self.emit(MonolithEvent::Failed {
+                    url: cache_key,
+                    reason: "blocked by CORS".to_string(),
+                });
 
                 return Ok(None);
             }
@@ -959,6 +1135,10 @@ impl Session {
             if !self.options.silent {
                 print_error_message(&format!("{} (not found in archive)", cache_key));
             }
+            self.emit(MonolithEvent::Failed {
+                url: cache_key.clone(),
+                reason: "not found in archive".to_string(),
+            });
 
             Err(MonolithError::Archive(format!(
                 "{} (not found in archive)",
@@ -974,6 +1154,9 @@ impl Session {
                     cookies: self.cookies.as_deref(),
                     credentials: &self.credentials,
                     cors: cors.as_ref(),
+                    cancel: self.cancel.as_deref(),
+                    size_tracker: Some(&self.size_tracker),
+                    observer: self.observer.as_ref(),
                 },
                 &self.options,
                 parent_url,

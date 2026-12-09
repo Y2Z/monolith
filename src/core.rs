@@ -196,6 +196,10 @@ pub struct MonolithOptions {
     pub ignore_errors: bool,
     pub insecure: bool,
     pub isolate: bool,
+    /// Maximum size of a single fetched asset in bytes; larger assets are skipped
+    pub max_asset_size: Option<u64>,
+    /// Maximum cumulative size of fetched assets in bytes across a save operation
+    pub max_total_size: Option<u64>,
     pub remove_styles: bool,
     pub remove_fonts: bool,
     pub remove_images: bool,
@@ -295,6 +299,10 @@ pub fn create_monolithic_document_from_data(
     input_encoding: Option<String>,
     input_target: Option<String>,
 ) -> MonolithResult {
+    session.check_abort()?;
+    let label = input_target.as_deref().unwrap_or("document");
+    session.account_bytes(input_data.len() as u64, label)?;
+
     create_monolithic_document_from_bytes(
         session,
         Cow::Owned(input_data),
@@ -310,6 +318,8 @@ fn create_monolithic_document_from_bytes(
     input_encoding: Option<String>,
     input_target: Option<String>,
 ) -> MonolithResult {
+    session.check_abort()?;
+
     // Simplified documents have no use for JavaScript
     if session.options.simplify {
         session.options.remove_js = true;
@@ -628,6 +638,7 @@ fn create_monolithic_document_from_bytes(
 
     if is_prefetchable {
         session.prefetch_assets(&base_url, &dom.document);
+        session.check_abort()?;
     }
 
     // A byte order mark beats any declaration when it comes to decoding the document
@@ -659,6 +670,8 @@ fn create_monolithic_document_from_bytes(
     for key in input_target_aliases {
         session.leave_expansion_alias(&key);
     }
+
+    session.check_abort()?;
 
     if session.is_recording() {
         // What has been put together only served to find out what it's made of
@@ -702,6 +715,8 @@ fn create_monolithic_document_from_bytes(
             }
         }
     }
+
+    session.check_abort()?;
 
     // Append noindex META-tag
     let meta_robots_content_value = get_robots(&dom.document).unwrap_or_default();
@@ -784,6 +799,8 @@ fn create_monolithic_document_from_bytes(
 }
 
 pub fn create_monolithic_document(mut session: Session, target: String) -> MonolithResult {
+    session.check_abort()?;
+
     // Check if target was provided
     if target.is_empty() {
         return Err(MonolithError::InvalidInput(
@@ -892,9 +909,9 @@ pub fn create_monolithic_document(mut session: Session, target: String) -> Monol
         ));
     }
 
-    create_monolithic_document_from_data(
+    create_monolithic_document_from_bytes(
         session,
-        data,
+        Cow::Owned(data),
         document_encoding,
         Some(target_url.to_string()),
     )
@@ -977,6 +994,8 @@ pub struct ProbedTarget {
 /// way it gets done depends on the session, browsers get used only if it says so. What gets
 /// retrieved stays in the session's cache, saving it afterwards doesn't have to retrieve it again.
 pub fn probe_target(mut session: Session, target: &str) -> Result<ProbedTarget, MonolithError> {
+    session.check_abort()?;
+
     let target_url = session.take_credentials(&parse_target(target)?);
 
     if session.uses_archives() {
@@ -1215,6 +1234,8 @@ pub fn create_monolithic_document_from_capture(
     mut session: Session,
     mut page: CapturedPage,
 ) -> MonolithResult {
+    session.check_abort()?;
+
     // The browser has seen to what other origins allow
     session.is_captured = true;
     // What browsers report may have credentials in it, those don't get saved
