@@ -9,8 +9,8 @@
 mod passing {
     use monolith::url::Url;
     use monolith::{
-        AssetKind, DiscoveredAsset, MonolithOptions, Session,
-        create_monolithic_document_from_data, discover_css_assets, discover_html_assets,
+        AssetKind, DiscoveredAsset, MonolithOptions, Session, create_monolithic_document_from_data,
+        discover_css_assets, discover_html_assets,
     };
 
     #[test]
