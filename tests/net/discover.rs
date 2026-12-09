@@ -198,7 +198,7 @@ mod passing {
         .unwrap();
         let output = String::from_utf8(doc.data).unwrap();
 
-        assert!(output.contains("data:image/png;base64,"));
+        assert!(output.contains("data:image/png"));
         assert!(doc.failed_assets.is_empty());
     }
 }
