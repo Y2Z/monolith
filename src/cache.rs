@@ -1,11 +1,35 @@
 use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::fmt;
+#[cfg(feature = "disk-cache")]
 use std::fs::File;
+#[cfg(feature = "disk-cache")]
 use std::io::{BufWriter, Write};
+#[cfg(feature = "disk-cache")]
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
-use redb::{Database, Error, ReadableDatabase, TableDefinition};
+#[cfg(feature = "disk-cache")]
+use redb::{Database, ReadableDatabase, TableDefinition};
+
+/// Error returned when reading an entry from [`Cache`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CacheError {
+    NotFound,
+    Storage(String),
+}
+
+impl fmt::Display for CacheError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CacheError::NotFound => write!(f, "cache entry not found"),
+            CacheError::Storage(msg) => write!(f, "cache storage error: {}", msg),
+        }
+    }
+}
+
+impl StdError for CacheError {}
 
 /// Everything there is to know about getting a resource, the way it happened: what got asked for,
 /// and what came back. Archives get made out of these.
@@ -36,20 +60,28 @@ pub struct CacheMetadataItem {
 
 /// What gets cached, along with where it's cached (see Cache).
 struct CacheData {
+    #[cfg(feature = "disk-cache")]
     min_file_size: usize, // Only use database for assets larger than this size (in bytes), otherwise keep them in RAM
     metadata: HashMap<String, CacheMetadataItem>, // Dictionary of metadata (and occasionally data [mostly for very small files])
+    #[cfg(feature = "disk-cache")]
     db: Option<Database>, // Pointer to database instance; None if not yet initialized or if failed to initialize
+    #[cfg(feature = "disk-cache")]
     db_ok: Option<bool>, // None by default, Some(true) if was able to initialize database, Some (false) if an error occurred
+    #[cfg(feature = "disk-cache")]
     db_file_path: Option<String>, // Filesystem path to file used for storing database
     exchanges: Vec<(Exchange, bool)>, // Network exchanges, along with whether their bodies are in the database
     policies: HashMap<String, String>, // Content-Security-Policy headers documents have been received with (see csp.rs)
 }
 
+#[cfg(feature = "disk-cache")]
 const FILE_WRITE_BUF_LEN: usize = 1024 * 100; // On-disk cache file write buffer size (in bytes)
+#[cfg(feature = "disk-cache")]
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("_");
+#[cfg(feature = "disk-cache")]
 const EXCHANGES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("exchanges");
 
 impl CacheData {
+    #[cfg(feature = "disk-cache")]
     fn new(min_file_size: usize, db_file_path: Option<String>) -> CacheData {
         let mut cache = CacheData {
             min_file_size,
@@ -80,6 +112,15 @@ impl CacheData {
         }
     }
 
+    #[cfg(not(feature = "disk-cache"))]
+    fn new(_min_file_size: usize, _db_file_path: Option<String>) -> CacheData {
+        CacheData {
+            metadata: HashMap::new(),
+            exchanges: vec![],
+            policies: HashMap::new(),
+        }
+    }
+
     fn set(
         &mut self,
         key: &str,
@@ -88,44 +129,62 @@ impl CacheData {
         charset: String,
         final_url: Option<String>,
     ) {
-        let mut cache_metadata_item: CacheMetadataItem = CacheMetadataItem {
-            data: if self.db_ok.is_some() && self.db_ok.unwrap() {
-                None
+        #[cfg(feature = "disk-cache")]
+        let cache_metadata_item = {
+            let mut item: CacheMetadataItem = CacheMetadataItem {
+                data: if self.db_ok.is_some() && self.db_ok.unwrap() {
+                    None
+                } else {
+                    Some(data.to_owned().to_vec())
+                },
+                media_type: Some(media_type.to_owned()),
+                charset: Some(charset),
+                final_url,
+            };
+
+            if (self.db_ok.is_none() || !self.db_ok.unwrap()) || data.len() <= self.min_file_size {
+                item.data = Some(data.to_owned().to_vec());
             } else {
-                Some(data.to_owned().to_vec())
-            },
-            media_type: Some(media_type.to_owned()),
+                match self.db.as_ref().unwrap().begin_write() {
+                    Ok(mut write_txn) => {
+                        {
+                            let _ = write_txn.set_durability(redb::Durability::None);
+                            let mut table = write_txn.open_table(TABLE).unwrap();
+                            table.insert(key, &*data.to_owned()).unwrap();
+                        }
+                        write_txn.commit().unwrap();
+                    }
+                    Err(..) => {
+                        // Fall back to caching everything in memory
+                        item.data = Some(data.to_owned().to_vec());
+                    }
+                }
+            }
+            item
+        };
+
+        #[cfg(not(feature = "disk-cache"))]
+        let cache_metadata_item = CacheMetadataItem {
+            data: Some(data.to_owned()),
+            media_type: Some(media_type),
             charset: Some(charset),
             final_url,
         };
-
-        if (self.db_ok.is_none() || !self.db_ok.unwrap()) || data.len() <= self.min_file_size {
-            cache_metadata_item.data = Some(data.to_owned().to_vec());
-        } else {
-            match self.db.as_ref().unwrap().begin_write() {
-                Ok(mut write_txn) => {
-                    {
-                        let _ = write_txn.set_durability(redb::Durability::None);
-                        let mut table = write_txn.open_table(TABLE).unwrap();
-                        table.insert(key, &*data.to_owned()).unwrap();
-                    }
-                    write_txn.commit().unwrap();
-                }
-                Err(..) => {
-                    // Fall back to caching everything in memory
-                    cache_metadata_item.data = Some(data.to_owned().to_vec());
-                }
-            }
-        }
 
         self.metadata
             .insert((*key).to_string(), cache_metadata_item);
     }
 
-    fn get(&self, key: &str) -> Result<(Vec<u8>, String, String, Option<String>), Error> {
-        if self.metadata.contains_key(key) {
-            let metadata_item = self.metadata.get(key).unwrap();
+    #[cfg(feature = "disk-cache")]
+    fn read_from_db(&self, key: &str) -> Result<Option<Vec<u8>>, redb::Error> {
+        let read_txn = self.db.as_ref().unwrap().begin_read()?;
+        let table = read_txn.open_table(TABLE)?;
+        let data = table.get(key)?;
+        Ok(data.map(|bytes| bytes.value().to_vec()))
+    }
 
+    fn get(&self, key: &str) -> Result<(Vec<u8>, String, String, Option<String>), CacheError> {
+        if let Some(metadata_item) = self.metadata.get(key) {
             if let Some(data) = &metadata_item.data {
                 return Ok((
                     data.to_vec(),
@@ -133,14 +192,16 @@ impl CacheData {
                     metadata_item.charset.as_ref().expect("").to_string(),
                     metadata_item.final_url.clone(),
                 ));
-            } else if self.db_ok.is_some() && self.db_ok.unwrap() {
-                let read_txn = self.db.as_ref().unwrap().begin_read()?;
-                let table = read_txn.open_table(TABLE)?;
-                let data = table.get(key)?;
-                let bytes = data.unwrap();
+            }
+            #[cfg(feature = "disk-cache")]
+            if self.db_ok == Some(true) {
+                let bytes = self
+                    .read_from_db(key)
+                    .map_err(|error| CacheError::Storage(error.to_string()))?
+                    .ok_or(CacheError::NotFound)?;
 
                 return Ok((
-                    bytes.value().to_vec(),
+                    bytes,
                     metadata_item.media_type.as_ref().expect("").to_string(),
                     metadata_item.charset.as_ref().expect("").to_string(),
                     metadata_item.final_url.clone(),
@@ -148,33 +209,41 @@ impl CacheData {
             }
         }
 
-        Err(Error::TransactionInProgress) // XXX
+        Err(CacheError::NotFound)
     }
 
     /// Keeps a record of a network exchange, bodies that are large enough go into the database.
-    fn add_exchange(&mut self, mut exchange: Exchange) {
-        let index = self.exchanges.len() as u64;
-        let mut is_on_disk = false;
-
-        if self.db_ok == Some(true)
-            && exchange.body.len() > self.min_file_size
-            && let Ok(mut write_txn) = self.db.as_ref().unwrap().begin_write()
+    fn add_exchange(&mut self, exchange: Exchange) {
+        #[cfg(feature = "disk-cache")]
         {
-            let _ = write_txn.set_durability(redb::Durability::None);
-            let stored = write_txn
-                .open_table(EXCHANGES_TABLE)
-                .and_then(|mut table| {
-                    table.insert(index, exchange.body.as_slice())?;
-                    Ok(())
-                })
-                .is_ok();
-            if stored && write_txn.commit().is_ok() {
-                exchange.body = vec![];
-                is_on_disk = true;
-            }
-        }
+            let mut exchange = exchange;
+            let index = self.exchanges.len() as u64;
+            let mut is_on_disk = false;
 
-        self.exchanges.push((exchange, is_on_disk));
+            if self.db_ok == Some(true)
+                && exchange.body.len() > self.min_file_size
+                && let Ok(mut write_txn) = self.db.as_ref().unwrap().begin_write()
+            {
+                let _ = write_txn.set_durability(redb::Durability::None);
+                let stored = write_txn
+                    .open_table(EXCHANGES_TABLE)
+                    .and_then(|mut table| {
+                        table.insert(index, exchange.body.as_slice())?;
+                        Ok(())
+                    })
+                    .is_ok();
+                if stored && write_txn.commit().is_ok() {
+                    exchange.body = vec![];
+                    is_on_disk = true;
+                }
+            }
+
+            self.exchanges.push((exchange, is_on_disk));
+        }
+        #[cfg(not(feature = "disk-cache"))]
+        {
+            self.exchanges.push((exchange, false));
+        }
     }
 
     fn exchange_count(&self) -> usize {
@@ -183,10 +252,14 @@ impl CacheData {
 
     /// Provides a recorded exchange, with its body.
     fn exchange(&self, index: usize) -> Option<Exchange> {
-        let (exchange, is_on_disk) = self.exchanges.get(index)?;
+        let (exchange, _is_on_disk) = self.exchanges.get(index)?;
+        #[cfg(feature = "disk-cache")]
         let mut exchange = exchange.clone();
+        #[cfg(not(feature = "disk-cache"))]
+        let exchange = exchange.clone();
 
-        if *is_on_disk {
+        #[cfg(feature = "disk-cache")]
+        if *_is_on_disk {
             let read_txn = self.db.as_ref()?.begin_read().ok()?;
             let table = read_txn.open_table(EXCHANGES_TABLE).ok()?;
             exchange.body = table.get(index as u64).ok()??.value().to_vec();
@@ -211,6 +284,7 @@ impl CacheData {
         self.metadata.contains_key(key)
     }
 
+    #[cfg(feature = "disk-cache")]
     fn destroy_database_file(&mut self) {
         if self.db_ok.is_none() || !self.db_ok.unwrap() {
             return;
@@ -250,6 +324,9 @@ impl CacheData {
             }
         }
     }
+
+    #[cfg(not(feature = "disk-cache"))]
+    fn destroy_database_file(&mut self) {}
 }
 
 /// Assets and exchanges, kept in memory or in a database on disk (for the large ones).
@@ -287,7 +364,7 @@ impl Cache {
         self.data().set(key, data, media_type, charset, final_url)
     }
 
-    pub fn get(&self, key: &str) -> Result<(Vec<u8>, String, String), Error> {
+    pub fn get(&self, key: &str) -> Result<(Vec<u8>, String, String), CacheError> {
         self.get_with_final_url(key)
             .map(|(data, media_type, charset, _)| (data, media_type, charset))
     }
@@ -296,7 +373,7 @@ impl Cache {
     pub fn get_with_final_url(
         &self,
         key: &str,
-    ) -> Result<(Vec<u8>, String, String, Option<String>), Error> {
+    ) -> Result<(Vec<u8>, String, String, Option<String>), CacheError> {
         self.data().get(key)
     }
 

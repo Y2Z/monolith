@@ -51,8 +51,8 @@ flate2 = "=1.1.10" # Used for reading WARC archives
 html5ever = "=0.39.0" # Used for all things DOM
 markup5ever_rcdom = "=0.39.0" # Used for manipulating DOM
 sha2 = "=0.11.0" # Used for calculating checksums during integrity checks
-rayon = "=1.12.0" # Used for thread pooling
-redb = "=4.3.0" # Used for on-disk caching of remote assets
+rayon = { version = "=1.12.0", optional = true } # Used for thread pooling
+redb = { version = "=4.3.0", optional = true } # Used for on-disk caching of remote assets
 rfd = { version = "=0.17.2", optional = true } # Used for GUI file dialogs
 serde_json = "=1.0.154" # Used for talking to browsers
 tempfile = { version = "=3.27.0", optional = true } # Used for on-disk caching of remote assets and browser profiles
@@ -64,6 +64,7 @@ url = "=2.5.8" # Used for parsing URLs
 # Used for making network requests
 [dependencies.reqwest]
 version = "=0.13.5"
+optional = true
 default-features = false
 features = [
     "blocking",
@@ -83,17 +84,23 @@ winresource = { version = "=0.1.31", optional = true } # Used for embedding the 
 assert_cmd = "=2.2.2"
 
 [features]
-default = ["browser", "cli"]
+default = ["browser", "cli", "disk-cache", "http", "threads"]
 browser = ["dep:libc", "dep:tempfile", "dep:tungstenite"] # Make it possible to render pages in browsers before saving them
-cli = ["clap", "ctrlc", "dep:tempfile"] # Build a CLI tool that includes main() function
+cli = ["clap", "ctrlc", "dep:tempfile", "disk-cache", "http", "threads"] # Build a CLI tool that includes main() function
+disk-cache = ["dep:redb"] # Allow caching large assets and exchanges in an on-disk database
 gui = [
     "ctrlc",
     "dep:tempfile",
     "directories",
+    "disk-cache",
     "eframe",
+    "http",
     "rfd",
+    "threads",
     "winresource",
 ] # Build a GUI executable that includes main() function
+http = ["dep:reqwest"] # Include the built-in blocking HTTP(S) client
+threads = ["dep:rayon"] # Prefetch assets concurrently on a thread pool
 vendored-openssl = [] # Deprecated, being kept as a remnant (probably until 2.15.x/3.x.x)
 
 [lib]

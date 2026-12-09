@@ -4,12 +4,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "http")]
 use std::time::Duration;
 
 use chrono::Utc;
 use encoding_rs::Encoding;
 use markup5ever_rcdom::Handle;
+#[cfg(feature = "http")]
 use reqwest::blocking::Client;
+#[cfg(feature = "http")]
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 
 use crate::cache::{Cache, Exchange};
@@ -116,6 +119,7 @@ pub struct Session {
     cache: Option<Cache>,
     /// Cooperative cancellation flag checked before and during network/DOM work
     cancel: Option<Arc<AtomicBool>>,
+    #[cfg(feature = "http")]
     client: Client,
     /// Custom HTTP(S) transport used instead of the built-in client, if set
     fetcher: Option<Arc<dyn Fetcher>>,
@@ -197,42 +201,72 @@ impl Session {
         cookies: Option<Vec<Cookie>>,
         options: MonolithOptions,
     ) -> Result<Self, MonolithError> {
-        let mut header_map = HeaderMap::new();
-        if let Some(user_agent) = &options.user_agent {
-            let value = HeaderValue::from_str(user_agent).map_err(|error| {
-                MonolithError::InvalidInput(format!("invalid User-Agent header: {}", error))
-            })?;
-            header_map.insert(USER_AGENT, value);
+        #[cfg(feature = "http")]
+        let client = {
+            let mut header_map = HeaderMap::new();
+            if let Some(user_agent) = &options.user_agent {
+                let value = HeaderValue::from_str(user_agent).map_err(|error| {
+                    MonolithError::InvalidInput(format!("invalid User-Agent header: {}", error))
+                })?;
+                header_map.insert(USER_AGENT, value);
+            }
+            for (name, value) in &options.headers {
+                let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                    MonolithError::InvalidInput(format!(
+                        "invalid header name \"{}\": {}",
+                        name, error
+                    ))
+                })?;
+                let header_value = HeaderValue::from_str(value).map_err(|error| {
+                    MonolithError::InvalidInput(format!(
+                        "invalid header value for \"{}\": {}",
+                        name, error
+                    ))
+                })?;
+                header_map.insert(header_name, header_value);
+            }
+            Client::builder()
+                .timeout(Duration::from_secs(if options.timeout > 0 {
+                    options.timeout
+                } else {
+                    // We have to specify something that eventually makes the program fail
+                    // (prevent it from hanging forever)
+                    600 // 10 minutes in seconds
+                }))
+                .danger_accept_invalid_certs(options.insecure)
+                .default_headers(header_map)
+                // Redirects get followed by hand in net::fetch(), so that each hop gets its own
+                // credentials, cookies, CORS headers, domain check, and (for archives) record
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| {
+                    MonolithError::Network(format!("failed to initialize HTTP client: {}", error))
+                })?
+        };
+        #[cfg(not(feature = "http"))]
+        {
+            if let Some(user_agent) = &options.user_agent
+                && !net::is_valid_header_value(user_agent)
+            {
+                return Err(MonolithError::InvalidInput(
+                    "invalid User-Agent header".to_string(),
+                ));
+            }
+            for (name, value) in &options.headers {
+                if !net::is_valid_header_name(name) {
+                    return Err(MonolithError::InvalidInput(format!(
+                        "invalid header name \"{}\"",
+                        name
+                    )));
+                }
+                if !net::is_valid_header_value(value) {
+                    return Err(MonolithError::InvalidInput(format!(
+                        "invalid header value for \"{}\"",
+                        name
+                    )));
+                }
+            }
         }
-        for (name, value) in &options.headers {
-            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
-                MonolithError::InvalidInput(format!("invalid header name \"{}\": {}", name, error))
-            })?;
-            let header_value = HeaderValue::from_str(value).map_err(|error| {
-                MonolithError::InvalidInput(format!(
-                    "invalid header value for \"{}\": {}",
-                    name, error
-                ))
-            })?;
-            header_map.insert(header_name, header_value);
-        }
-        let client = Client::builder()
-            .timeout(Duration::from_secs(if options.timeout > 0 {
-                options.timeout
-            } else {
-                // We have to specify something that eventually makes the program fail
-                // (prevent it from hanging forever)
-                600 // 10 minutes in seconds
-            }))
-            .danger_accept_invalid_certs(options.insecure)
-            .default_headers(header_map)
-            // Redirects get followed by hand in net::fetch(), so that each hop gets its own
-            // credentials, cookies, CORS headers, domain check, and (for archives) record
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| {
-                MonolithError::Network(format!("failed to initialize HTTP client: {}", error))
-            })?;
 
         Ok(Session {
             archive: None,
@@ -242,6 +276,7 @@ impl Session {
             cache,
             cancel: None,
             cookies,
+            #[cfg(feature = "http")]
             client,
             fetcher: None,
             failed_assets: Vec::new(),
@@ -846,6 +881,7 @@ impl Session {
         let cache = self.cache.as_ref().unwrap();
         let (entries, learned) = net::prefetch_assets_with_credentials(
             net::Requester {
+                #[cfg(feature = "http")]
                 client: &self.client,
                 fetcher: self.fetcher.as_deref(),
                 cookies: self.cookies.as_deref(),
@@ -1165,6 +1201,7 @@ impl Session {
             let is_recording = self.is_recording();
             let result = net::fetch_cors_asset_with_credentials(
                 &net::Requester {
+                    #[cfg(feature = "http")]
                     client: &self.client,
                     fetcher: self.fetcher.as_deref(),
                     cookies: self.cookies.as_deref(),
