@@ -1,34 +1,54 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(feature = "threads")]
+use std::collections::HashSet;
+#[cfg(feature = "http")]
 use std::io::{self, Read};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "threads")]
 use std::sync::mpsc;
-use std::sync::{Mutex, OnceLock, RwLock};
+#[cfg(feature = "threads")]
+use std::sync::{Mutex, RwLock};
 
 use chrono::Utc;
+#[cfg(feature = "threads")]
 use cssparser::{ParseError, Parser, Token};
-use markup5ever_rcdom::{Handle, NodeData};
+use markup5ever_rcdom::Handle;
+#[cfg(feature = "threads")]
+use markup5ever_rcdom::NodeData;
+#[cfg(feature = "threads")]
 use rayon::{Scope, ThreadPoolBuilder};
+#[cfg(feature = "http")]
 use reqwest::blocking::{Client, Response};
+#[cfg(feature = "http")]
 use reqwest::header::{
-    CONTENT_ENCODING, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, ORIGIN,
-    REFERER, USER_AGENT,
+    CONTENT_ENCODING, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, REFERER,
 };
-use reqwest::{StatusCode, Version};
+#[cfg(feature = "http")]
+use reqwest::Version;
 
 use crate::cache::Exchange;
 use crate::cookies::Cookie;
 use crate::core::{
     MonolithError, MonolithOptions, parse_media_type, print_error_message, print_info_message,
 };
-use crate::cors::{CorsRequest, PageOrigin, RequestMode};
+#[cfg(feature = "threads")]
+use crate::cors::RequestMode;
+use crate::cors::{CorsRequest, PageOrigin};
+#[cfg(feature = "threads")]
 use crate::css::{decode_css, is_image_url_prop};
+#[cfg(feature = "threads")]
 use crate::html::{
     LinkType, document_policies, get_node_attr, html_to_dom, parse_link_type, parse_srcset,
     source_request_mode, strip_elements,
 };
 use crate::mhtml::percent_decode;
-use crate::session::{EventObserver, MAX_EXPANSION_DEPTH, MonolithEvent};
-use crate::url::{Url, clean_url, domain_is_within_domain, get_referer_url, resolve_url};
+#[cfg(feature = "threads")]
+use crate::session::MAX_EXPANSION_DEPTH;
+use crate::session::{EventObserver, MonolithEvent};
+#[cfg(feature = "threads")]
+use crate::url::resolve_url;
+use crate::url::{Url, clean_url, domain_is_within_domain, get_referer_url};
 
 /// Request passed to a custom [`Fetcher`].
 #[derive(Clone, Debug)]
@@ -86,6 +106,7 @@ impl PrefetchProgress {
     }
 }
 
+#[cfg(feature = "threads")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AssetKind {
     Css,   // Will be parsed for further url()s and @imports
@@ -94,6 +115,7 @@ enum AssetKind {
     Other, // Images, scripts, fonts, media...
 }
 
+#[cfg(feature = "threads")]
 struct Job {
     url: Url,
     parent_url: Url,
@@ -102,6 +124,7 @@ struct Job {
     depth: usize,
 }
 
+#[cfg(feature = "threads")]
 struct Fetched {
     request_key: String,
     data: Vec<u8>,
@@ -163,7 +186,9 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 }
 
 /// Shared, read-only state handed to every worker.
+#[cfg(feature = "threads")]
 struct Ctx<'a> {
+    #[cfg(feature = "http")]
     client: &'a Client,
     fetcher: Option<&'a dyn Fetcher>,
     cookies: Option<&'a [Cookie]>,
@@ -182,6 +207,7 @@ struct Ctx<'a> {
     results_tx: mpsc::Sender<Fetched>,
 }
 
+#[cfg(feature = "threads")]
 impl Ctx<'_> {
     fn should_stop(&self) -> bool {
         is_cancelled(self.cancel)
@@ -305,35 +331,88 @@ pub fn is_domain_allowed(url: &Url, options: &MonolithOptions) -> bool {
 
 const MAX_REDIRECTS: usize = 10;
 
-#[doc(hidden)]
-pub fn request_headers(cookies: Option<&[Cookie]>, parent_url: &Url, url: &Url) -> HeaderMap {
-    let mut headers = HeaderMap::new();
+/// Validates an HTTP header name (RFC 7230 token characters).
+#[cfg(not(feature = "http"))]
+pub(crate) fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Validates an HTTP header value (visible ASCII + space/HTAB, no CR/LF/control chars).
+pub(crate) fn is_valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
+
+fn request_header_pairs(
+    cookies: Option<&[Cookie]>,
+    parent_url: &Url,
+    url: &Url,
+) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
     if let Some(cookies) = cookies {
         let cookie_values: Vec<String> = cookies
             .iter()
             .filter(|cookie| !cookie.is_expired() && cookie.matches_url(url.as_str()))
             .map(|cookie| format!("{}={}", cookie.name, cookie.value))
             .collect();
-        if !cookie_values.is_empty()
-            && let Ok(value) = HeaderValue::from_str(&cookie_values.join("; "))
-        {
-            headers.insert(COOKIE, value);
+        if !cookie_values.is_empty() {
+            let joined = cookie_values.join("; ");
+            if is_valid_header_value(&joined) {
+                headers.push(("cookie".to_string(), joined));
+            }
         }
     }
     // Add referer header for page resource requests, but never send where secure pages are over
     // connections that aren't
     let is_downgrade = parent_url.scheme() == "https" && url.scheme() != "https";
-    if ["https", "http"].contains(&parent_url.scheme())
-        && parent_url != url
-        && !is_downgrade
-        && let Ok(value) = HeaderValue::from_str(get_referer_url(parent_url.clone()).as_str())
-    {
-        headers.insert(REFERER, value);
+    if ["https", "http"].contains(&parent_url.scheme()) && parent_url != url && !is_downgrade {
+        let referer = get_referer_url(parent_url.clone()).to_string();
+        if is_valid_header_value(&referer) {
+            headers.push(("referer".to_string(), referer));
+        }
     }
 
     headers
 }
 
+#[cfg(feature = "http")]
+#[doc(hidden)]
+pub fn request_headers(cookies: Option<&[Cookie]>, parent_url: &Url, url: &Url) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in request_header_pairs(cookies, parent_url, url) {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            if name == "cookie" {
+                headers.insert(COOKIE, value);
+            } else if name == "referer" {
+                headers.insert(REFERER, value);
+            }
+        }
+    }
+    headers
+}
+
+#[cfg(feature = "http")]
 fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
@@ -346,6 +425,7 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(feature = "http")]
 fn header_map_from_pairs(pairs: &[(String, String)]) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (name, value) in pairs {
@@ -359,64 +439,150 @@ fn header_map_from_pairs(pairs: &[(String, String)]) -> HeaderMap {
     map
 }
 
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(header, _)| header.trim().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "",
+    }
+}
+
 fn build_fetch_request_headers(
     options: &MonolithOptions,
-    sent_headers: &HeaderMap,
+    sent_headers: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let mut merged = HeaderMap::new();
-    if let Some(user_agent) = &options.user_agent
-        && let Ok(value) = HeaderValue::from_str(user_agent)
-    {
-        merged.insert(USER_AGENT, value);
+    let mut merged: Vec<(String, String)> = Vec::new();
+    let set_header = |headers: &mut Vec<(String, String)>, name: String, value: String| {
+        if let Some(existing) = headers
+            .iter_mut()
+            .find(|(existing_name, _)| existing_name.eq_ignore_ascii_case(&name))
+        {
+            existing.1 = value;
+        } else {
+            headers.push((name, value));
+        }
+    };
+
+    if let Some(user_agent) = &options.user_agent {
+        set_header(&mut merged, "user-agent".to_string(), user_agent.clone());
     }
     for (name, value) in &options.headers {
-        if let (Ok(header_name), Ok(header_value)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        ) {
-            merged.insert(header_name, header_value);
-        }
+        set_header(&mut merged, name.to_ascii_lowercase(), value.clone());
     }
-    for (name, value) in sent_headers.iter() {
-        merged.insert(name.clone(), value.clone());
+    for (name, value) in sent_headers {
+        set_header(&mut merged, name.to_ascii_lowercase(), value.clone());
     }
-    header_pairs(&merged)
+    merged
 }
 
 enum RawResponse {
+    #[cfg(feature = "http")]
     Reqwest(Response),
     Custom {
         url: Url,
-        status: StatusCode,
-        headers: HeaderMap,
+        status: u16,
+        headers: Vec<(String, String)>,
         body: Vec<u8>,
     },
 }
 
 impl RawResponse {
-    fn status(&self) -> StatusCode {
+    fn status(&self) -> u16 {
         match self {
-            RawResponse::Reqwest(response) => response.status(),
+            #[cfg(feature = "http")]
+            RawResponse::Reqwest(response) => response.status().as_u16(),
             RawResponse::Custom { status, .. } => *status,
+        }
+    }
+
+    fn status_text(&self) -> String {
+        match self {
+            #[cfg(feature = "http")]
+            RawResponse::Reqwest(response) => response
+                .status()
+                .canonical_reason()
+                .unwrap_or_default()
+                .to_string(),
+            RawResponse::Custom { status, .. } => status_reason(*status).to_string(),
         }
     }
 
     fn url(&self) -> &Url {
         match self {
+            #[cfg(feature = "http")]
             RawResponse::Reqwest(response) => response.url(),
             RawResponse::Custom { url, .. } => url,
         }
     }
 
-    fn headers(&self) -> &HeaderMap {
+    fn location(&self) -> Option<&str> {
         match self {
-            RawResponse::Reqwest(response) => response.headers(),
-            RawResponse::Custom { headers, .. } => headers,
+            #[cfg(feature = "http")]
+            RawResponse::Reqwest(response) => response.headers().get(LOCATION)?.to_str().ok(),
+            RawResponse::Custom { headers, .. } => header_value(headers, "location"),
+        }
+    }
+
+    fn content_type(&self) -> &str {
+        match self {
+            #[cfg(feature = "http")]
+            RawResponse::Reqwest(response) => response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|header| header.to_str().ok())
+                .unwrap_or(""),
+            RawResponse::Custom { headers, .. } => {
+                header_value(headers, "content-type").unwrap_or("")
+            }
+        }
+    }
+
+    fn content_security_policy(&self) -> Option<String> {
+        match self {
+            #[cfg(feature = "http")]
+            RawResponse::Reqwest(response) => content_security_policy(response.headers()),
+            RawResponse::Custom { headers, .. } => recorded_content_security_policy(headers),
+        }
+    }
+
+    fn cors_allows(&self, cors: &CorsRequest, url: &Url) -> bool {
+        match self {
+            #[cfg(feature = "http")]
+            RawResponse::Reqwest(response) => cors.allows(url, response.headers()),
+            RawResponse::Custom { headers, .. } => cors.allows_recorded(url, headers),
+        }
+    }
+
+    fn response_header_pairs(&self) -> Vec<(String, String)> {
+        match self {
+            #[cfg(feature = "http")]
+            RawResponse::Reqwest(response) => header_pairs(response.headers()),
+            RawResponse::Custom { headers, .. } => headers.clone(),
         }
     }
 
     fn http_version(&self) -> &'static str {
         match self {
+            #[cfg(feature = "http")]
             RawResponse::Reqwest(response) => match response.version() {
                 Version::HTTP_09 => "HTTP/0.9",
                 Version::HTTP_10 => "HTTP/1.0",
@@ -436,6 +602,7 @@ impl RawResponse {
         size_tracker: Option<&SizeTracker>,
     ) -> Result<Vec<u8>, MonolithError> {
         match self {
+            #[cfg(feature = "http")]
             RawResponse::Reqwest(response) => {
                 read_response_body(response, cache_key, options, cancel, size_tracker)
             }
@@ -464,7 +631,7 @@ impl RawResponse {
 fn create_exchange(
     options: &MonolithOptions,
     url: &Url,
-    sent_headers: &HeaderMap,
+    sent_headers: &[(String, String)],
     response: &RawResponse,
 ) -> Exchange {
     let mut request_headers = vec![(
@@ -476,20 +643,16 @@ fn create_exchange(
     }
     request_headers.extend(options.headers.iter().cloned());
     request_headers.push(("Accept".to_string(), "*/*".to_string()));
-    request_headers.extend(header_pairs(sent_headers));
+    request_headers.extend(sent_headers.iter().cloned());
 
     Exchange {
         date: Utc::now(),
         http_version: response.http_version().to_string(),
         method: "GET".to_string(),
         request_headers,
-        response_headers: header_pairs(response.headers()),
-        status: Some(response.status().as_u16()),
-        status_text: response
-            .status()
-            .canonical_reason()
-            .unwrap_or_default()
-            .to_string(),
+        response_headers: response.response_header_pairs(),
+        status: Some(response.status()),
+        status_text: response.status_text(),
         url: url.to_string(),
         ..Default::default()
     }
@@ -501,6 +664,7 @@ fn create_exchange(
 /// Whatever gets exchanged ends up in exchanges, if given; redirects get followed here (so the
 /// client shouldn't follow them on its own), for each hop to get its own credentials, cookies,
 /// CORS headers, and record.
+#[cfg(feature = "http")]
 pub fn fetch_remote_asset(
     client: &Client,
     cookies: Option<&[Cookie]>,
@@ -569,6 +733,7 @@ pub(crate) fn fetch_cors_asset_with_credentials(
 pub type Asset = (Vec<u8>, Url, String, String);
 
 /// What Content-Security-Policy headers of a response say (see csp.rs), all of them together.
+#[cfg(feature = "http")]
 pub fn content_security_policy(headers: &HeaderMap) -> Option<String> {
     let values: Vec<&str> = headers
         .get_all("content-security-policy")
@@ -607,6 +772,7 @@ fn take_credentials(
     credentials.take_from(url)
 }
 
+#[cfg(feature = "http")]
 fn read_response_body(
     mut response: Response,
     cache_key: &str,
@@ -669,6 +835,7 @@ fn fetch(
     mut learned_credentials: Option<&mut Credentials>,
 ) -> Result<Outcome, MonolithError> {
     let Requester {
+        #[cfg(feature = "http")]
         client,
         fetcher,
         cookies,
@@ -731,15 +898,15 @@ fn fetch(
 
         // CORS requests carry credentials only where they're meant to, and say where they're from
         let sends_credentials = cors.is_none_or(|cors| cors.sends_credentials_to(&current_url));
-        let mut sent_headers = request_headers(
+        let mut sent_headers = request_header_pairs(
             cookies.filter(|_| sends_credentials),
             parent_url,
             &current_url,
         );
         if let Some(origin) = cors.and_then(|cors| cors.origin_header_for(&current_url))
-            && let Ok(value) = HeaderValue::from_str(origin)
+            && is_valid_header_value(origin)
         {
-            sent_headers.insert(ORIGIN, value);
+            sent_headers.push(("origin".to_string(), origin.to_string()));
         }
         let basic_auth = credentials
             .of(&current_url)
@@ -754,9 +921,8 @@ fn fetch(
             match fetcher.fetch(&fetch_request) {
                 Ok(response) => RawResponse::Custom {
                     url: response.url,
-                    status: StatusCode::from_u16(response.status)
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                    headers: header_map_from_pairs(&response.headers),
+                    status: response.status,
+                    headers: response.headers,
                     body: response.body,
                 },
                 Err(MonolithError::Cancelled) => return Err(MonolithError::Cancelled),
@@ -776,39 +942,60 @@ fn fetch(
                 }
             }
         } else {
-            let mut request = client
-                .get(current_url.as_str())
-                .headers(sent_headers.clone());
-            if let Some((user, password)) = basic_auth {
-                request = request.basic_auth(user, password);
-            }
-            match request.send() {
-                Ok(response) => RawResponse::Reqwest(response),
-                Err(error) => {
-                    if !options.silent {
-                        print_error_message(&format!("{} ({})", cache_key, error));
-                    }
-                    emit(
-                        observer,
-                        MonolithEvent::Failed {
-                            url: cache_key.clone(),
-                            reason: error.to_string(),
-                        },
-                    );
-
-                    return Err(MonolithError::Network(format!("{} ({})", cache_key, error)));
+            #[cfg(feature = "http")]
+            {
+                let mut request = client
+                    .get(current_url.as_str())
+                    .headers(header_map_from_pairs(&sent_headers));
+                if let Some((user, password)) = basic_auth {
+                    request = request.basic_auth(user, password);
                 }
+                match request.send() {
+                    Ok(response) => RawResponse::Reqwest(response),
+                    Err(error) => {
+                        if !options.silent {
+                            print_error_message(&format!("{} ({})", cache_key, error));
+                        }
+                        emit(
+                            observer,
+                            MonolithEvent::Failed {
+                                url: cache_key.clone(),
+                                reason: error.to_string(),
+                            },
+                        );
+
+                        return Err(MonolithError::Network(format!("{} ({})", cache_key, error)));
+                    }
+                }
+            }
+            #[cfg(not(feature = "http"))]
+            {
+                let reason = "no HTTP client or custom Fetcher configured";
+                if !options.silent {
+                    print_error_message(&format!("{} ({})", cache_key, reason));
+                }
+                emit(
+                    observer,
+                    MonolithEvent::Failed {
+                        url: cache_key.clone(),
+                        reason: reason.to_string(),
+                    },
+                );
+
+                return Err(MonolithError::Network(format!(
+                    "{} ({})",
+                    cache_key, reason
+                )));
             }
         };
 
-        let next_url: Option<Url> = response
-            .status()
-            .is_redirection()
-            .then(|| response.headers().get(LOCATION)?.to_str().ok())
+        let status = response.status();
+        let next_url: Option<Url> = (300..400)
+            .contains(&status)
+            .then(|| response.location())
             .flatten()
             .and_then(|location| current_url.join(location.trim()).ok());
-        let Some(next_url) = next_url.filter(|_| response.status() != StatusCode::NOT_MODIFIED)
-        else {
+        let Some(next_url) = next_url.filter(|_| status != 304) else {
             break (response, sent_headers);
         };
 
@@ -859,16 +1046,22 @@ fn fetch(
         .is_some()
         .then(|| create_exchange(options, &current_url, &sent_headers, &response));
 
-    if !options.ignore_errors && response.status() != reqwest::StatusCode::OK {
+    if !options.ignore_errors && response.status() != 200 {
         let status = response.status();
+        let status_text = response.status_text();
+        let status_label = if status_text.is_empty() {
+            status.to_string()
+        } else {
+            format!("{} {}", status, status_text)
+        };
         if !options.silent {
-            print_error_message(&format!("{} ({})", cache_key, status));
+            print_error_message(&format!("{} ({})", cache_key, status_label));
         }
         emit(
             observer,
             MonolithEvent::Failed {
                 url: cache_key.clone(),
-                reason: status.to_string(),
+                reason: status_label,
             },
         );
 
@@ -882,7 +1075,7 @@ fn fetch(
 
         return Err(MonolithError::HttpStatus {
             url: cache_key,
-            status: status.as_u16(),
+            status,
         });
     }
 
@@ -907,7 +1100,7 @@ fn fetch(
     }
 
     if let Some(cors) = cors
-        && !cors.allows(&response_url, response.headers())
+        && !response.cors_allows(cors, &response_url)
     {
         if !options.silent {
             print_error_message(&format!("{} (blocked by CORS)", cache_key));
@@ -932,16 +1125,12 @@ fn fetch(
     }
 
     // Attempt to obtain media type and charset by reading Content-Type header
-    let content_type: &str = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|header| header.to_str().ok())
-        .unwrap_or("");
+    let content_type: &str = response.content_type();
 
     // Leave charset empty if not given, so that the document's META can be used
     let (media_type, charset, _is_base64) = parse_media_type(content_type);
     let charset: String = charset.unwrap_or_default();
-    let policy: Option<String> = content_security_policy(response.headers());
+    let policy: Option<String> = response.content_security_policy();
 
     // Convert response into a byte array, what broke off partway is no use
     let data: Vec<u8> = match response.read_body(&cache_key, options, cancel, size_tracker) {
@@ -1002,6 +1191,7 @@ fn fetch(
 /// What requests get made with.
 #[derive(Clone, Copy)]
 pub struct Requester<'a> {
+    #[cfg(feature = "http")]
     pub client: &'a Client,
     pub(crate) fetcher: Option<&'a dyn Fetcher>,
     pub cookies: Option<&'a [Cookie]>,
@@ -1013,6 +1203,7 @@ pub struct Requester<'a> {
     pub(crate) observer: Option<&'a EventObserver>,
 }
 
+#[cfg(feature = "http")]
 impl<'a> Requester<'a> {
     pub fn new(
         client: &'a Client,
@@ -1053,6 +1244,20 @@ pub fn prefetch_assets(
     .0
 }
 
+#[cfg(not(feature = "threads"))]
+pub(crate) fn prefetch_assets_with_credentials(
+    _requester: Requester,
+    _options: &MonolithOptions,
+    _document_url: &Url,
+    _document: &Handle,
+    _origin: Option<&PageOrigin>,
+    _progress: Option<&PrefetchProgress>,
+    _is_cached: impl Fn(&str) -> bool,
+) -> (Vec<CacheEntry>, Credentials) {
+    (vec![], Credentials::default())
+}
+
+#[cfg(feature = "threads")]
 pub(crate) fn prefetch_assets_with_credentials(
     requester: Requester,
     options: &MonolithOptions,
@@ -1068,6 +1273,7 @@ pub(crate) fn prefetch_assets_with_credentials(
         job.depth = 1;
     }
     let Requester {
+        #[cfg(feature = "http")]
         client,
         fetcher,
         cookies,
@@ -1099,6 +1305,7 @@ pub(crate) fn prefetch_assets_with_credentials(
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert(credentials.cache_key(document_url));
     let ctx = Ctx {
+        #[cfg(feature = "http")]
         client,
         fetcher,
         cookies,
@@ -1168,6 +1375,7 @@ pub(crate) fn prefetch_assets_with_credentials(
     (entries, learned)
 }
 
+#[cfg(feature = "threads")]
 fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
     if ctx.should_stop() {
         return;
@@ -1188,6 +1396,7 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
         let is_recording = ctx.options.output_format.is_warc();
         let snapshot = ctx.credentials.read().unwrap().clone();
         let requester = Requester {
+            #[cfg(feature = "http")]
             client: ctx.client,
             fetcher: ctx.fetcher,
             cookies: ctx.cookies,
@@ -1289,6 +1498,7 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
     });
 }
 
+#[cfg(feature = "threads")]
 fn push_job(jobs: &mut Vec<Job>, base_url: &Url, value: &str, kind: AssetKind) {
     let value = value.trim();
     if value.is_empty() || value.starts_with('#') {
@@ -1309,12 +1519,14 @@ fn push_job(jobs: &mut Vec<Job>, base_url: &Url, value: &str, kind: AssetKind) {
     }
 }
 
+#[cfg(feature = "threads")]
 fn push_srcset(jobs: &mut Vec<Job>, base_url: &Url, srcset: &str) {
     for item in parse_srcset(srcset) {
         push_job(jobs, base_url, item.path, AssetKind::Other);
     }
 }
 
+#[cfg(feature = "threads")]
 fn node_text(node: &Handle) -> Vec<String> {
     node.children
         .borrow()
@@ -1329,6 +1541,7 @@ fn node_text(node: &Handle) -> Vec<String> {
 /// Read-only mirror of html::walk(): must request the same things.
 /// If the walk learns to embed something new, add it here too (or it just won't be
 /// prefetched; nothing breaks).
+#[cfg(feature = "threads")]
 fn collect_html(
     node: &Handle,
     parent_name: &str,
@@ -1492,11 +1705,13 @@ fn collect_html(
 
 /// Fonts get requested in CORS mode, and what's cached for such requests isn't what's cached for
 /// others: those get left for when they're needed (see cors.rs).
+#[cfg(feature = "threads")]
 fn is_requested_with_cors(rule_name: &str) -> bool {
     rule_name == "font-face"
 }
 
 /// Whether the element gets what it points at in CORS mode (crossorigin, module scripts).
+#[cfg(feature = "threads")]
 fn has_cors_mode(node: &Handle, name: &str) -> bool {
     let crossorigin = get_node_attr(node, "crossorigin");
     match name {
@@ -1510,6 +1725,7 @@ fn has_cors_mode(node: &Handle, name: &str) -> bool {
     }
 }
 
+#[cfg(feature = "threads")]
 fn collect_css_str(css: &str, base_url: &Url, options: &MonolithOptions, jobs: &mut Vec<Job>) {
     let mut parser = Parser::new(css);
     collect_css(&mut parser, base_url, options, "", "", "", jobs);
@@ -1517,6 +1733,7 @@ fn collect_css_str(css: &str, base_url: &Url, options: &MonolithOptions, jobs: &
 
 /// Read-only mirror of css::process_css(): tracks the same rule/property/function
 /// state to decide which URLs would be requested.
+#[cfg(feature = "threads")]
 fn collect_css(
     parser: &mut Parser,
     base_url: &Url,

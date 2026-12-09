@@ -21,7 +21,7 @@ pub mod webarchive;
 
 #[cfg(feature = "browser")]
 pub use crate::browser::ColorScheme;
-pub use crate::cache::{Cache, Exchange};
+pub use crate::cache::{Cache, CacheError, Exchange};
 pub use crate::cookies::{Cookie, CookieFileContentsParseError, parse_cookie_file_contents};
 pub use crate::core::{
     FailedAsset, HtmlInjection, HtmlInsertPosition, MonolithError, MonolithOptions,

@@ -1,4 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use chrono::Utc;
 
 use crate::url::Url;
 
@@ -24,11 +24,12 @@ impl Cookie {
             return false; // Session, never expires
         }
 
-        let Ok(since_the_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        let now = Utc::now().timestamp();
+        if now < 0 {
             return false;
-        };
+        }
 
-        self.expires < since_the_epoch.as_secs()
+        self.expires < now as u64
     }
 
     pub fn matches_url(&self, url: &str) -> bool {

@@ -8,7 +8,8 @@
 //! directories within it, are the page's own, anything else from other files isn't allowed, and
 //! what comes from websites has to allow pages with no origin of their own ("null").
 
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+#[cfg(feature = "http")]
+use reqwest::header::HeaderMap;
 
 use crate::url::Url;
 
@@ -121,6 +122,7 @@ impl CorsRequest {
 
     /// Whether what came from given URL, with given headers, may be used by the page
     /// (https://fetch.spec.whatwg.org/#cors-check).
+    #[cfg(feature = "http")]
     pub fn allows(&self, url: &Url, headers: &HeaderMap) -> bool {
         self.origin.is_same_origin(url)
             || is_allowed(self.origin.serialized(), self.with_credentials, headers)
@@ -128,7 +130,8 @@ impl CorsRequest {
 
     /// Same as allows(), for headers that have been recorded (names in any case).
     pub fn allows_recorded(&self, url: &Url, headers: &[(String, String)]) -> bool {
-        self.allows(url, &header_map(headers))
+        self.origin.is_same_origin(url)
+            || is_allowed_recorded(self.origin.serialized(), self.with_credentials, headers)
     }
 
     /// What it gets cached under, along with what's cached for the URL itself: what's allowed
@@ -148,6 +151,7 @@ impl CorsRequest {
 
 /// Whether a response with given headers may be used by pages of given (serialized) origin
 /// (https://fetch.spec.whatwg.org/#cors-check).
+#[cfg(feature = "http")]
 pub fn is_allowed(origin: &str, with_credentials: bool, headers: &HeaderMap) -> bool {
     let mut allowed = headers.get_all("access-control-allow-origin").iter();
     let (Some(allowed), None) = (allowed.next(), allowed.next()) else {
@@ -167,6 +171,40 @@ pub fn is_allowed(origin: &str, with_credentials: bool, headers: &HeaderMap) -> 
         && headers
             .get("access-control-allow-credentials")
             .and_then(|value| value.to_str().ok())
+            == Some("true")
+}
+
+/// Same as is_allowed(), for headers given as `(name, value)` pairs (names in any case).
+pub fn is_allowed_recorded(
+    origin: &str,
+    with_credentials: bool,
+    headers: &[(String, String)],
+) -> bool {
+    let mut allowed = headers
+        .iter()
+        .filter(|(name, _)| {
+            name.trim()
+                .eq_ignore_ascii_case("access-control-allow-origin")
+        })
+        .map(|(_, value)| value.trim());
+    let (Some(allowed), None) = (allowed.next(), allowed.next()) else {
+        // Missing, or more than one
+        return false;
+    };
+
+    if !with_credentials {
+        return allowed == "*" || allowed == origin;
+    }
+
+    // What comes with credentials has to name the origin, and say credentials are fine
+    allowed == origin
+        && headers
+            .iter()
+            .find(|(name, _)| {
+                name.trim()
+                    .eq_ignore_ascii_case("access-control-allow-credentials")
+            })
+            .map(|(_, value)| value.trim())
             == Some("true")
 }
 
@@ -193,23 +231,5 @@ pub fn was_blocked(
         return false;
     }
 
-    !is_allowed(
-        origin,
-        header("cookie").is_some(),
-        &header_map(response_headers),
-    )
-}
-
-/// Recorded headers (names in any case), the way responses have them.
-fn header_map(headers: &[(String, String)]) -> HeaderMap {
-    let mut map = HeaderMap::new();
-    for (name, value) in headers {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.trim().to_ascii_lowercase().as_bytes()),
-            HeaderValue::from_str(value.trim()),
-        ) {
-            map.append(name, value);
-        }
-    }
-    map
+    !is_allowed_recorded(origin, header("cookie").is_some(), response_headers)
 }
