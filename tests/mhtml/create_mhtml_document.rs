@@ -40,11 +40,10 @@ mod passing {
         let data = fs::read("tests/_data_/mhtml/chrome.mhtml").unwrap();
         let session = silent_session(MonolithOutputFormat::HTML);
 
-        let (result, title) =
-            create_monolithic_document_from_data(session, data, None, None).unwrap();
-        let result = String::from_utf8_lossy(&result);
+        let doc = create_monolithic_document_from_data(session, data, None, None).unwrap();
+        let result = String::from_utf8_lossy(&doc.data);
 
-        assert_eq!(title, Some("Archived page".to_string()));
+        assert_eq!(doc.title, Some("Archived page".to_string()));
 
         // Assets get embedded straight from the archive
         let (media_type, _charset, data) =
@@ -71,9 +70,8 @@ mod passing {
         let data = fs::read("tests/_data_/mhtml/chrome.mhtml").unwrap();
         let session = silent_session(MonolithOutputFormat::MHTML);
 
-        let (result, _title) =
-            create_monolithic_document_from_data(session, data, None, None).unwrap();
-        let archive = parse_mhtml(&result, None).unwrap();
+        let doc = create_monolithic_document_from_data(session, data, None, None).unwrap();
+        let archive = parse_mhtml(&doc.data, None).unwrap();
 
         assert_eq!(
             archive.root().url.as_ref().unwrap().as_str(),
@@ -142,9 +140,8 @@ mod passing {
 
         // Turning it back into HTML gets the script embedded, without touching the filesystem
         let session = silent_session(MonolithOutputFormat::HTML);
-        let (html, _title) =
-            create_monolithic_document_from_data(session, mhtml, None, None).unwrap();
-        let html = String::from_utf8_lossy(&html);
+        let doc = create_monolithic_document_from_data(session, mhtml, None, None).unwrap();
+        let html = String::from_utf8_lossy(&doc.data);
         assert!(html.contains(r#"document.body.style.backgroundColor = "green";"#));
         assert!(!html.contains("local-script.js"));
     }

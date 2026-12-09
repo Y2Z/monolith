@@ -26,11 +26,12 @@ mod passing {
         };
         let session = Session::new(None, None, options).unwrap();
 
-        let (result, _title) =
+        let doc =
             create_monolithic_document_from_data(session, html.into_bytes(), None, None).unwrap();
 
         // The stylesheet becomes a part of the document, encoded the same way it is
-        let (result, _, _) = encoding_rs::SHIFT_JIS.decode(&result);
+        assert_eq!(doc.encoding.as_deref(), Some("Shift_JIS"));
+        let (result, _, _) = encoding_rs::SHIFT_JIS.decode(&doc.data);
         assert!(result.contains("<style>p{font-family:\"メイリオ\"}</style>"));
     }
 }
@@ -84,7 +85,7 @@ mod destination {
     fn html_gets_written_into_destination() {
         let (session, written, titles) = session(MonolithOutputFormat::HTML);
 
-        let (result, title) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             session,
             PAGE.as_bytes().to_vec(),
             None,
@@ -92,8 +93,11 @@ mod destination {
         )
         .unwrap();
 
-        assert!(result.is_empty());
-        assert_eq!(title.as_deref(), Some("Some page"));
+        assert!(doc.data.is_empty());
+        assert_eq!(doc.title.as_deref(), Some("Some page"));
+        assert_eq!(doc.final_url.unwrap().as_str(), "https://example.com/");
+        assert_eq!(doc.encoding.as_deref(), Some("utf-8"));
+        assert!(doc.failed_assets.is_empty());
         assert_eq!(*titles.lock().unwrap(), vec![Some("Some page".to_string())]);
         let written = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
         assert!(written.starts_with("<html><head>"));
@@ -104,7 +108,7 @@ mod destination {
     fn mhtml_gets_written_into_destination() {
         let (session, written, titles) = session(MonolithOutputFormat::MHTML);
 
-        let (result, _) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             session,
             PAGE.as_bytes().to_vec(),
             None,
@@ -112,7 +116,7 @@ mod destination {
         )
         .unwrap();
 
-        assert!(result.is_empty());
+        assert!(doc.data.is_empty());
         assert_eq!(titles.lock().unwrap().len(), 1);
         let written = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
         assert!(written.starts_with("From: <Saved by Monolith>\r\n"));
@@ -125,7 +129,7 @@ mod destination {
         for format in [MonolithOutputFormat::WARC, MonolithOutputFormat::WARCGZ] {
             let (session, written, titles) = session(format.clone());
 
-            let (result, title) = create_monolithic_document_from_data(
+            let doc = create_monolithic_document_from_data(
                 session,
                 PAGE.as_bytes().to_vec(),
                 None,
@@ -133,8 +137,9 @@ mod destination {
             )
             .unwrap();
 
-            assert!(result.is_empty());
-            assert_eq!(title.as_deref(), Some("Some page"));
+            assert!(doc.data.is_empty());
+            assert_eq!(doc.title.as_deref(), Some("Some page"));
+            assert_eq!(doc.encoding, None);
             assert_eq!(*titles.lock().unwrap(), vec![Some("Some page".to_string())]);
             let written = written.0.lock().unwrap().clone();
             let written = match format {

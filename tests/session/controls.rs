@@ -13,11 +13,10 @@ mod passing {
 
     use reqwest::Url;
 
-    use monolith::core::{
-        MonolithError, MonolithOptions, create_monolithic_document,
-        create_monolithic_document_from_data,
+    use monolith::{
+        MonolithError, MonolithEvent, MonolithOptions, SNAPSHOT_SCRIPT, SavedDocument, Session,
+        create_monolithic_document, create_monolithic_document_from_data,
     };
-    use monolith::session::{MonolithEvent, Session};
 
     fn fixture_url(name: &str) -> Url {
         let path = env::current_dir()
@@ -143,8 +142,16 @@ mod passing {
         }));
 
         let target = fixture_url("local-file.html").to_string();
-        let result = create_monolithic_document(session, target);
-        assert!(result.is_ok());
+        let doc: SavedDocument = create_monolithic_document(session, target).unwrap();
+
+        assert!(!SNAPSHOT_SCRIPT.is_empty());
+        assert_eq!(doc.title.as_deref(), Some("Local HTML file"));
+        assert_eq!(doc.encoding.as_deref(), Some("utf-8"));
+        assert!(
+            doc.failed_assets
+                .iter()
+                .any(|asset| asset.url.ends_with("local-style-does-not-exist.css"))
+        );
 
         let events = events.lock().unwrap();
         let saw_style = events.iter().any(|event| {

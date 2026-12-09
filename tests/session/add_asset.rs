@@ -50,14 +50,14 @@ mod passing {
             "utf-8".to_string(),
         );
 
-        let (data, _) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             session,
             b"<html><head><script defer src=\"a.js\"></script></head><body></body></html>".to_vec(),
             Some("utf-8".to_string()),
             Some("https://example.com/page".to_string()),
         )
         .unwrap();
-        let html = String::from_utf8_lossy(&data);
+        let html = String::from_utf8_lossy(&doc.data);
 
         assert!(html.contains("src=\"data:text/javascript"));
         assert!(!html.contains(">run();<"));
@@ -68,7 +68,7 @@ mod passing {
         let mut session = session();
         session.options.replay = true;
 
-        let (data, _) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             session,
             b"<html><head><script type=\"module\" src=\"a.js\"></script></head><body></body></html>"
                 .to_vec(),
@@ -77,7 +77,7 @@ mod passing {
         )
         .unwrap();
 
-        assert!(String::from_utf8_lossy(&data).contains(
+        assert!(String::from_utf8_lossy(&doc.data).contains(
             "src=\"data:text/javascript;charset=utf-8,import%20%22https://example.com/a.js%22\""
         ));
     }
@@ -94,7 +94,7 @@ mod passing {
             integrity
         );
 
-        let (data, _) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             session,
             document.into_bytes(),
             Some("utf-8".to_string()),
@@ -102,7 +102,7 @@ mod passing {
         )
         .unwrap();
 
-        String::from_utf8_lossy(&data).to_string()
+        String::from_utf8_lossy(&doc.data).to_string()
     }
 
     #[test]
@@ -127,7 +127,7 @@ mod passing {
         let mut session = session();
         session.options.replay = true;
 
-        let (data, _) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             session,
             b"<html><head></head><body></body></html>".to_vec(),
             Some("utf-8".to_string()),
@@ -136,7 +136,7 @@ mod passing {
         .unwrap();
 
         assert!(
-            String::from_utf8_lossy(&data)
+            String::from_utf8_lossy(&doc.data)
                 .contains("content=\"default-src 'unsafe-eval' 'unsafe-inline' data: blob:;")
         );
     }
@@ -146,7 +146,7 @@ mod passing {
         let mut session = session();
         session.options.replay = true;
 
-        let (data, _) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             session,
             b"<html><head><link rel=\"modulepreload\" href=\"a.js\"></head><body></body></html>"
                 .to_vec(),
@@ -155,7 +155,7 @@ mod passing {
         )
         .unwrap();
 
-        assert!(!String::from_utf8_lossy(&data).contains("a.js"));
+        assert!(!String::from_utf8_lossy(&doc.data).contains("a.js"));
     }
 
     #[test]
@@ -169,7 +169,7 @@ mod passing {
             "".to_string(),
         );
 
-        let (data, _) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             session,
             b"<html><body><x-a><template shadowrootmode=\"open\"><img src=\"a.png\"></template></x-a></body></html>"
                 .to_vec(),
@@ -177,7 +177,7 @@ mod passing {
             Some("https://example.com/page".to_string()),
         )
         .unwrap();
-        let html = String::from_utf8_lossy(&data);
+        let html = String::from_utf8_lossy(&doc.data);
 
         assert!(html.contains("shadowrootmode=\"open\""));
         assert!(html.contains("src=\"data:image/png"));
@@ -185,7 +185,7 @@ mod passing {
 
     #[test]
     fn keeps_contents_of_templates() {
-        let (data, _) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             session(),
             b"<html><body><template><p>Kept</p></template></body></html>".to_vec(),
             Some("utf-8".to_string()),
@@ -193,7 +193,7 @@ mod passing {
         )
         .unwrap();
 
-        assert!(String::from_utf8_lossy(&data).contains("<template><p>Kept</p></template>"));
+        assert!(String::from_utf8_lossy(&doc.data).contains("<template><p>Kept</p></template>"));
     }
 
     #[test]
@@ -201,7 +201,7 @@ mod passing {
         let mut session = session();
         session.options.remove_js = true;
 
-        let (data, _) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             session,
             b"<html><body><template><script>run();</script></template></body></html>".to_vec(),
             Some("utf-8".to_string()),
@@ -209,7 +209,7 @@ mod passing {
         )
         .unwrap();
 
-        assert!(!String::from_utf8_lossy(&data).contains("run();"));
+        assert!(!String::from_utf8_lossy(&doc.data).contains("run();"));
     }
 
     #[test]
@@ -222,7 +222,7 @@ mod passing {
             "utf-8".to_string(),
         );
 
-        let (data, _) = create_monolithic_document_from_data(
+        let doc = create_monolithic_document_from_data(
             session,
             b"<html><head><link rel=\"stylesheet\" href=\"a.css\"></head><body></body></html>"
                 .to_vec(),
@@ -231,6 +231,6 @@ mod passing {
         )
         .unwrap();
 
-        assert!(String::from_utf8_lossy(&data).contains("<style>"));
+        assert!(String::from_utf8_lossy(&doc.data).contains("<style>"));
     }
 }

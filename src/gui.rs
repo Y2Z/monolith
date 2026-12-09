@@ -3,7 +3,7 @@ use std::io::{BufWriter, Write};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -439,7 +439,7 @@ fn save_document(
     target: String,
     output_path: &str,
     format: OutputFormat,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     // Where it's ended up, once the file has been created
     let saved_path: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // Directories get files named the default way
@@ -463,7 +463,7 @@ fn save_document(
     let result = create_monolithic_document(session, target);
     let path = saved_path.lock().unwrap().take();
     match (result, path) {
-        (Ok(_), Some(path)) => Ok(path),
+        (Ok(doc), Some(path)) => Ok((path, doc.encoding)),
         (Ok(_), None) => Err("nothing has been saved".to_string()),
         // The file stays, whatever made it into it may still be of use
         (Err(error), Some(path)) => Err(format!("{error} ({path} is incomplete)")),
@@ -838,13 +838,10 @@ impl MonolithApp {
             let result = Session::new(Some(cache), None, options)
                 .map_err(|error| error.to_string())
                 .and_then(|mut session| {
-                    let output_encoding = Arc::new(OnceLock::<String>::new());
-                    session.output_encoding = Some(Arc::clone(&output_encoding));
                     session.prefetch_progress = Some(progress);
 
-                    save_document(session, target, &output_path, format).map(|path| {
-                        let detected_encoding =
-                            output_encoding.get().map(|label| encoding_name(label));
+                    save_document(session, target, &output_path, format).map(|(path, detected)| {
+                        let detected_encoding = detected.as_deref().map(encoding_name);
                         let encoding = chosen_encoding.map(str::to_string).or(detected_encoding);
                         (path, encoding)
                     })

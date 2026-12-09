@@ -27,7 +27,7 @@ mod passing {
         let session = Session::new(None, None, options).unwrap();
         create_monolithic_document_from_data(session, html.as_bytes().to_vec(), None, None)
             .unwrap()
-            .0
+            .data
     }
 
     #[test]
