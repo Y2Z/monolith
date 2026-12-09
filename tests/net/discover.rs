@@ -1,0 +1,204 @@
+//  ██████╗  █████╗ ███████╗███████╗██╗███╗   ██╗ ██████╗
+//  ██╔══██╗██╔══██╗██╔════╝██╔════╝██║████╗  ██║██╔════╝
+//  ██████╔╝███████║███████╗███████╗██║██╔██╗ ██║██║  ███╗
+//  ██╔═══╝ ██╔══██║╚════██║╚════██║██║██║╚██╗██║██║   ██║
+//  ██║     ██║  ██║███████║███████║██║██║ ╚████║╚██████╔╝
+//  ╚═╝     ╚═╝  ╚═╝╚══════╝╚══════╝╚═╝╚═╝  ╚═══╝ ╚═════╝
+
+#[cfg(test)]
+mod passing {
+    use monolith::url::Url;
+    use monolith::{
+        AssetKind, DiscoveredAsset, MonolithOptions, Session,
+        create_monolithic_document_from_data, discover_css_assets, discover_html_assets,
+    };
+
+    #[test]
+    fn discovers_html_subresources_including_cors_and_base() {
+        let html = br#"<!doctype html>
+        <html>
+        <head>
+            <base href="https://cdn.example.com/static/">
+            <link rel="stylesheet" href="app.css">
+            <link rel="stylesheet" href="app.css#dup">
+            <script type="module" src="mod.js"></script>
+            <style>
+                @font-face { src: url("font.woff2"); }
+            </style>
+        </head>
+        <body>
+            <img src="hero.png" crossorigin="anonymous" srcset="hero-2x.png 2x">
+            <iframe src="https://example.com/frame.html"></iframe>
+        </body>
+        </html>"#;
+
+        let base = Url::parse("https://example.com/page/").unwrap();
+        let assets = discover_html_assets(html, None, &base, &MonolithOptions::default());
+
+        assert_eq!(
+            assets,
+            vec![
+                DiscoveredAsset {
+                    url: Url::parse("https://cdn.example.com/static/app.css").unwrap(),
+                    kind: AssetKind::Css,
+                },
+                DiscoveredAsset {
+                    url: Url::parse("https://cdn.example.com/static/mod.js").unwrap(),
+                    kind: AssetKind::Other,
+                },
+                DiscoveredAsset {
+                    url: Url::parse("https://cdn.example.com/static/font.woff2").unwrap(),
+                    kind: AssetKind::Other,
+                },
+                DiscoveredAsset {
+                    url: Url::parse("https://cdn.example.com/static/hero.png").unwrap(),
+                    kind: AssetKind::Other,
+                },
+                DiscoveredAsset {
+                    url: Url::parse("https://cdn.example.com/static/hero-2x.png").unwrap(),
+                    kind: AssetKind::Other,
+                },
+                DiscoveredAsset {
+                    url: Url::parse("https://example.com/frame.html").unwrap(),
+                    kind: AssetKind::Html,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn discovers_html_assets_respecting_options_and_domains() {
+        let html = br#"<html>
+        <head>
+            <link rel="stylesheet" href="https://allowed.example/style.css">
+            <script src="https://allowed.example/app.js"></script>
+        </head>
+        <body>
+            <img src="https://allowed.example/a.png">
+            <img src="https://blocked.example/b.png">
+        </body>
+        </html>"#;
+
+        let options = MonolithOptions {
+            remove_js: true,
+            domains: Some(vec!["allowed.example".to_string()]),
+            whitelist_domains: true,
+            ..Default::default()
+        };
+        let base = Url::parse("https://allowed.example/").unwrap();
+        let assets = discover_html_assets(html, None, &base, &options);
+
+        assert_eq!(
+            assets,
+            vec![
+                DiscoveredAsset {
+                    url: Url::parse("https://allowed.example/style.css").unwrap(),
+                    kind: AssetKind::Css,
+                },
+                DiscoveredAsset {
+                    url: Url::parse("https://allowed.example/a.png").unwrap(),
+                    kind: AssetKind::Other,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn discovers_css_imports_images_and_fonts() {
+        let css = r#"
+            @import "nested.css";
+            @font-face {
+                font-family: Demo;
+                src: url(demo.woff2);
+            }
+            body {
+                background-image: url("bg.png");
+            }
+        "#;
+        let base = Url::parse("https://example.com/styles/main.css").unwrap();
+
+        let all = discover_css_assets(css, &base, &MonolithOptions::default());
+        assert_eq!(
+            all,
+            vec![
+                DiscoveredAsset {
+                    url: Url::parse("https://example.com/styles/nested.css").unwrap(),
+                    kind: AssetKind::Css,
+                },
+                DiscoveredAsset {
+                    url: Url::parse("https://example.com/styles/demo.woff2").unwrap(),
+                    kind: AssetKind::Other,
+                },
+                DiscoveredAsset {
+                    url: Url::parse("https://example.com/styles/bg.png").unwrap(),
+                    kind: AssetKind::Other,
+                },
+            ]
+        );
+
+        let no_fonts = MonolithOptions {
+            remove_fonts: true,
+            remove_images: true,
+            ..Default::default()
+        };
+        let filtered = discover_css_assets(css, &base, &no_fonts);
+        assert_eq!(
+            filtered,
+            vec![DiscoveredAsset {
+                url: Url::parse("https://example.com/styles/nested.css").unwrap(),
+                kind: AssetKind::Css,
+            }]
+        );
+    }
+
+    #[test]
+    fn offline_assembly_from_discovered_assets() {
+        let html = b"<!doctype html><html><head>\
+            <link rel=\"stylesheet\" href=\"/app.css\"></head>\
+            <body><p>Hi</p></body></html>";
+        let css = "body{background-image:url('/bg.png')}";
+        let base = Url::parse("https://example.com/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+
+        // Step 1: Discover HTML assets
+        let html_assets = discover_html_assets(html, None, &base, &options);
+        assert_eq!(html_assets.len(), 1);
+        assert_eq!(html_assets[0].kind, AssetKind::Css);
+
+        // Step 2: Discover nested CSS assets
+        let css_assets = discover_css_assets(css, &html_assets[0].url, &options);
+        assert_eq!(css_assets.len(), 1);
+        assert_eq!(css_assets[0].url.as_str(), "https://example.com/bg.png");
+
+        // Step 3: Populate assets fetched externally and assemble offline
+        let mut session = Session::new(None, None, options).unwrap();
+        session.add_asset(
+            &html_assets[0].url,
+            &css.as_bytes().to_vec(),
+            "text/css".to_string(),
+            "utf-8".to_string(),
+        );
+        session.add_asset(
+            &css_assets[0].url,
+            &b"\x89PNG\r\n\x1a\n".to_vec(),
+            "image/png".to_string(),
+            "".to_string(),
+        );
+        session.go_offline();
+
+        let doc = create_monolithic_document_from_data(
+            session,
+            html.to_vec(),
+            Some("utf-8".to_string()),
+            Some(base.to_string()),
+        )
+        .unwrap();
+        let output = String::from_utf8(doc.data).unwrap();
+
+        assert!(output.contains("data:image/png;base64,"));
+        assert!(doc.failed_assets.is_empty());
+    }
+}

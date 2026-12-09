@@ -29,6 +29,9 @@ pub use crate::core::{
     create_monolithic_document_from_capture, create_monolithic_document_from_data, parse_target,
     probe_target,
 };
-pub use crate::net::{Credentials, FetchRequest, FetchResponse, Fetcher, PrefetchProgress};
+pub use crate::net::{
+    AssetKind, Credentials, DiscoveredAsset, FetchRequest, FetchResponse, Fetcher,
+    PrefetchProgress, discover_css_assets, discover_html_assets,
+};
 pub use crate::replay::{CapturedAsset, CapturedPage, HttpDetails, Redirect, SNAPSHOT_SCRIPT};
 pub use crate::session::{EventObserver, MonolithEvent, OutputOpener, Records, Session};
