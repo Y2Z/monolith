@@ -1,14 +1,17 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use chrono::Utc;
 use cssparser::{ParseError, Parser, Token};
 use markup5ever_rcdom::{Handle, NodeData};
 use rayon::{Scope, ThreadPoolBuilder};
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER};
+use reqwest::header::{
+    CONTENT_ENCODING, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER,
+};
 use reqwest::{StatusCode, Version};
 
 use crate::cache::Exchange;
@@ -23,7 +26,7 @@ use crate::html::{
     source_request_mode, strip_elements,
 };
 use crate::mhtml::percent_decode;
-use crate::session::MAX_EXPANSION_DEPTH;
+use crate::session::{EventObserver, MAX_EXPANSION_DEPTH, MonolithEvent};
 use crate::url::{Url, clean_url, domain_is_within_domain, get_referer_url, resolve_url};
 
 /// What Session should put into its cache.
@@ -84,6 +87,56 @@ struct Fetched {
     policy: Option<String>,
 }
 
+/// Shared byte counter and limit-exceeded latch for enforcing `max_total_size` across threads.
+#[derive(Default)]
+pub(crate) struct SizeTracker {
+    total_bytes: AtomicU64,
+    limit_exceeded: OnceLock<String>,
+}
+
+impl SizeTracker {
+    pub(crate) fn add_bytes(
+        &self,
+        bytes: u64,
+        limit: Option<u64>,
+        url: &str,
+    ) -> Result<(), MonolithError> {
+        let Some(limit) = limit else {
+            self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+            return Ok(());
+        };
+        if let Some(exceeded_url) = self.limit_exceeded.get() {
+            return Err(MonolithError::SizeLimitExceeded {
+                url: exceeded_url.clone(),
+                limit,
+            });
+        }
+        let prev = self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if prev.saturating_add(bytes) > limit {
+            let _ = self.limit_exceeded.set(url.to_string());
+            return Err(MonolithError::SizeLimitExceeded {
+                url: url.to_string(),
+                limit,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exceeded_url(&self) -> Option<&str> {
+        self.limit_exceeded.get().map(String::as_str)
+    }
+}
+
+fn emit(observer: Option<&EventObserver>, event: MonolithEvent) {
+    if let Some(observer) = observer {
+        observer(event);
+    }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
 /// Shared, read-only state handed to every worker.
 struct Ctx<'a> {
     client: &'a Client,
@@ -92,6 +145,11 @@ struct Ctx<'a> {
     learned_credentials: Mutex<Credentials>,
     options: &'a MonolithOptions,
     progress: Option<&'a PrefetchProgress>,
+    done: AtomicUsize,
+    total: AtomicUsize,
+    cancel: Option<&'a AtomicBool>,
+    size_tracker: Option<&'a SizeTracker>,
+    observer: Option<&'a EventObserver>,
     /// Whether what's requested depends on origins of documents (see cors.rs)
     checks_origins: bool,
     seen: Mutex<HashSet<String>>,
@@ -99,16 +157,29 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    fn should_stop(&self) -> bool {
+        is_cancelled(self.cancel)
+            || self
+                .size_tracker
+                .is_some_and(|tracker| tracker.exceeded_url().is_some())
+    }
+
     fn count_job_found(&self) {
+        let total = self.total.fetch_add(1, Ordering::SeqCst) + 1;
+        let done = self.done.load(Ordering::SeqCst);
         if let Some(progress) = self.progress {
             progress.total.fetch_add(1, Ordering::SeqCst);
         }
+        emit(self.observer, MonolithEvent::Progress { done, total });
     }
 
     fn count_job_done(&self) {
+        let done = self.done.fetch_add(1, Ordering::SeqCst) + 1;
+        let total = self.total.load(Ordering::SeqCst);
         if let Some(progress) = self.progress {
             progress.done.fetch_add(1, Ordering::SeqCst);
         }
+        emit(self.observer, MonolithEvent::Progress { done, total });
     }
 }
 
@@ -305,12 +376,7 @@ pub fn fetch_remote_asset(
     url: &Url,
     exchanges: Option<&mut Vec<Exchange>>,
 ) -> Result<(Asset, Option<String>), MonolithError> {
-    let requester = Requester {
-        client,
-        cookies,
-        credentials,
-        cors: None,
-    };
+    let requester = Requester::new(client, cookies, credentials);
 
     match fetch(&requester, options, parent_url, url, exchanges, None)? {
         Outcome::Asset(data, url, media_type, charset, policy) => {
@@ -407,6 +473,62 @@ fn take_credentials(
     credentials.take_from(url)
 }
 
+fn read_response_body(
+    mut response: Response,
+    cache_key: &str,
+    options: &MonolithOptions,
+    cancel: Option<&AtomicBool>,
+    size_tracker: Option<&SizeTracker>,
+) -> Result<Vec<u8>, MonolithError> {
+    if is_cancelled(cancel) {
+        return Err(MonolithError::Cancelled);
+    }
+
+    if response.headers().get(CONTENT_ENCODING).is_none()
+        && let (Some(limit), Some(content_length)) =
+            (options.max_asset_size, response.content_length())
+        && content_length > limit
+    {
+        return Err(MonolithError::SizeLimitExceeded {
+            url: cache_key.to_string(),
+            limit,
+        });
+    }
+
+    let mut data = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        if is_cancelled(cancel) {
+            return Err(MonolithError::Cancelled);
+        }
+        let read = match response.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(MonolithError::Network(format!(
+                    "{} ({})",
+                    cache_key, error
+                )));
+            }
+        };
+        if let Some(limit) = options.max_asset_size
+            && (data.len() + read) as u64 > limit
+        {
+            return Err(MonolithError::SizeLimitExceeded {
+                url: cache_key.to_string(),
+                limit,
+            });
+        }
+        if let Some(tracker) = size_tracker {
+            tracker.add_bytes(read as u64, options.max_total_size, cache_key)?;
+        }
+        data.extend_from_slice(&buf[..read]);
+    }
+
+    Ok(data)
+}
+
 fn fetch(
     requester: &Requester,
     options: &MonolithOptions,
@@ -420,7 +542,23 @@ fn fetch(
         cookies,
         credentials,
         cors,
+        cancel,
+        size_tracker,
+        observer,
     } = *requester;
+
+    if is_cancelled(cancel) {
+        return Err(MonolithError::Cancelled);
+    }
+    if let (Some(tracker), Some(limit)) = (size_tracker, options.max_total_size)
+        && let Some(exceeded_url) = tracker.exceeded_url()
+    {
+        return Err(MonolithError::SizeLimitExceeded {
+            url: exceeded_url.to_string(),
+            limit,
+        });
+    }
+
     // Credentials that come with the URL itself are for that URL's origin
     let mut credentials = credentials.clone();
     let url: &Url = &take_credentials(&mut credentials, learned_credentials.as_deref_mut(), url);
@@ -431,6 +569,13 @@ fn fetch(
         if !options.silent {
             print_error_message(&format!("{} (domain not allowed)", cache_key));
         }
+        emit(
+            observer,
+            MonolithEvent::Failed {
+                url: cache_key.clone(),
+                reason: "domain not allowed".to_string(),
+            },
+        );
 
         return Err(MonolithError::Blocked(format!(
             "{} (domain not allowed)",
@@ -438,9 +583,20 @@ fn fetch(
         )));
     }
 
+    emit(
+        observer,
+        MonolithEvent::Fetching {
+            url: cache_key.clone(),
+        },
+    );
+
     let mut current_url: Url = url.clone();
     let mut redirects: usize = 0;
     let (response, sent_headers) = loop {
+        if is_cancelled(cancel) {
+            return Err(MonolithError::Cancelled);
+        }
+
         // CORS requests carry credentials only where they're meant to, and say where they're from
         let sends_credentials = cors.is_none_or(|cors| cors.sends_credentials_to(&current_url));
         let mut sent_headers = request_headers(
@@ -465,6 +621,13 @@ fn fetch(
                 if !options.silent {
                     print_error_message(&format!("{} ({})", cache_key, error));
                 }
+                emit(
+                    observer,
+                    MonolithEvent::Failed {
+                        url: cache_key.clone(),
+                        reason: error.to_string(),
+                    },
+                );
 
                 return Err(MonolithError::Network(format!("{} ({})", cache_key, error)));
             }
@@ -483,7 +646,9 @@ fn fetch(
 
         if let Some(exchanges) = exchanges.as_deref_mut() {
             let mut exchange = create_exchange(options, &current_url, &sent_headers, &response);
-            exchange.body = response.bytes().map(|b| b.to_vec()).unwrap_or_default();
+            exchange.body =
+                read_response_body(response, &cache_key, options, cancel, size_tracker)
+                    .unwrap_or_default();
             exchanges.push(exchange);
         }
 
@@ -501,6 +666,13 @@ fn fetch(
             if !options.silent {
                 print_error_message(&format!("{} ({})", cache_key, reason));
             }
+            emit(
+                observer,
+                MonolithEvent::Failed {
+                    url: cache_key.clone(),
+                    reason: reason.to_string(),
+                },
+            );
 
             let message = format!("{} ({})", cache_key, reason);
             return Err(match reason {
@@ -524,10 +696,19 @@ fn fetch(
         if !options.silent {
             print_error_message(&format!("{} ({})", cache_key, status));
         }
+        emit(
+            observer,
+            MonolithEvent::Failed {
+                url: cache_key.clone(),
+                reason: status.to_string(),
+            },
+        );
 
         // Archives keep what went wrong too
         if let (Some(exchanges), Some(mut exchange)) = (exchanges, exchange) {
-            exchange.body = response.bytes().map(|b| b.to_vec()).unwrap_or_default();
+            exchange.body =
+                read_response_body(response, &cache_key, options, cancel, size_tracker)
+                    .unwrap_or_default();
             exchanges.push(exchange);
         }
 
@@ -545,22 +726,23 @@ fn fetch(
         if !options.silent {
             print_error_message(&format!("{} (blocked by CORS)", cache_key));
         }
+        emit(
+            observer,
+            MonolithEvent::Failed {
+                url: cache_key.clone(),
+                reason: "blocked by CORS".to_string(),
+            },
+        );
 
         // Archives keep what has been received, even if the page didn't get to use it
         if let (Some(exchanges), Some(mut exchange)) = (exchanges, exchange) {
-            exchange.body = response.bytes().map(|b| b.to_vec()).unwrap_or_default();
+            exchange.body =
+                read_response_body(response, &cache_key, options, cancel, size_tracker)
+                    .unwrap_or_default();
             exchanges.push(exchange);
         }
 
         return Ok(Outcome::Blocked);
-    }
-
-    if !options.silent {
-        if url.as_str() == response_url.as_str() {
-            print_info_message(&cache_key.to_string());
-        } else {
-            print_info_message(&format!("{} -> {}", cache_key, response_url));
-        }
     }
 
     // Attempt to obtain media type and charset by reading Content-Type header
@@ -576,16 +758,52 @@ fn fetch(
     let policy: Option<String> = content_security_policy(response.headers());
 
     // Convert response into a byte array, what broke off partway is no use
-    let data: Vec<u8> = match response.bytes() {
-        Ok(b) => b.to_vec(),
+    let data: Vec<u8> = match read_response_body(
+        response,
+        &cache_key,
+        options,
+        cancel,
+        size_tracker,
+    ) {
+        Ok(data) => data,
+        Err(MonolithError::Cancelled) => return Err(MonolithError::Cancelled),
         Err(error) => {
             if !options.silent {
-                print_error_message(&format!("{} ({})", cache_key, error));
+                print_error_message(&error.to_string());
             }
+            let reason = match &error {
+                MonolithError::SizeLimitExceeded { limit, .. } => {
+                    format!("exceeds {} byte limit", limit)
+                }
+                other => other.to_string(),
+            };
+            emit(
+                observer,
+                MonolithEvent::Failed {
+                    url: cache_key,
+                    reason,
+                },
+            );
 
-            return Err(MonolithError::Network(format!("{} ({})", cache_key, error)));
+            return Err(error);
         }
     };
+
+    if !options.silent {
+        if url.as_str() == response_url.as_str() {
+            print_info_message(&cache_key.to_string());
+        } else {
+            print_info_message(&format!("{} -> {}", cache_key, response_url));
+        }
+    }
+    emit(
+        observer,
+        MonolithEvent::Fetched {
+            url: cache_key,
+            final_url: clean_url(without_credentials(&response_url)).to_string(),
+            bytes: data.len(),
+        },
+    );
 
     if let (Some(exchanges), Some(mut exchange)) = (exchanges, exchange) {
         exchange.body = data.clone();
@@ -609,6 +827,27 @@ pub struct Requester<'a> {
     pub credentials: &'a Credentials,
     /// For requests made in CORS mode
     pub cors: Option<&'a CorsRequest>,
+    pub(crate) cancel: Option<&'a AtomicBool>,
+    pub(crate) size_tracker: Option<&'a SizeTracker>,
+    pub(crate) observer: Option<&'a EventObserver>,
+}
+
+impl<'a> Requester<'a> {
+    pub fn new(
+        client: &'a Client,
+        cookies: Option<&'a [Cookie]>,
+        credentials: &'a Credentials,
+    ) -> Self {
+        Requester {
+            client,
+            cookies,
+            credentials,
+            cors: None,
+            cancel: None,
+            size_tracker: None,
+            observer: None,
+        }
+    }
 }
 
 pub fn prefetch_assets(
@@ -650,8 +889,16 @@ pub(crate) fn prefetch_assets_with_credentials(
         client,
         cookies,
         credentials,
+        cancel,
+        size_tracker,
+        observer,
         ..
     } = requester;
+    if is_cancelled(cancel)
+        || size_tracker.is_some_and(|tracker| tracker.exceeded_url().is_some())
+    {
+        return (vec![], Credentials::default());
+    }
     jobs.retain(|job| !is_cached(&credentials.cache_key(&job.url)));
     if jobs.is_empty() {
         return (vec![], Credentials::default());
@@ -676,6 +923,11 @@ pub(crate) fn prefetch_assets_with_credentials(
         learned_credentials: Mutex::new(Credentials::default()),
         options,
         progress,
+        done: AtomicUsize::new(0),
+        total: AtomicUsize::new(0),
+        cancel,
+        size_tracker,
+        observer,
         checks_origins: origin.is_some(),
         seen: Mutex::new(seen),
         results_tx: tx,
@@ -734,6 +986,9 @@ pub(crate) fn prefetch_assets_with_credentials(
 }
 
 fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
+    if ctx.should_stop() {
+        return;
+    }
     let request_key = ctx.credentials.read().unwrap().cache_key(&job.url);
     if !ctx.seen.lock().unwrap().insert(request_key.clone()) {
         return; // Already fetched or in flight
@@ -741,6 +996,10 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
     ctx.count_job_found();
 
     s.spawn(move |s| {
+        if ctx.should_stop() {
+            ctx.count_job_done();
+            return;
+        }
         let mut exchanges: Vec<Exchange> = vec![];
         let mut learned = Credentials::default();
         let is_recording = ctx.options.output_format.is_warc();
@@ -750,6 +1009,9 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
             cookies: ctx.cookies,
             credentials: &snapshot,
             cors: None,
+            cancel: ctx.cancel,
+            size_tracker: ctx.size_tracker,
+            observer: ctx.observer,
         };
         let ((data, final_url, media_type, charset), policy) = match fetch(
             &requester,
@@ -834,8 +1096,10 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
         });
 
         // Nested jobs get counted first, so that the total can't be reached too early
-        for more_job in more_jobs {
-            spawn_job(s, ctx, more_job);
+        if !ctx.should_stop() {
+            for more_job in more_jobs {
+                spawn_job(s, ctx, more_job);
+            }
         }
         ctx.count_job_done();
     });

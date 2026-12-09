@@ -2041,6 +2041,10 @@ pub fn retrieve_and_embed_asset(
 }
 
 pub fn walk(session: &mut Session, document_url: &Url, node: &Handle) {
+    if session.should_stop() {
+        return;
+    }
+
     match node.data {
         NodeData::Document => {
             // A document that's being walked already is referencing itself, directly or through

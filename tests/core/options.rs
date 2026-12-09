@@ -20,6 +20,8 @@ mod passing {
         assert!(!options.remove_fonts);
         assert!(!options.remove_images);
         assert!(!options.isolate);
+        assert_eq!(options.max_asset_size, None);
+        assert_eq!(options.max_total_size, None);
         assert!(!options.remove_js);
         assert!(!options.insecure);
         assert_eq!(options.output_format, MonolithOutputFormat::HTML);
