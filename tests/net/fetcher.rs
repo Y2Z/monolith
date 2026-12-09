@@ -96,8 +96,7 @@ mod passing {
             log.lock().unwrap().push(event);
         }));
 
-        let doc =
-            create_monolithic_document(session, "https://example.com/".to_string()).unwrap();
+        let doc = create_monolithic_document(session, "https://example.com/".to_string()).unwrap();
         let html = String::from_utf8(doc.data).unwrap();
 
         assert_eq!(doc.title.as_deref(), Some("Mock"));

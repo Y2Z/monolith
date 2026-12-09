@@ -640,10 +640,7 @@ fn read_response_body(
             Ok(n) => n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => {
-                return Err(MonolithError::Network(format!(
-                    "{} ({})",
-                    cache_key, error
-                )));
+                return Err(MonolithError::Network(format!("{} ({})", cache_key, error)));
             }
         };
         if let Some(limit) = options.max_asset_size
@@ -1080,8 +1077,7 @@ pub(crate) fn prefetch_assets_with_credentials(
         observer,
         ..
     } = requester;
-    if is_cancelled(cancel)
-        || size_tracker.is_some_and(|tracker| tracker.exceeded_url().is_some())
+    if is_cancelled(cancel) || size_tracker.is_some_and(|tracker| tracker.exceeded_url().is_some())
     {
         return (vec![], Credentials::default());
     }
