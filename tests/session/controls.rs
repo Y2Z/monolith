@@ -14,8 +14,9 @@ mod passing {
     use reqwest::Url;
 
     use monolith::{
-        MonolithError, MonolithEvent, MonolithOptions, SNAPSHOT_SCRIPT, SavedDocument, Session,
-        create_monolithic_document, create_monolithic_document_from_data,
+        FetchRequest, FetchResponse, Fetcher, MonolithError, MonolithEvent, MonolithOptions,
+        MonolithOutputFormat, SNAPSHOT_SCRIPT, SavedDocument, Session, create_monolithic_document,
+        create_monolithic_document_from_data,
     };
 
     fn fixture_url(name: &str) -> Url {
@@ -168,5 +169,118 @@ mod passing {
         });
         assert!(saw_style);
         assert!(saw_missing);
+    }
+
+    #[test]
+    fn data_url_target_respects_max_total_size() {
+        let options = MonolithOptions {
+            silent: true,
+            max_total_size: Some(10),
+            ..Default::default()
+        };
+        let session = Session::new(None, None, options).unwrap();
+
+        let result = create_monolithic_document(
+            session,
+            "data:text/html,<html><body>exceeds ten bytes</body></html>".to_string(),
+        );
+        assert!(matches!(
+            result,
+            Err(MonolithError::SizeLimitExceeded { limit: 10, .. })
+        ));
+    }
+
+    #[test]
+    fn csp_and_integrity_rejections_recorded_as_failed_assets() {
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session = Session::new(None, None, options).unwrap();
+        let events: Arc<Mutex<Vec<MonolithEvent>>> = Arc::new(Mutex::new(vec![]));
+        let log = Arc::clone(&events);
+        session.set_observer(Arc::new(move |event| {
+            log.lock().unwrap().push(event);
+        }));
+        session.add_asset(
+            &Url::parse("https://example.com/bad.js").unwrap(),
+            &b"console.log(1);".to_vec(),
+            "text/javascript".to_string(),
+            "utf-8".to_string(),
+        );
+        session.go_offline();
+
+        let html = b"<html><head>\
+            <meta http-equiv=\"Content-Security-Policy\" content=\"img-src 'none'\">\
+            <script src=\"https://example.com/bad.js\" integrity=\"sha256-AAAA\"></script>\
+            </head><body><img src=\"https://example.com/blocked.png\"></body></html>";
+        let doc = create_monolithic_document_from_data(
+            session,
+            html.to_vec(),
+            Some("utf-8".to_string()),
+            Some("https://example.com/".to_string()),
+        )
+        .unwrap();
+
+        assert!(doc.failed_assets.iter().any(|asset| {
+            asset.url == "https://example.com/blocked.png"
+                && asset.reason == "blocked by Content Security Policy"
+        }));
+        assert!(doc.failed_assets.iter().any(|asset| {
+            asset.url == "https://example.com/bad.js" && asset.reason == "integrity check failed"
+        }));
+
+        let events = events.lock().unwrap();
+        let saw_csp = events.iter().any(|event| {
+            matches!(
+                event,
+                MonolithEvent::Failed { url, .. } if url == "https://example.com/blocked.png"
+            )
+        });
+        let saw_integrity = events.iter().any(|event| {
+            matches!(
+                event,
+                MonolithEvent::Failed { url, .. } if url == "https://example.com/bad.js"
+            )
+        });
+        assert!(saw_csp);
+        assert!(saw_integrity);
+    }
+
+    #[test]
+    fn mhtml_deferred_fetch_abort_returns_error() {
+        struct BigImageFetcher;
+
+        impl Fetcher for BigImageFetcher {
+            fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, MonolithError> {
+                Ok(FetchResponse {
+                    url: request.url.clone(),
+                    status: 200,
+                    headers: vec![("Content-Type".to_string(), "image/png".to_string())],
+                    body: vec![0u8; 200],
+                })
+            }
+        }
+
+        let options = MonolithOptions {
+            output_format: MonolithOutputFormat::MHTML,
+            max_total_size: Some(120),
+            silent: true,
+            ..Default::default()
+        };
+        let mut session = Session::new(None, None, options).unwrap();
+        session.set_fetcher(Arc::new(BigImageFetcher));
+
+        let html = b"<html><body><img src=\"https://example.com/big.png\"></body></html>";
+        let result = create_monolithic_document_from_data(
+            session,
+            html.to_vec(),
+            Some("utf-8".to_string()),
+            Some("https://example.com/".to_string()),
+        );
+        assert!(matches!(
+            result,
+            Err(MonolithError::SizeLimitExceeded { limit: 120, .. })
+        ));
     }
 }

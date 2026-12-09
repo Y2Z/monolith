@@ -8,7 +8,8 @@
 #[cfg(test)]
 mod passing {
     use monolith::core::{
-        MonolithOptions, MonolithOutputFormat, create_monolithic_document_from_capture,
+        MonolithError, MonolithOptions, MonolithOutputFormat,
+        create_monolithic_document_from_capture,
     };
     use monolith::replay::{CapturedAsset, CapturedPage};
     use monolith::session::Session;
@@ -146,5 +147,23 @@ mod passing {
 
         assert!(CapturedPage::from_snapshot_json("not json").is_err());
         assert!(CapturedPage::from_snapshot_json("[]").is_err());
+        assert!(matches!(
+            CapturedPage::from_snapshot_json("{}"),
+            Err(MonolithError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            CapturedPage::from_snapshot_json(r#"{"url": "not a url"}"#),
+            Err(MonolithError::InvalidInput(_))
+        ));
+
+        let malformed = CapturedPage {
+            url: "not a url".to_string(),
+            html: "<html><body>hi</body></html>".to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            create_monolithic_document_from_capture(session(), malformed),
+            Err(MonolithError::InvalidInput(_))
+        ));
     }
 }

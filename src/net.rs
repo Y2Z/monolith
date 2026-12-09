@@ -10,6 +10,7 @@ use std::sync::{Mutex, RwLock};
 
 use chrono::Utc;
 use cssparser::{ParseError, Parser, Token};
+use encoding_rs::Encoding;
 use markup5ever_rcdom::{Handle, NodeData};
 #[cfg(feature = "threads")]
 use rayon::{Scope, ThreadPoolBuilder};
@@ -25,7 +26,8 @@ use reqwest::header::{
 use crate::cache::Exchange;
 use crate::cookies::Cookie;
 use crate::core::{
-    MonolithError, MonolithOptions, parse_media_type, print_error_message, print_info_message,
+    MonolithError, MonolithOptions, declared_encoding, parse_media_type, print_error_message,
+    print_info_message,
 };
 use crate::cors::{CorsRequest, PageOrigin, RequestMode};
 #[cfg(feature = "threads")]
@@ -34,14 +36,16 @@ use crate::css::is_image_url_prop;
 #[cfg(feature = "threads")]
 use crate::html::document_policies;
 use crate::html::{
-    LinkType, get_base_url, get_node_attr, html_to_dom, parse_link_type, parse_srcset,
+    LinkType, get_base_url, get_charset, get_node_attr, html_to_dom, parse_link_type, parse_srcset,
     source_request_mode, strip_elements,
 };
 use crate::mhtml::percent_decode;
 #[cfg(feature = "threads")]
 use crate::session::MAX_EXPANSION_DEPTH;
 use crate::session::{EventObserver, MonolithEvent};
-use crate::url::{Url, clean_url, domain_is_within_domain, get_referer_url, resolve_url};
+use crate::url::{
+    Url, clean_url, domain_is_within_domain, get_referer_url, is_windows_drive_path, resolve_url,
+};
 
 /// Request passed to a custom [`Fetcher`].
 #[derive(Clone, Debug)]
@@ -950,9 +954,10 @@ fn fetch(
         } else {
             #[cfg(feature = "http")]
             {
+                let merged_headers = build_fetch_request_headers(options, &sent_headers);
                 let mut request = client
                     .get(current_url.as_str())
-                    .headers(header_map_from_pairs(&sent_headers));
+                    .headers(header_map_from_pairs(&merged_headers));
                 if let Some((user, password)) = basic_auth {
                     request = request.basic_auth(user, password);
                 }
@@ -1523,15 +1528,43 @@ pub fn discover_html_assets(
     base_url: &Url,
     options: &MonolithOptions,
 ) -> Vec<DiscoveredAsset> {
-    let dom = html_to_dom(html, encoding.unwrap_or("utf-8").to_string());
+    // Match the save path's encoding precedence: BOM > transport encoding > META charset
+    let authoritative_encoding = Encoding::for_bom(html)
+        .map(|(encoding, _)| encoding)
+        .or_else(|| encoding.and_then(declared_encoding));
+    let initial_encoding = authoritative_encoding
+        .map(|encoding| encoding.name().to_string())
+        .unwrap_or_else(|| "utf-8".to_string());
+    let mut dom = html_to_dom(html, initial_encoding);
+    if authoritative_encoding.is_none()
+        && let Some(html_charset) = get_charset(&dom.document)
+        && !html_charset.is_empty()
+        && let Some(document_charset) = Encoding::for_label_no_replacement(html_charset.as_bytes())
+    {
+        dom = html_to_dom(html, document_charset.name().to_string());
+    }
     strip_elements(
         &dom.document,
         &options.remove_elements,
         &options.wipe_elements,
     );
-    let effective_base = get_base_url(&dom.document)
-        .map(|href| resolve_url(base_url, &href))
-        .unwrap_or_else(|| base_url.clone());
+    let custom_base_url = options.base_url.as_deref().unwrap_or("");
+    let effective_base = if !custom_base_url.is_empty() {
+        match Url::parse(custom_base_url) {
+            Ok(parsed_url) if !is_windows_drive_path(custom_base_url) => {
+                if parsed_url.scheme() == "file" && base_url.scheme() != "file" {
+                    base_url.clone()
+                } else {
+                    parsed_url
+                }
+            }
+            _ => base_url.clone(),
+        }
+    } else {
+        get_base_url(&dom.document)
+            .map(|href| resolve_url(base_url, &href))
+            .unwrap_or_else(|| base_url.clone())
+    };
     let origin = PageOrigin::of(base_url);
     let html_ctx = HtmlCollectCtx {
         base_url: &effective_base,
@@ -1748,9 +1781,37 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
                         }
                     }
                 }
+                "iframe" if get_node_attr(node, "srcdoc").is_some() => {
+                    let srcdoc = get_node_attr(node, "srcdoc").unwrap_or_default();
+                    let frame_dom = html_to_dom(srcdoc.as_bytes(), "utf-8".to_string());
+                    strip_elements(
+                        &frame_dom.document,
+                        &options.remove_elements,
+                        &options.wipe_elements,
+                    );
+                    let frame_base = get_base_url(&frame_dom.document)
+                        .map(|href| resolve_url(base_url, &href))
+                        .unwrap_or_else(|| base_url.clone());
+                    let frame_ctx = HtmlCollectCtx {
+                        base_url: &frame_base,
+                        options,
+                        origin,
+                        include_cors,
+                    };
+                    collect_html(&frame_dom.document, "", &frame_ctx, jobs);
+                }
                 "frame" | "iframe" => {
                     if let Some(src) = get_node_attr(node, "src") {
                         push_job(jobs, base_url, &src, AssetKind::Html);
+                    }
+                }
+                "object" | "embed" => {
+                    let attr_name = match name {
+                        "object" => "data",
+                        _ => "src",
+                    };
+                    if let Some(object_url) = get_node_attr(node, attr_name) {
+                        push_job(jobs, base_url, &object_url, AssetKind::Other);
                     }
                 }
                 "audio" => {

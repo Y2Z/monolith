@@ -89,6 +89,16 @@ impl CapturedPage {
                 "invalid snapshot JSON: expected an object".to_string(),
             ));
         }
+        let url = snapshot["url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| {
+                MonolithError::InvalidInput("invalid snapshot JSON: missing \"url\"".to_string())
+            })?;
+        Url::parse(url).map_err(|error| {
+            MonolithError::InvalidInput(format!("invalid snapshot URL \"{}\": {}", url, error))
+        })?;
 
         Ok(CapturedPage {
             assets: vec![],
@@ -96,7 +106,7 @@ impl CapturedPage {
             html: snapshot["html"].as_str().unwrap_or("").to_string(),
             adopted_style_marker: snapshot["adoptedStyleMarker"].as_str().map(str::to_string),
             title: snapshot["title"].as_str().unwrap_or("").to_string(),
-            url: snapshot["url"].as_str().unwrap_or("").to_string(),
+            url: url.to_string(),
         })
     }
 }
