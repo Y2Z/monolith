@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead, BufReader, ErrorKind};
-use std::net::TcpStream;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, SocketAddrV4, TcpStream};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -51,7 +51,7 @@ const DEFAULT_SCROLL_LIMIT: u32 = 30;
 const SCROLL_QUIET_PERIOD: Duration = Duration::from_millis(400);
 const SCROLL_STEP_TIMEOUT: Duration = Duration::from_secs(3);
 // Firefox and browsers made out of it, the ones that come with WebDriver BiDi
-const BROWSER_NAMES: [&str; 15] = [
+const BROWSER_NAMES: [&str; 16] = [
     "firefox",
     "firefox-esr",
     "librewolf",
@@ -67,6 +67,7 @@ const BROWSER_NAMES: [&str; 15] = [
     "msedge",
     "vivaldi",
     "opera",
+    "moli",
 ];
 // Anything that has these in its name speaks DevTools Protocol, instead of WebDriver BiDi
 const DEVTOOLS_BROWSERS: [&str; 6] = ["brave", "chrome", "chromium", "edge", "opera", "vivaldi"];
@@ -110,9 +111,22 @@ const DEVTOOLS_SWITCHES: [&str; 31] = [
 ];
 // Otherwise these browsers go and download dictionaries
 const DEVTOOLS_PREFERENCES: &str = r#"{"browser":{"enable_spellchecking":false},"spellcheck":{"dictionaries":[],"dictionary":""}}"#;
+// What Moli is started with when rendering a page
+const MOLI_ARGUMENTS: [&str; 9] = [
+    "serve",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "0",
+    "--log-level",
+    "info",
+    "--realtime",
+    "--resource",
+];
 // There's no way of telling these to listen for commands
 const UNSUPPORTED_BROWSERS: [&str; 1] = ["safari"];
 const MAX_LAUNCHER_SCRIPT_SIZE: u64 = 64 * 1024;
+const MAX_MOLI_VERSION_RESPONSE_SIZE: u64 = 64 * 1024;
 // Takes a while on busy machines, when nothing of the browser is in memory yet
 const BROWSER_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const BROWSER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -229,6 +243,9 @@ pub fn render_page(url: &str, session: &Session) -> Result<CapturedPage, String>
         return Ok(page);
     }
 
+    if is_moli(&executable) {
+        return Err("page is behind a challenge, and Moli is headless-only".to_string());
+    }
     if !has_display() {
         return Err("page is behind a challenge, which takes a display to solve".to_string());
     }
@@ -564,7 +581,7 @@ fn find_browser() -> Result<PathBuf, String> {
         let path = PathBuf::from(path);
         if is_unsupported_browser(&path) {
             return Err(format!(
-                "\"{}\" is not supported, {} has to be based on Firefox or Chromium",
+                "\"{}\" is not supported, {} has to be based on Firefox or Chromium, or Moli",
                 path.display(),
                 BROWSER_PATH_VARIABLE
             ));
@@ -586,14 +603,26 @@ fn find_browser() -> Result<PathBuf, String> {
     find_browser_in(&directories)
         .or_else(|| find_installed_browsers().into_iter().next())
         .ok_or(format!(
-            "could not find a browser, install Firefox or Chromium, or set {} to one",
+            "could not find a browser, install Firefox, Chromium, or Moli, or set {} to one",
             BROWSER_PATH_VARIABLE
         ))
+}
+
+/// Tells whether given executable is Moli, a headless-only DevTools browser.
+#[doc(hidden)]
+pub fn is_moli(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("moli"))
 }
 
 /// Tells the two kinds of browsers apart, they speak different languages.
 #[doc(hidden)]
 pub fn uses_devtools(path: &Path) -> bool {
+    if is_moli(path) {
+        return true;
+    }
+
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_lowercase())
@@ -635,6 +664,22 @@ pub fn devtools_arguments(
     arguments.push("about:blank".into());
 
     arguments
+}
+
+/// What Moli has to be started with.
+#[doc(hidden)]
+pub fn moli_arguments(options: &MonolithOptions) -> Result<Vec<OsString>, String> {
+    if options.insecure {
+        return Err("Moli does not support ignoring TLS certificate errors (-k)".to_string());
+    }
+
+    let mut arguments: Vec<OsString> = MOLI_ARGUMENTS.iter().map(OsString::from).collect();
+    if let Some(user_agent) = options.browser_user_agent.as_deref() {
+        arguments.push("--user-agent".into());
+        arguments.push(user_agent.into());
+    }
+
+    Ok(arguments)
 }
 
 /// Tells what a request is for, using names from the Fetch standard that BiDi goes by.
@@ -788,6 +833,129 @@ pub fn parse_endpoint(line: &str) -> Option<String> {
     Some(address.trim_end_matches('/').to_string())
 }
 
+/// Looks for the loopback address Moli prints into its error stream upon starting.
+#[doc(hidden)]
+pub fn parse_moli_address(line: &str) -> Option<String> {
+    let (_, value) = line.split_once("protocol server listening addr=")?;
+    let address = value
+        .split_whitespace()
+        .next()?
+        .parse::<SocketAddrV4>()
+        .ok()?;
+
+    (address.ip().is_loopback() && address.port() != 0).then(|| address.to_string())
+}
+
+/// Extracts and validates Moli's browser WebSocket debugger endpoint from `/json/version` JSON.
+#[doc(hidden)]
+pub fn parse_moli_debugger_url(address: &str, body: &[u8]) -> Result<String, String> {
+    let version: Value = serde_json::from_slice(body)
+        .map_err(|error| format!("could not read Moli's debugger metadata: {}", error))?;
+    let prefix = format!("ws://{}/devtools/browser/", address);
+    let id = version["webSocketDebuggerUrl"]
+        .as_str()
+        .and_then(|value| value.strip_prefix(&prefix))
+        .filter(|id| {
+            !id.is_empty() && !id.contains(['/', '?', '#']) && !id.chars().any(char::is_whitespace)
+        })
+        .ok_or("Moli did not report a local browser debugger URL")?;
+
+    Ok(format!("{}/devtools/browser/{}", address, id))
+}
+
+/// Queries Moli's local DevTools HTTP endpoint for its browser WebSocket debugger URL.
+#[doc(hidden)]
+pub fn moli_debugger_endpoint(address: &str) -> Result<String, String> {
+    let socket_address = address
+        .parse::<SocketAddrV4>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+        .ok_or("Moli did not report a local debugger address")?;
+    let mut stream =
+        TcpStream::connect_timeout(&SocketAddr::V4(socket_address), BROWSER_STARTUP_TIMEOUT)
+            .map_err(|error| format!("could not discover Moli's debugger: {}", error))?;
+    let _ = stream.set_read_timeout(Some(BROWSER_STARTUP_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(BROWSER_STARTUP_TIMEOUT));
+
+    let request = format!(
+        "GET /json/version HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        socket_address
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("could not discover Moli's debugger: {}", error))?;
+
+    let mut response = Vec::new();
+    stream
+        .take(MAX_MOLI_VERSION_RESPONSE_SIZE + 1)
+        .read_to_end(&mut response)
+        .map_err(|error| format!("could not discover Moli's debugger: {}", error))?;
+    if response.len() as u64 > MAX_MOLI_VERSION_RESPONSE_SIZE {
+        return Err("could not read Moli's debugger metadata: response too large".to_string());
+    }
+
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("could not read Moli's debugger metadata: invalid HTTP response")?;
+    let headers = std::str::from_utf8(&response[..header_end])
+        .map_err(|_| "could not read Moli's debugger metadata: invalid HTTP headers")?;
+    let status_line = headers.lines().next().unwrap_or_default();
+    let status_code = status_line.split_whitespace().nth(1).unwrap_or_default();
+    if status_code != "200" {
+        return Err(format!(
+            "could not discover Moli's debugger: unexpected status ({})",
+            status_line.trim()
+        ));
+    }
+
+    let is_chunked = headers.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|encoding| encoding.trim().eq_ignore_ascii_case("chunked"))
+        })
+    });
+    let body = &response[header_end + 4..];
+    let decoded;
+    let body = if is_chunked {
+        decoded = decode_chunked_body(body)?;
+        decoded.as_slice()
+    } else {
+        body
+    };
+
+    parse_moli_debugger_url(&socket_address.to_string(), body)
+}
+
+fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut output = Vec::new();
+    loop {
+        let line_end = input
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or("could not read Moli's debugger metadata: malformed chunked response")?;
+        let size_line = std::str::from_utf8(&input[..line_end])
+            .map_err(|_| "could not read Moli's debugger metadata: invalid chunk size")?;
+        let size_hex = size_line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "could not read Moli's debugger metadata: invalid chunk size")?;
+        input = &input[line_end + 2..];
+        if size == 0 {
+            return Ok(output);
+        }
+        let chunk = input
+            .get(..size)
+            .ok_or("could not read Moli's debugger metadata: truncated chunked response")?;
+        let rest = input[size..]
+            .strip_prefix(b"\r\n")
+            .ok_or("could not read Moli's debugger metadata: malformed chunked response")?;
+        output.extend_from_slice(chunk);
+        input = rest;
+    }
+}
+
 /// Browser process and everything that has to go away along with it.
 struct RunningBrowser {
     child: Child,
@@ -849,6 +1017,11 @@ pub fn shut_down() {
     }
 }
 
+enum StartupEndpoint {
+    WebSocket(String),
+    MoliHttp(String),
+}
+
 struct Browser<'a> {
     connection: Option<Connection<'a>>,
     id: u64,
@@ -860,16 +1033,27 @@ impl<'a> Browser<'a> {
         options: &'a MonolithOptions,
         is_visible: bool,
     ) -> Result<Browser<'a>, String> {
+        let moli = is_moli(executable);
         let is_devtools = uses_devtools(executable);
+        if moli && is_visible {
+            return Err("Moli cannot open a visible window".to_string());
+        }
         let is_snap = is_snap(executable);
         let color_scheme = choose_color_scheme(options)?;
         let viewport = choose_viewport(options)?;
         let is_js_disabled = choose_js_disabled(options)?;
+        let moli_args = if moli {
+            Some(moli_arguments(options)?)
+        } else {
+            None
+        };
         let profile = create_profile_directory(executable, is_snap)
             .map_err(|error| format!("could not create browser profile: {}", error))?;
 
         let mut command = Command::new(executable);
-        if is_devtools {
+        if let Some(arguments) = moli_args {
+            command.args(arguments);
+        } else if is_devtools {
             // Not something that switches are there for
             let directory = profile.path().join("Default");
             fs::create_dir(&directory)
@@ -929,7 +1113,14 @@ impl<'a> Browser<'a> {
         let last_output_written = Arc::clone(&last_output);
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Some(endpoint) = parse_endpoint(&line) {
+                let endpoint = if let Some(endpoint) = parse_endpoint(&line) {
+                    Some(StartupEndpoint::WebSocket(endpoint))
+                } else if moli {
+                    parse_moli_address(&line).map(StartupEndpoint::MoliHttp)
+                } else {
+                    None
+                };
+                if let Some(endpoint) = endpoint {
                     let _ = sender.send(endpoint);
                 } else if let (false, Ok(mut last_output)) =
                     (line.trim().is_empty(), last_output_written.lock())
@@ -968,6 +1159,10 @@ impl<'a> Browser<'a> {
                     ),
                 }
             })?;
+        let endpoint = match endpoint {
+            StartupEndpoint::WebSocket(endpoint) => endpoint,
+            StartupEndpoint::MoliHttp(address) => moli_debugger_endpoint(&address)?,
+        };
         browser.connection = Some(Connection::open(
             &endpoint,
             options,

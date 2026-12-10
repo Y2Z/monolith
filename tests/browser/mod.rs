@@ -7,6 +7,7 @@ mod find_browser_in;
 mod is_request_allowed;
 mod is_snap;
 mod is_unsupported_browser;
+mod moli;
 mod parse_color_scheme;
 mod parse_disable_js;
 mod parse_endpoint;

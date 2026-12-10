@@ -143,7 +143,7 @@ Results get saved into files named after the pages' titles. Several targets can 
 
  - `-a`: Take everything from `archive` (WARC, HAR, MHTML, WebArchive) without going online, targets are URLs of pages in it
  - `-b`: Use `custom base URL`
- - `-B`: Let a browser render the page first (requires Firefox, or anything based on it or Chromium)
+ - `-B`: Let a browser render the page first (requires Firefox, anything based on it or Chromium, or Moli)
  - `-C`: Read cookies from `file`
  - `-d`: Forbid retrieving assets from specified `domain`
  - `-e`: Ignore network errors
@@ -203,7 +203,7 @@ Monolith doesn't feature a JavaScript engine, but it can make use of the one ins
 monolith -B https://example.com -o example.html
 ```
 
-The browser runs without a window, from a clean temporary profile which gets deleted afterwards. It never gets access to your own profile, cookies, or history, gets only those cookies that were passed in using `-C`, and sticks to the same rules as the rest of Monolith: domains forbidden with `-d` and whatever got excluded with `-i`, `-f`, or `-s` don't get requested by the browser either. It identifies itself as what it is, unless told otherwise with `-u`. Firefox gets used if it's installed. Set `MONOLITH_BROWSER` to the browser's path to choose another one: anything based on Firefox or Chromium works, such as LibreWolf, GNU IceCat, Chrome, Brave, or Edge.
+The browser runs without a window, from a clean temporary profile which gets deleted afterwards. It never gets access to your own profile, cookies, or history, gets only those cookies that were passed in using `-C`, and sticks to the same rules as the rest of Monolith: domains forbidden with `-d` and whatever got excluded with `-i`, `-f`, or `-s` don't get requested by the browser either. It identifies itself as what it is, unless told otherwise with `-u`. Firefox gets used if it's installed. Set `MONOLITH_BROWSER` to the browser's path to choose another one: anything based on Firefox or Chromium works, such as LibreWolf, GNU IceCat, Chrome, Brave, or Edge, as well as [Moli](https://github.com/lexmount/moli) for lightweight headless and agentic setups (headless-only, without `-k` or interactive challenge solving).
 
 The browser follows your system's light or dark mode, so pages that adapt to it get saved the way you'd see them. Set `MONOLITH_BROWSER_COLOR_SCHEME` to `dark`, `light`, or `auto` to choose for yourself.
 
