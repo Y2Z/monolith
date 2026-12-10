@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "http")]
 use std::io::{self, Read};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "threads")]
 use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 #[cfg(feature = "threads")]
 use std::sync::{Mutex, RwLock};
+use std::time::Duration;
 
 use chrono::Utc;
 use cssparser::{ParseError, Parser, Token};
@@ -49,10 +50,43 @@ use crate::url::{
 
 /// Request passed to a custom [`Fetcher`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct FetchRequest {
     pub url: Url,
     pub headers: Vec<(String, String)>,
     pub basic_auth: Option<(String, Option<String>)>,
+    /// Per-request timeout from [`MonolithOptions::timeout`], or `None` when unlimited (`0`)
+    pub timeout: Option<Duration>,
+    /// Whether TLS certificate verification should be skipped ([`MonolithOptions::insecure`])
+    pub insecure: bool,
+    /// Maximum number of response body bytes allowed for this request, taking both
+    /// [`MonolithOptions::max_asset_size`] and any remaining [`MonolithOptions::max_total_size`]
+    /// budget into account
+    pub max_bytes: Option<u64>,
+    /// Cooperative cancellation flag installed via [`crate::session::Session::set_cancel`]
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl FetchRequest {
+    /// Creates a minimal request with default (unlimited) per-request settings.
+    pub fn new(url: Url) -> Self {
+        FetchRequest {
+            url,
+            headers: vec![],
+            basic_auth: None,
+            timeout: None,
+            insecure: false,
+            max_bytes: None,
+            cancel: None,
+        }
+    }
+
+    /// Whether cooperative cancellation has been requested for this fetch.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_deref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
 }
 
 /// Response returned by a custom [`Fetcher`].
@@ -67,6 +101,10 @@ pub struct FetchResponse {
 
 /// Pluggable HTTP(S) transport for environments that supply their own networking
 /// (such as mobile `URLSession` / `OkHttp` or a Safari Web Extension).
+///
+/// Mobile callers (especially Android, where `reqwest`'s `rustls-platform-verifier`
+/// requires JNI initialization) should typically build with `default-features = false`
+/// and implement this trait on top of the platform's native HTTP stack.
 pub trait Fetcher: Send + Sync {
     fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, MonolithError>;
 }
@@ -183,6 +221,16 @@ impl SizeTracker {
     pub(crate) fn exceeded_url(&self) -> Option<&str> {
         self.limit_exceeded.get().map(String::as_str)
     }
+
+    pub(crate) fn remaining(&self, limit: Option<u64>) -> Option<u64> {
+        let limit = limit?;
+        let used = self.total_bytes.load(Ordering::Relaxed);
+        Some(limit.saturating_sub(used))
+    }
+
+    pub(crate) fn mark_exceeded(&self, url: &str) {
+        let _ = self.limit_exceeded.set(url.to_string());
+    }
 }
 
 fn emit(observer: Option<&EventObserver>, event: MonolithEvent) {
@@ -208,7 +256,7 @@ struct Ctx<'a> {
     progress: Option<&'a PrefetchProgress>,
     done: AtomicUsize,
     total: AtomicUsize,
-    cancel: Option<&'a AtomicBool>,
+    cancel: Option<&'a Arc<AtomicBool>>,
     size_tracker: Option<&'a SizeTracker>,
     observer: Option<&'a EventObserver>,
     /// Whether what's requested depends on origins of documents (see cors.rs)
@@ -220,7 +268,7 @@ struct Ctx<'a> {
 #[cfg(feature = "threads")]
 impl Ctx<'_> {
     fn should_stop(&self) -> bool {
-        is_cancelled(self.cancel)
+        is_cancelled(self.cancel.map(AsRef::as_ref))
             || self
                 .size_tracker
                 .is_some_and(|tracker| tracker.exceeded_url().is_some())
@@ -855,8 +903,9 @@ fn fetch(
         size_tracker,
         observer,
     } = *requester;
+    let cancel_flag: Option<&AtomicBool> = cancel.map(AsRef::as_ref);
 
-    if is_cancelled(cancel) {
+    if is_cancelled(cancel_flag) {
         return Err(MonolithError::Cancelled);
     }
     if let (Some(tracker), Some(limit)) = (size_tracker, options.max_total_size)
@@ -902,7 +951,7 @@ fn fetch(
     let mut current_url: Url = url.clone();
     let mut redirects: usize = 0;
     let (response, sent_headers) = loop {
-        if is_cancelled(cancel) {
+        if is_cancelled(cancel_flag) {
             return Err(MonolithError::Cancelled);
         }
 
@@ -923,10 +972,24 @@ fn fetch(
             .filter(|_| sends_credentials)
             .cloned();
         let response = if let Some(fetcher) = fetcher {
+            let remaining_total = match size_tracker {
+                Some(tracker) => tracker.remaining(options.max_total_size),
+                None => options.max_total_size,
+            };
+            let max_bytes = match (options.max_asset_size, remaining_total) {
+                (Some(asset), Some(total)) => Some(asset.min(total)),
+                (Some(asset), None) => Some(asset),
+                (None, Some(total)) => Some(total),
+                (None, None) => None,
+            };
             let fetch_request = FetchRequest {
                 url: current_url.clone(),
                 headers: build_fetch_request_headers(options, &sent_headers),
                 basic_auth,
+                timeout: (options.timeout > 0).then(|| Duration::from_secs(options.timeout)),
+                insecure: options.insecure,
+                max_bytes,
+                cancel: cancel.cloned(),
             };
             match fetcher.fetch(&fetch_request) {
                 Ok(response) => RawResponse::Custom {
@@ -936,6 +999,37 @@ fn fetch(
                     body: response.body,
                 },
                 Err(MonolithError::Cancelled) => return Err(MonolithError::Cancelled),
+                Err(MonolithError::SizeLimitExceeded { url, limit }) => {
+                    let (error, reported_limit) = if let Some(total_limit) = options.max_total_size
+                        && remaining_total.is_some_and(|rem| {
+                            options.max_asset_size.is_none_or(|asset| rem <= asset) && limit >= rem
+                        }) {
+                        if let Some(tracker) = size_tracker {
+                            tracker.mark_exceeded(&cache_key);
+                        }
+                        (
+                            MonolithError::SizeLimitExceeded {
+                                url: cache_key.clone(),
+                                limit: total_limit,
+                            },
+                            total_limit,
+                        )
+                    } else {
+                        (MonolithError::SizeLimitExceeded { url, limit }, limit)
+                    };
+                    if !options.silent {
+                        print_error_message(&error.to_string());
+                    }
+                    emit(
+                        observer,
+                        MonolithEvent::Failed {
+                            url: cache_key,
+                            reason: format!("exceeds {} byte limit", reported_limit),
+                        },
+                    );
+
+                    return Err(error);
+                }
                 Err(error) => {
                     if !options.silent {
                         print_error_message(&format!("{} ({})", cache_key, error));
@@ -1013,7 +1107,7 @@ fn fetch(
         if let Some(exchanges) = exchanges.as_deref_mut() {
             let mut exchange = create_exchange(options, &current_url, &sent_headers, &response);
             exchange.body = response
-                .read_body(&cache_key, options, cancel, size_tracker)
+                .read_body(&cache_key, options, cancel_flag, size_tracker)
                 .unwrap_or_default();
             exchanges.push(exchange);
         }
@@ -1079,7 +1173,7 @@ fn fetch(
         // Archives keep what went wrong too
         if let (Some(exchanges), Some(mut exchange)) = (exchanges, exchange) {
             exchange.body = response
-                .read_body(&cache_key, options, cancel, size_tracker)
+                .read_body(&cache_key, options, cancel_flag, size_tracker)
                 .unwrap_or_default();
             exchanges.push(exchange);
         }
@@ -1127,7 +1221,7 @@ fn fetch(
         // Archives keep what has been received, even if the page didn't get to use it
         if let (Some(exchanges), Some(mut exchange)) = (exchanges, exchange) {
             exchange.body = response
-                .read_body(&cache_key, options, cancel, size_tracker)
+                .read_body(&cache_key, options, cancel_flag, size_tracker)
                 .unwrap_or_default();
             exchanges.push(exchange);
         }
@@ -1144,7 +1238,7 @@ fn fetch(
     let policy: Option<String> = response.content_security_policy();
 
     // Convert response into a byte array, what broke off partway is no use
-    let data: Vec<u8> = match response.read_body(&cache_key, options, cancel, size_tracker) {
+    let data: Vec<u8> = match response.read_body(&cache_key, options, cancel_flag, size_tracker) {
         Ok(data) => data,
         Err(MonolithError::Cancelled) => return Err(MonolithError::Cancelled),
         Err(error) => {
@@ -1209,7 +1303,7 @@ pub struct Requester<'a> {
     pub credentials: &'a Credentials,
     /// For requests made in CORS mode
     pub cors: Option<&'a CorsRequest>,
-    pub(crate) cancel: Option<&'a AtomicBool>,
+    pub(crate) cancel: Option<&'a Arc<AtomicBool>>,
     pub(crate) size_tracker: Option<&'a SizeTracker>,
     pub(crate) observer: Option<&'a EventObserver>,
 }
@@ -1300,7 +1394,8 @@ pub(crate) fn prefetch_assets_with_credentials(
         observer,
         ..
     } = requester;
-    if is_cancelled(cancel) || size_tracker.is_some_and(|tracker| tracker.exceeded_url().is_some())
+    if is_cancelled(cancel.map(AsRef::as_ref))
+        || size_tracker.is_some_and(|tracker| tracker.exceeded_url().is_some())
     {
         return (vec![], Credentials::default());
     }
