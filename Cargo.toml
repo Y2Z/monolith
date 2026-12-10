@@ -71,7 +71,8 @@ features = [
     "gzip",
     "brotli",
     "deflate",
-    "rustls"
+    "http2",
+    "rustls",
 ]
 
 [target.'cfg(unix)'.dependencies]
