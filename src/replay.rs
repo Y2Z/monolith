@@ -128,10 +128,14 @@ pub struct ArchivedResponse {
 /// adopted stylesheets, nonces, form values, and open shadow roots) and returns a JSON
 /// object with `{ contentType, html, adoptedStyleMarker, title, url }` suitable for
 /// building a [`CapturedPage`].
+///
+/// All temporary DOM nodes and attribute changes are reverted in a `finally` block
+/// before returning, so it is safe to run repeatedly on live browser tabs or WebViews.
 pub const SNAPSHOT_SCRIPT: &str = r#"(() => {
     const adoptedStyleMarker = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
         byte.toString(16).padStart(2, "0"),
     ).join("");
+    const cleanup = [];
     const rules = (sheet) => {
         try {
             return Array.from(sheet.cssRules, (rule) => rule.cssText).join("\n");
@@ -139,38 +143,98 @@ pub const SNAPSHOT_SCRIPT: &str = r#"(() => {
             return "";
         }
     };
+    const setAttr = (element, name, value) => {
+        const had = element.hasAttribute(name);
+        const prev = had ? element.getAttribute(name) : null;
+        if (had && prev === value) {
+            return;
+        }
+        element.setAttribute(name, value);
+        cleanup.push(() => {
+            if (had) {
+                element.setAttribute(name, prev);
+            } else {
+                element.removeAttribute(name);
+            }
+        });
+    };
+    const toggleAttr = (element, name, force) => {
+        const had = element.hasAttribute(name);
+        if (had === Boolean(force)) {
+            return;
+        }
+        const prev = had ? element.getAttribute(name) : null;
+        element.toggleAttribute(name, force);
+        cleanup.push(() => {
+            if (had) {
+                element.setAttribute(name, prev);
+            } else {
+                element.removeAttribute(name);
+            }
+        });
+    };
     const freeze = (root) => {
         // CSS-in-JS libraries insert their rules directly, those never appear in the markup
-        for (const style of root.querySelectorAll("style")) {
+        for (const style of Array.from(root.querySelectorAll("style"))) {
             if (style.sheet && !style.textContent.trim()) {
-                style.textContent = rules(style.sheet);
-                // What's been allowed in empty can't be checked again with what's in it now
-                style.setAttribute("data-monolith-adopted", adoptedStyleMarker);
+                const css = rules(style.sheet);
+                if (css) {
+                    const clone = document.createElement("style");
+                    if (style.media) {
+                        clone.setAttribute("media", style.media);
+                    }
+                    clone.textContent = css;
+                    // What's been allowed in empty can't be checked again with what's in it now
+                    clone.setAttribute("data-monolith-adopted", adoptedStyleMarker);
+                    style.after(clone);
+                    cleanup.push(() => clone.remove());
+                }
             }
         }
         for (const element of root.querySelectorAll("[nonce]")) {
             if (element.nonce) {
-                element.setAttribute("nonce", element.nonce);
+                setAttr(element, "nonce", element.nonce);
             }
         }
+        const styleTarget =
+            root === document ? document.head || document.documentElement : root;
         for (const sheet of root.adoptedStyleSheets || []) {
             const style = document.createElement("style");
             style.textContent = rules(sheet);
             style.setAttribute("data-monolith-adopted", adoptedStyleMarker);
-            (root === document ? document.head : root).appendChild(style);
+            styleTarget.appendChild(style);
+            cleanup.push(() => style.remove());
         }
         for (const input of root.querySelectorAll("input")) {
             if (input.type === "checkbox" || input.type === "radio") {
-                input.toggleAttribute("checked", input.checked);
+                toggleAttr(input, "checked", input.checked);
             } else if (input.type !== "password" && input.type !== "file") {
-                input.setAttribute("value", input.value);
+                setAttr(input, "value", input.value);
             }
         }
         for (const textarea of root.querySelectorAll("textarea")) {
-            textarea.textContent = textarea.value;
+            if (textarea.textContent !== textarea.value) {
+                const prev = textarea.textContent;
+                const current = textarea.value;
+                textarea.textContent = current;
+                cleanup.push(() => {
+                    textarea.textContent = prev;
+                    if (textarea.value !== current) {
+                        textarea.value = current;
+                    }
+                });
+            }
         }
         for (const option of root.querySelectorAll("option")) {
-            option.toggleAttribute("selected", option.selected);
+            const wasSelected = option.selected;
+            if (option.hasAttribute("selected") !== Boolean(wasSelected)) {
+                cleanup.push(() => {
+                    if (option.selected !== wasSelected) {
+                        option.selected = wasSelected;
+                    }
+                });
+                toggleAttr(option, "selected", wasSelected);
+            }
         }
         // Web components keep their contents out of the markup, this is what brings them back
         for (const element of root.querySelectorAll("*")) {
@@ -180,20 +244,27 @@ pub const SNAPSHOT_SCRIPT: &str = r#"(() => {
                 template.setAttribute("shadowrootmode", element.shadowRoot.mode);
                 template.innerHTML = element.shadowRoot.innerHTML;
                 element.prepend(template);
+                cleanup.push(() => template.remove());
             }
         }
     };
-    freeze(document);
-    const doctype = document.doctype
-        ? new XMLSerializer().serializeToString(document.doctype)
-        : "";
-    return JSON.stringify({
-        contentType: document.contentType,
-        html: doctype + document.documentElement.outerHTML,
-        adoptedStyleMarker,
-        title: document.title,
-        url: location.href,
-    });
+    try {
+        freeze(document);
+        const doctype = document.doctype
+            ? new XMLSerializer().serializeToString(document.doctype)
+            : "";
+        return JSON.stringify({
+            contentType: document.contentType,
+            html: doctype + document.documentElement.outerHTML,
+            adoptedStyleMarker,
+            title: document.title,
+            url: location.href,
+        });
+    } finally {
+        for (let i = cleanup.length - 1; i >= 0; i--) {
+            cleanup[i]();
+        }
+    }
 })()"#;
 
 const EMULATOR: &str = include_str!("../assets/scripts/replay.js");

@@ -26,8 +26,9 @@ pub use crate::cookies::{Cookie, CookieFileContentsParseError, parse_cookie_file
 pub use crate::core::{
     FailedAsset, HtmlInjection, HtmlInsertPosition, MonolithError, MonolithOptions,
     MonolithOutputFormat, ProbedTarget, SavedDocument, create_monolithic_document,
-    create_monolithic_document_from_capture, create_monolithic_document_from_data, parse_target,
-    probe_target,
+    create_monolithic_document_from_capture, create_monolithic_document_from_data,
+    create_output_file, format_output_path, output_file_pattern, parse_target, probe_target,
+    untitled_name,
 };
 pub use crate::net::{
     AssetKind, Credentials, DiscoveredAsset, FetchRequest, FetchResponse, Fetcher,
