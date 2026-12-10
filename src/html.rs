@@ -99,16 +99,34 @@ pub fn add_favicon(document: &Handle, favicon_data_url: String) -> RcDom {
     dom
 }
 
+/// Checks data against an integrity attribute's value, which can list several hashes separated by
+/// whitespace, each possibly followed by options after a question mark. As in browsers, only the hashes
+/// of the strongest algorithm given count, and any one of them matching is enough:
+/// https://w3c.github.io/webappsec-subresource-integrity/#does-response-match-metadatalist
 pub fn check_integrity(data: &[u8], integrity: &str) -> bool {
-    if let Some(expected) = integrity.strip_prefix("sha256-") {
-        BASE64_STANDARD.encode(Sha256::digest(data)) == expected
-    } else if let Some(expected) = integrity.strip_prefix("sha384-") {
-        BASE64_STANDARD.encode(Sha384::digest(data)) == expected
-    } else if let Some(expected) = integrity.strip_prefix("sha512-") {
-        BASE64_STANDARD.encode(Sha512::digest(data)) == expected
-    } else {
-        false
-    }
+    // Algorithms ordered from the weakest to the strongest
+    let metadata: Vec<(usize, &str)> = integrity
+        .split_ascii_whitespace()
+        .filter_map(|item| {
+            let (algorithm, value) = item.split_once('-')?;
+            let strength = ["sha256", "sha384", "sha512"]
+                .iter()
+                .position(|known| *known == algorithm)?;
+            Some((strength, value.split('?').next().unwrap_or_default()))
+        })
+        .collect();
+    let Some(strongest) = metadata.iter().map(|(strength, _)| *strength).max() else {
+        return false;
+    };
+    let actual: String = match strongest {
+        0 => BASE64_STANDARD.encode(Sha256::digest(data)),
+        1 => BASE64_STANDARD.encode(Sha384::digest(data)),
+        _ => BASE64_STANDARD.encode(Sha512::digest(data)),
+    };
+
+    metadata
+        .iter()
+        .any(|(strength, expected)| *strength == strongest && *expected == actual)
 }
 
 /// Whether elements of any of the given names get removed or wiped no matter where they are,
