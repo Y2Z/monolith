@@ -1840,7 +1840,7 @@ pub fn retrieve_and_embed_asset(
 
             if !ok_to_include {
                 session.emit_failed(
-                    &clean_url(without_credentials(&final_url)).to_string(),
+                    clean_url(without_credentials(&final_url)).as_ref(),
                     "integrity check failed",
                 );
             } else {
@@ -2624,7 +2624,7 @@ pub fn walk(session: &mut Session, document_url: &Url, node: &Handle) {
                                     .is_some_and(|data| check_integrity(data, &integrity));
                             if !is_intact {
                                 session.emit_failed(
-                                    &clean_url(without_credentials(&script_url)).to_string(),
+                                    clean_url(without_credentials(&script_url)).as_ref(),
                                     "integrity check failed",
                                 );
                             }
