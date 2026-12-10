@@ -235,6 +235,7 @@ impl Session {
                 }))
                 .danger_accept_invalid_certs(options.insecure)
                 .default_headers(header_map)
+                .http2_adaptive_window(true)
                 // Redirects get followed by hand in net::fetch(), so that each hop gets its own
                 // credentials, cookies, CORS headers, domain check, and (for archives) record
                 .redirect(reqwest::redirect::Policy::none())
