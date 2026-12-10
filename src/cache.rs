@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
 #[cfg(feature = "disk-cache")]
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 /// Error returned when reading an entry from [`Cache`].
 #[derive(Clone, Debug, PartialEq, Eq)]

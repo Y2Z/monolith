@@ -27,7 +27,7 @@ mod passing {
                     }
                 }
                 NodeData::Element { name, .. } => {
-                    let node_name = name.local.as_ref().to_string();
+                    let node_name = name.local.as_str().to_string();
                     let parent = html::get_parent_node(node);
                     let parent_node_name = html::get_node_name(&parent);
                     if node_name == "head" || node_name == "body" {
