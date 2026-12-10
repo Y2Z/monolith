@@ -21,6 +21,7 @@ jobs:
       matrix:
         os:
           - windows-latest
+          - windows-11-arm
         rust:
           - stable
     runs-on: ${{ matrix.os }}
