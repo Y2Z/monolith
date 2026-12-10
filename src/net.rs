@@ -1772,7 +1772,7 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
             }
         }
         NodeData::Element { ref name, .. } => {
-            let name: &str = name.local.as_ref();
+            let name: &str = name.local.as_str();
             let skip_cors = !include_cors && has_cors_mode(node, name);
 
             match name {

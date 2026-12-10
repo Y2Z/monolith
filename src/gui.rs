@@ -308,7 +308,7 @@ fn black_visuals() -> egui::Visuals {
     visuals.menu_corner_radius = corner_radius;
     visuals.extreme_bg_color = egui::Color32::BLACK;
     visuals.faint_bg_color = egui::Color32::BLACK;
-    visuals.code_bg_color = egui::Color32::BLACK;
+    visuals.code.bg_color = egui::Color32::BLACK;
     visuals.text_edit_bg_color = Some(egui::Color32::from_gray(INPUT_GRAY));
     visuals.text_cursor.stroke.color = egui::Color32::WHITE;
     visuals.hyperlink_color = egui::Color32::WHITE;
@@ -523,9 +523,9 @@ fn title_bar(ui: &mut egui::Ui) {
 /// Button drawn on top of the title bar; returns true if it got clicked
 fn title_bar_button(ui: &egui::Ui, rect: egui::Rect, label: &str, icon: &[[f32; 4]]) -> bool {
     let response = ui
-        .interact(rect, ui.id().with(label), egui::Sense::click())
+        .interact(rect, ui.scope_id().with(label), egui::Sense::click())
         .on_hover_cursor(POINTER_CURSOR);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
 
     let painter = ui.painter();
     let color = if response.hovered() {
@@ -565,12 +565,7 @@ fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) {
     }
     let is_checked = *checked;
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
-            ui.is_enabled(),
-            is_checked,
-            label,
-        )
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), is_checked, label)
     });
 
     // Lights up when turned off, dims the way buttons do when turned on
@@ -758,7 +753,6 @@ fn path_row(
                 .hint_text(hint)
                 .text_color(egui::Color32::WHITE)
                 .margin(INPUT_MARGIN)
-                .vertical_align(egui::Align::Center)
                 .desired_width(field_width),
         );
         let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

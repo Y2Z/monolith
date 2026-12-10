@@ -586,7 +586,7 @@ pub fn get_node_attr(node: &Handle, attr_name: &str) -> Option<String> {
 
 pub fn get_node_name(node: &Handle) -> Option<&'_ str> {
     match &node.data {
-        NodeData::Element { name, .. } => Some(name.local.as_ref()),
+        NodeData::Element { name, .. } => Some(name.local.as_str()),
         _ => None,
     }
 }
@@ -798,7 +798,7 @@ fn register_injected_csp(session: &mut Session, node: &Handle) {
         ..
     } = node.data
     {
-        match name.local.as_ref() {
+        match name.local.as_str() {
             "style" => {
                 name_by_nonce(session, node, Destination::Style);
                 let content = node_text_content(node);
@@ -1042,7 +1042,7 @@ pub fn retain_node_attrs(node: &Handle, attr_names: &[&str]) {
     if let NodeData::Element { attrs, .. } = &node.data {
         attrs
             .borrow_mut()
-            .retain(|attr| attr_names.contains(&attr.name.local.as_ref()));
+            .retain(|attr| attr_names.contains(&attr.name.local.as_str()));
     }
 }
 
@@ -2075,7 +2075,7 @@ pub fn walk(session: &mut Session, document_url: &Url, node: &Handle) {
             // External SVG contents brought into this element are relative to where that SVG is
             let mut child_document_url: Option<Url> = None;
 
-            match name.local.as_ref() {
+            match name.local.as_str() {
                 "meta" => {
                     // Policies apply from where they are on (see csp.rs)
                     if is_csp_meta(node)
@@ -2783,13 +2783,13 @@ pub fn walk(session: &mut Session, document_url: &Url, node: &Handle) {
                         }
 
                         // Sandbox iframe if JS is disabled
-                        if name.local.as_ref() == "iframe" && session.options.remove_js {
+                        if name.local.as_str() == "iframe" && session.options.remove_js {
                             set_node_attr(node, "sandbox", Some("allow-forms".to_string()));
                         }
                     }
                 }
                 "object" | "embed" => {
-                    let attr_name = match name.local.as_ref() {
+                    let attr_name = match name.local.as_str() {
                         "object" => "data",
                         _ => "src",
                     };

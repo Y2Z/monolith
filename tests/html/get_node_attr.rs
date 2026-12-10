@@ -28,7 +28,7 @@ mod passing {
                     }
                 }
                 NodeData::Element { name, .. } => {
-                    let node_name = name.local.as_ref().to_string();
+                    let node_name = name.local.as_str().to_string();
 
                     if node_name == "body" {
                         assert_eq!(html::get_node_attr(node, "class"), None);
