@@ -150,4 +150,20 @@ mod failing {
             "md5-badhash"
         ));
     }
+
+    #[test]
+    fn strongest_hash_mismatch_with_uppercase_algorithm() {
+        assert!(!html::check_integrity(
+            "abcdef0123456789".as_bytes(),
+            "sha256-9EWAHgy4mSYsm54hmDaIDXPKLRsLnBX7lZyQ6xISNOM= SHA512-badhash"
+        ));
+    }
+
+    #[test]
+    fn strongest_algorithm_without_hash() {
+        assert!(!html::check_integrity(
+            "abcdef0123456789".as_bytes(),
+            "sha256-9EWAHgy4mSYsm54hmDaIDXPKLRsLnBX7lZyQ6xISNOM= sha512"
+        ));
+    }
 }

@@ -108,11 +108,12 @@ pub fn check_integrity(data: &[u8], integrity: &str) -> bool {
     let metadata: Vec<(usize, &str)> = integrity
         .split_ascii_whitespace()
         .filter_map(|item| {
-            let (algorithm, value) = item.split_once('-')?;
+            let expression = item.split('?').next().unwrap_or_default();
+            let (algorithm, value) = expression.split_once('-').unwrap_or((expression, ""));
             let strength = ["sha256", "sha384", "sha512"]
                 .iter()
-                .position(|known| *known == algorithm)?;
-            Some((strength, value.split('?').next().unwrap_or_default()))
+                .position(|known| known.eq_ignore_ascii_case(algorithm))?;
+            Some((strength, value))
         })
         .collect();
     let Some(strongest) = metadata.iter().map(|(strength, _)| *strength).max() else {
