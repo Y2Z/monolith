@@ -25,6 +25,7 @@ jobs:
           - ubuntu-latest
           - macos-latest
           - windows-latest
+          - windows-11-arm
     runs-on: ${{ matrix.os }}
     steps:
     - run: git config --global core.autocrlf false

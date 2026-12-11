@@ -238,3 +238,39 @@ jobs:
       run: |
         cp target/release/monolith-gui.exe Monolith.exe
         gh release upload "$TAG" Monolith.exe --clobber
+
+  windows_cli_aarch64:
+    runs-on: windows-11-arm
+
+    steps:
+    - run: git config --global core.autocrlf false
+
+    - name: Checkout the repository
+      uses: actions/checkout@v4
+
+    - name: Build the executable
+      run: cargo build --release --features cli
+
+    - name: Attach artifact to the release
+      shell: bash
+      run: |
+        cp target/release/monolith.exe monolith-cli-aarch64.exe
+        gh release upload "$TAG" monolith-cli-aarch64.exe --clobber
+
+  windows_gui_aarch64:
+    runs-on: windows-11-arm
+
+    steps:
+    - run: git config --global core.autocrlf false
+
+    - name: Checkout the repository
+      uses: actions/checkout@v4
+
+    - name: Build the GUI executable
+      run: cargo build --locked --release --bin monolith-gui --features="gui"
+
+    - name: Attach artifact to the release
+      shell: bash
+      run: |
+        cp target/release/monolith-gui.exe Monolith-aarch64.exe
+        gh release upload "$TAG" Monolith-aarch64.exe --clobber
