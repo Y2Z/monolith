@@ -40,6 +40,7 @@ use crate::session::Session;
 
 const BROWSER_COLOR_SCHEME_VARIABLE: &str = "MONOLITH_BROWSER_COLOR_SCHEME";
 const BROWSER_DISABLE_JS_VARIABLE: &str = "MONOLITH_BROWSER_DISABLE_JS";
+const BROWSER_NO_WINDOW_VARIABLE: &str = "MONOLITH_BROWSER_NO_WINDOW";
 const BROWSER_PATH_VARIABLE: &str = "MONOLITH_BROWSER";
 const BROWSER_SCROLL_LIMIT_VARIABLE: &str = "MONOLITH_BROWSER_SCROLL_LIMIT";
 const BROWSER_VIEWPORT_VARIABLE: &str = "MONOLITH_BROWSER_VIEWPORT";
@@ -223,12 +224,16 @@ pub enum ColorScheme {
 /// The browser stays out of sight, unless the page turns out to be a challenge that someone has to
 /// deal with, in which case it gets opened again in a window.
 pub fn render_page(url: &str, session: &Session) -> Result<CapturedPage, String> {
+    let no_window = choose_no_window(&session.options)?;
     let executable = find_browser()?;
 
     if let Some(page) = visit_page(&executable, url, session, false)? {
         return Ok(page);
     }
 
+    if no_window {
+        return Err("page is behind a challenge, and opening a window is disabled".to_string());
+    }
     if !has_display() {
         return Err("page is behind a challenge, which takes a display to solve".to_string());
     }
@@ -363,9 +368,7 @@ fn choose_viewport(options: &MonolithOptions) -> Result<(u32, u32), String> {
     }
 }
 
-/// Reads whether the browser is to keep pages from running JavaScript.
-#[doc(hidden)]
-pub fn parse_disable_js(value: &str) -> Result<bool, String> {
+fn parse_flag(value: &str) -> Result<bool, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "" | "0" | "false" | "no" | "off" => Ok(false),
@@ -376,6 +379,12 @@ pub fn parse_disable_js(value: &str) -> Result<bool, String> {
     }
 }
 
+/// Reads whether the browser is to keep pages from running JavaScript.
+#[doc(hidden)]
+pub fn parse_disable_js(value: &str) -> Result<bool, String> {
+    parse_flag(value)
+}
+
 fn choose_js_disabled(options: &MonolithOptions) -> Result<bool, String> {
     if let Some(is_js_disabled) = options.browser_disable_js {
         return Ok(is_js_disabled);
@@ -384,6 +393,24 @@ fn choose_js_disabled(options: &MonolithOptions) -> Result<bool, String> {
     match env::var_os(BROWSER_DISABLE_JS_VARIABLE) {
         Some(value) => parse_disable_js(&value.to_string_lossy())
             .map_err(|error| format!("{}: {}", BROWSER_DISABLE_JS_VARIABLE, error)),
+        None => Ok(false),
+    }
+}
+
+/// Reads whether opening a visible browser window for challenges is disabled.
+#[doc(hidden)]
+pub fn parse_no_window(value: &str) -> Result<bool, String> {
+    parse_flag(value)
+}
+
+fn choose_no_window(options: &MonolithOptions) -> Result<bool, String> {
+    if let Some(no_window) = options.browser_no_window {
+        return Ok(no_window);
+    }
+
+    match env::var_os(BROWSER_NO_WINDOW_VARIABLE) {
+        Some(value) => parse_no_window(&value.to_string_lossy())
+            .map_err(|error| format!("{}: {}", BROWSER_NO_WINDOW_VARIABLE, error)),
         None => Ok(false),
     }
 }
