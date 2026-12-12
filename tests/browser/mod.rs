@@ -12,6 +12,7 @@ mod parse_disable_js;
 mod parse_endpoint;
 mod parse_gsettings_color_scheme;
 mod parse_macos_color_scheme;
+mod parse_no_window;
 mod parse_portal_color_scheme;
 mod parse_scroll_limit;
 mod parse_viewport;

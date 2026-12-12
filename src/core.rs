@@ -180,6 +180,9 @@ pub struct MonolithOptions {
     /// (unlike remove_js, which is about what ends up in the document)
     #[cfg(feature = "browser")]
     pub browser_disable_js: Option<bool>,
+    /// Overrides MONOLITH_BROWSER_NO_WINDOW: never open a visible browser window for challenges
+    #[cfg(feature = "browser")]
+    pub browser_no_window: Option<bool>,
     /// Overrides MONOLITH_BROWSER_SCROLL_LIMIT: how many screens to go through, zero for none
     #[cfg(feature = "browser")]
     pub browser_scroll_limit: Option<u32>,
