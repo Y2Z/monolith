@@ -129,6 +129,40 @@ fn sends_specified_cookies_and_user_agent() {
 }
 
 #[test]
+fn freezes_captures_with_cookies() {
+    with_each_browser(|browser| {
+        let server = Server::new(&[
+            (
+                "/",
+                "text/html",
+                b"<!doctype html><title>t</title><p id=out></p>\
+                  <script>fetch('/api/secret').then(r=>r.json())\
+                  .then(d=>{out.textContent=d.shown})</script>",
+            ),
+            (
+                "/api/secret",
+                "application/json",
+                br#"{"shown":"Public text","token":"top-secret-token"}"#,
+            ),
+        ]);
+        let workspace = Workspace::new(browser);
+        let cookies = workspace.directory.path().join("cookies.txt");
+        std::fs::write(
+            &cookies,
+            "# Netscape HTTP Cookie File\n\
+             127.0.0.1\tFALSE\t/\tFALSE\t0\tsession\tsecret\n",
+        )
+        .unwrap();
+
+        let html = workspace.render(&server.url("/"), &["-C", cookies.to_str().unwrap()]);
+
+        assert!(html.contains("Public text"));
+        assert!(!html.contains("data-monolith-url"));
+        assert!(!html.contains("top-secret-token"));
+    });
+}
+
+#[test]
 fn leaves_typed_passwords_out() {
     with_each_browser(|browser| {
         let server = Server::new(&[(

@@ -7,11 +7,12 @@
 
 #[cfg(test)]
 mod passing {
+    use monolith::cookies::Cookie;
     use monolith::core::{
         MonolithError, MonolithOptions, MonolithOutputFormat,
         create_monolithic_document_from_capture,
     };
-    use monolith::replay::{CapturedAsset, CapturedPage};
+    use monolith::replay::{CapturedAsset, CapturedPage, HttpDetails, Redirect};
     use monolith::session::Session;
 
     fn session() -> Session {
@@ -96,6 +97,107 @@ mod passing {
         let doc = create_monolithic_document_from_capture(session, page()).unwrap();
 
         assert!(!String::from_utf8_lossy(&doc.data).contains("data-monolith-url"));
+    }
+
+    #[test]
+    fn freezes_the_page_with_cookies() {
+        let options = MonolithOptions {
+            silent: true,
+            remove_images: true,
+            ..Default::default()
+        };
+        let cookies = vec![Cookie {
+            domain: "a.b".to_string(),
+            include_subdomains: false,
+            path: "/".to_string(),
+            https_only: true,
+            expires: 0,
+            name: "session".to_string(),
+            value: "secret".to_string(),
+        }];
+        let session = Session::new(None, Some(cookies), options).unwrap();
+
+        let doc = create_monolithic_document_from_capture(session, page()).unwrap();
+        let html = String::from_utf8_lossy(&doc.data);
+
+        assert!(html.contains("Rendered"));
+        assert!(!html.contains("data-monolith-url"));
+    }
+
+    #[test]
+    fn freezes_the_page_with_credentials_or_auth_headers() {
+        let mut with_credentials = page();
+        with_credentials.url = "https://user:secret@a.b/".to_string();
+        let doc = create_monolithic_document_from_capture(session(), with_credentials).unwrap();
+        let html = String::from_utf8_lossy(&doc.data);
+
+        assert!(html.contains("Rendered"));
+        assert!(!html.contains("data-monolith-url"));
+        assert!(!html.contains("user:secret"));
+        assert_eq!(doc.final_url.unwrap().as_str(), "https://a.b/");
+
+        for header in [("Authorization", "Bearer tok"), ("Cookie", "s=1")] {
+            let options = MonolithOptions {
+                silent: true,
+                remove_images: true,
+                headers: vec![(header.0.to_string(), header.1.to_string())],
+                ..Default::default()
+            };
+            let session = Session::new(None, None, options).unwrap();
+            let doc = create_monolithic_document_from_capture(session, page()).unwrap();
+            let html = String::from_utf8_lossy(&doc.data);
+
+            assert!(html.contains("Rendered"));
+            assert!(!html.contains("data-monolith-url"));
+        }
+    }
+
+    #[test]
+    fn strips_sensitive_headers_and_redirect_credentials_when_recording() {
+        let mut session = session();
+        session.options.output_format = MonolithOutputFormat::WARC;
+
+        let mut captured = page();
+        captured.assets[2].http = HttpDetails {
+            http_version: "HTTP/1.1".to_string(),
+            request_headers: vec![
+                ("Cookie".to_string(), "s=1".to_string()),
+                ("Authorization".to_string(), "Bearer secret".to_string()),
+                ("Proxy-Authorization".to_string(), "Basic abc".to_string()),
+                ("Referer".to_string(), "https://u:p@a.b/from".to_string()),
+            ],
+            response_headers: vec![
+                ("Set-Cookie".to_string(), "s=2; HttpOnly".to_string()),
+                ("Location".to_string(), "https://u:p@a.b/next".to_string()),
+            ],
+            redirects: vec![Redirect {
+                method: "GET".to_string(),
+                request_headers: vec![
+                    ("Cookie".to_string(), "s=1".to_string()),
+                    ("Referer".to_string(), "https://u:p@a.b/ref".to_string()),
+                ],
+                response_headers: vec![
+                    ("Set-Cookie".to_string(), "r=1".to_string()),
+                    ("Location".to_string(), "https://u:p@a.b/api".to_string()),
+                ],
+                status: 302,
+                status_text: "Found".to_string(),
+                url: "https://u:p@a.b/old".to_string(),
+            }],
+            ..Default::default()
+        };
+
+        let doc = create_monolithic_document_from_capture(session, captured).unwrap();
+        let warc = String::from_utf8_lossy(&doc.data);
+
+        assert!(!warc.contains("u:p@"));
+        assert!(!warc.contains("Cookie: s=1"));
+        assert!(!warc.contains("Authorization:"));
+        assert!(!warc.contains("Proxy-Authorization:"));
+        assert!(!warc.contains("Set-Cookie:"));
+        assert!(warc.contains("https://a.b/from"));
+        assert!(warc.contains("https://a.b/next"));
+        assert!(warc.contains("https://a.b/old"));
     }
 
     #[test]

@@ -171,6 +171,8 @@ pub struct Session {
     /// Whether the document has been put together by a browser (its assets are what the browser
     /// has received)
     pub(crate) is_captured: bool,
+    /// Whether the browser reopened in a visible window for the user to deal with a challenge
+    pub(crate) used_visible_browser: bool,
     /// What captured and archived assets have been received with, by URL (see record_headers())
     recorded_headers: HashMap<String, (Url, Vec<(String, String)>)>,
     /// Markup to put right after the opening tag of HEAD
@@ -301,6 +303,7 @@ impl Session {
             source_archives: vec![],
             page_origin: None,
             is_captured: false,
+            used_visible_browser: false,
             recorded_headers: HashMap::new(),
             replay_markup: None,
             content_security: Policies::default(),
@@ -385,6 +388,22 @@ impl Session {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()),
         )
+    }
+
+    /// Whether this session uses cookies, HTTP credentials, auth headers, or a visible browser
+    /// window where the user may have authenticated.
+    pub(crate) fn has_auth_or_cookies(&self) -> bool {
+        self.used_visible_browser
+            || self
+                .cookies
+                .as_ref()
+                .is_some_and(|cookies| !cookies.is_empty())
+            || !self.credentials.is_empty()
+            || self.options.headers.iter().any(|(name, _)| {
+                name.eq_ignore_ascii_case("authorization")
+                    || name.eq_ignore_ascii_case("proxy-authorization")
+                    || name.eq_ignore_ascii_case("cookie")
+            })
     }
 
     /// Whether the session should stop doing work (cancelled or exceeded max_total_size).
