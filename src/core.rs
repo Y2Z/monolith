@@ -14,7 +14,7 @@ use markup5ever_rcdom::RcDom;
 use url::Url;
 
 #[cfg(feature = "browser")]
-use crate::browser::{ColorScheme, render_page_for_session};
+use crate::browser::{ColorScheme, render_page, render_page_for_session};
 use crate::cors::PageOrigin;
 use crate::csp::{Destination, Policies, Request};
 use crate::har::{is_har, parse_har};
@@ -186,6 +186,9 @@ pub struct MonolithOptions {
     /// Overrides MONOLITH_BROWSER_SCROLL_LIMIT: how many screens to go through, zero for none
     #[cfg(feature = "browser")]
     pub browser_scroll_limit: Option<u32>,
+    /// Overrides MONOLITH_BROWSER_UNSAFE_REPLAY: allow replay even with cookies or credentials
+    #[cfg(feature = "browser")]
+    pub browser_unsafe_replay: Option<bool>,
     #[cfg(feature = "browser")]
     pub browser_user_agent: Option<String>,
     /// Overrides MONOLITH_BROWSER_VIEWPORT: width and height of what the page gets to see
@@ -1327,6 +1330,12 @@ pub fn create_monolithic_document_from_capture(
         return finish(session, title, Url::parse(&page.url).ok(), None);
     }
 
+    #[cfg(feature = "browser")]
+    let allow_unsafe_replay =
+        crate::browser::choose_unsafe_replay(&session.options).map_err(MonolithError::Browser)?;
+    #[cfg(not(feature = "browser"))]
+    let allow_unsafe_replay = false;
+
     let source_document = page
         .assets
         .iter()
@@ -1337,7 +1346,7 @@ pub fn create_monolithic_document_from_capture(
         !session.options.remove_js
             && !session.options.simplify
             && session.options.output_format == MonolithOutputFormat::HTML
-            && !session.has_auth_or_cookies()
+            && (!session.has_auth_or_cookies() || allow_unsafe_replay)
     }) {
         session.options.replay = true;
         // Scripts of the document have to find everything right where they found it in the

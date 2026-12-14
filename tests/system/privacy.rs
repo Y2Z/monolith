@@ -159,6 +159,17 @@ fn freezes_captures_with_cookies() {
         assert!(html.contains("Public text"));
         assert!(!html.contains("data-monolith-url"));
         assert!(!html.contains("top-secret-token"));
+
+        let output = workspace
+            .monolith()
+            .env("MONOLITH_BROWSER_UNSAFE_REPLAY", "1")
+            .args(["-C", cookies.to_str().unwrap()])
+            .arg(server.url("/"))
+            .output()
+            .unwrap();
+        assert_success(&output);
+        let unsafe_html = String::from_utf8_lossy(&output.stdout);
+        assert!(unsafe_html.contains("data-monolith-url"));
     });
 }
 
