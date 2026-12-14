@@ -152,6 +152,37 @@ mod passing {
         }
     }
 
+    #[cfg(feature = "browser")]
+    #[test]
+    fn replays_authenticated_captures_when_unsafe_replay_is_enabled() {
+        let options = MonolithOptions {
+            silent: true,
+            remove_images: true,
+            browser_unsafe_replay: Some(true),
+            ..Default::default()
+        };
+        let cookies = vec![Cookie {
+            domain: "a.b".to_string(),
+            include_subdomains: false,
+            path: "/".to_string(),
+            https_only: true,
+            expires: 0,
+            name: "session".to_string(),
+            value: "secret".to_string(),
+        }];
+        let session = Session::new(None, Some(cookies), options).unwrap();
+
+        let mut with_credentials = page();
+        with_credentials.url = "https://user:secret@a.b/".to_string();
+        let doc = create_monolithic_document_from_capture(session, with_credentials).unwrap();
+        let html = String::from_utf8_lossy(&doc.data);
+
+        assert!(html.contains("data-monolith-url=\"https://a.b/api\""));
+        assert!(html.contains("PAGE_URL=\"https://a.b/\""));
+        assert!(!html.contains("user:secret"));
+        assert!(!html.contains("Rendered"));
+    }
+
     #[test]
     fn strips_sensitive_headers_and_redirect_credentials_when_recording() {
         let mut session = session();

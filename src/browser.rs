@@ -43,6 +43,7 @@ const BROWSER_DISABLE_JS_VARIABLE: &str = "MONOLITH_BROWSER_DISABLE_JS";
 const BROWSER_NO_WINDOW_VARIABLE: &str = "MONOLITH_BROWSER_NO_WINDOW";
 const BROWSER_PATH_VARIABLE: &str = "MONOLITH_BROWSER";
 const BROWSER_SCROLL_LIMIT_VARIABLE: &str = "MONOLITH_BROWSER_SCROLL_LIMIT";
+const BROWSER_UNSAFE_REPLAY_VARIABLE: &str = "MONOLITH_BROWSER_UNSAFE_REPLAY";
 const BROWSER_VIEWPORT_VARIABLE: &str = "MONOLITH_BROWSER_VIEWPORT";
 // What browsers start with on their own is tiny, pages only load what they think can be seen
 const DEFAULT_VIEWPORT: (u32, u32) = (1920, 1080);
@@ -232,6 +233,7 @@ pub(crate) fn render_page_for_session(
     session: &Session,
 ) -> Result<(CapturedPage, bool), String> {
     let no_window = choose_no_window(&session.options)?;
+    choose_unsafe_replay(&session.options)?;
     let executable = find_browser()?;
 
     if let Some(page) = visit_page(&executable, url, session, false)? {
@@ -442,6 +444,24 @@ fn choose_scroll_limit(options: &MonolithOptions) -> Result<u32, String> {
         Some(value) => parse_scroll_limit(&value.to_string_lossy())
             .map_err(|error| format!("{}: {}", BROWSER_SCROLL_LIMIT_VARIABLE, error)),
         None => Ok(DEFAULT_SCROLL_LIMIT),
+    }
+}
+
+/// Reads whether replay is allowed on authenticated or cookie-bearing captures.
+#[doc(hidden)]
+pub fn parse_unsafe_replay(value: &str) -> Result<bool, String> {
+    parse_flag(value)
+}
+
+pub(crate) fn choose_unsafe_replay(options: &MonolithOptions) -> Result<bool, String> {
+    if let Some(unsafe_replay) = options.browser_unsafe_replay {
+        return Ok(unsafe_replay);
+    }
+
+    match env::var_os(BROWSER_UNSAFE_REPLAY_VARIABLE) {
+        Some(value) => parse_unsafe_replay(&value.to_string_lossy())
+            .map_err(|error| format!("{}: {}", BROWSER_UNSAFE_REPLAY_VARIABLE, error)),
+        None => Ok(false),
     }
 }
 
