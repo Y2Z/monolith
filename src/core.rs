@@ -14,7 +14,7 @@ use markup5ever_rcdom::RcDom;
 use url::Url;
 
 #[cfg(feature = "browser")]
-use crate::browser::{ColorScheme, render_page};
+use crate::browser::{ColorScheme, render_page_for_session};
 use crate::cors::PageOrigin;
 use crate::csp::{Destination, Policies, Request};
 use crate::har::{is_har, parse_har};
@@ -31,7 +31,7 @@ use crate::mhtml::{
 use crate::net::Credentials;
 use crate::replay::{
     CapturedAsset, CapturedPage, create_replay_markup, exchanges_of, is_html, is_script,
-    rewrite_scripts, rewrite_stylesheets,
+    rewrite_scripts, rewrite_stylesheets, sanitize_captured_asset,
 };
 use crate::session::Session;
 use crate::simple::simplify_document;
@@ -889,7 +889,9 @@ pub fn create_monolithic_document(mut session: Session, target: String) -> Monol
 
     #[cfg(feature = "browser")]
     if session.options.browser {
-        let page = render_page(target_url.as_str(), &session).map_err(MonolithError::Browser)?;
+        let (page, used_visible_window) = render_page_for_session(target_url.as_str(), &session)
+            .map_err(MonolithError::Browser)?;
+        session.used_visible_browser = used_visible_window;
 
         if is_captured_document(&page) || session.is_recording() {
             return create_monolithic_document_from_capture(session, page);
@@ -1299,6 +1301,10 @@ pub fn create_monolithic_document_from_capture(
     strip(&mut page.url);
     for asset in page.assets.iter_mut() {
         asset.urls.iter_mut().for_each(&mut strip);
+        for redirect in asset.http.redirects.iter_mut() {
+            strip(&mut redirect.url);
+        }
+        sanitize_captured_asset(asset);
     }
 
     if session.is_recording() {
@@ -1331,6 +1337,7 @@ pub fn create_monolithic_document_from_capture(
         !session.options.remove_js
             && !session.options.simplify
             && session.options.output_format == MonolithOutputFormat::HTML
+            && !session.has_auth_or_cookies()
     }) {
         session.options.replay = true;
         // Scripts of the document have to find everything right where they found it in the

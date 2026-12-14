@@ -231,5 +231,6 @@ pub fn was_blocked(
         return false;
     }
 
-    !is_allowed_recorded(origin, header("cookie").is_some(), response_headers)
+    let has_credentials = header("cookie").is_some() || header("authorization").is_some();
+    !is_allowed_recorded(origin, has_credentials, response_headers)
 }

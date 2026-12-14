@@ -14,6 +14,7 @@ use crate::cache::Exchange;
 use crate::core::{MonolithError, parse_media_type};
 use crate::cors::was_blocked;
 use crate::css::decode_stylesheet;
+use crate::net::without_credentials;
 use crate::source_maps::remove_source_map_reference_from_text;
 
 /// What else there is to know about a response, for archives that keep track of it.
@@ -269,6 +270,72 @@ pub const SNAPSHOT_SCRIPT: &str = r#"(() => {
 
 const EMULATOR: &str = include_str!("../assets/scripts/replay.js");
 const LOCATION_REPLACEMENT: &str = "__monolithLocation";
+const PRIVATE_REQUEST_HEADERS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
+const PRIVATE_RESPONSE_HEADERS: [&str; 2] = ["set-cookie", "set-cookie2"];
+
+/// Strips any embedded `user:pass@` credentials from a URL string.
+pub(crate) fn strip_url_credentials(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
+            without_credentials(&parsed).to_string()
+        }
+        _ => url.to_string(),
+    }
+}
+
+fn sanitize_headers(headers: &mut Vec<(String, String)>, private: &[&str], url_header: &str) {
+    headers.retain(|(name, _)| {
+        !private
+            .iter()
+            .any(|hidden| name.trim().eq_ignore_ascii_case(hidden))
+    });
+    for (name, value) in headers.iter_mut() {
+        if name.trim().eq_ignore_ascii_case(url_header) {
+            *value = strip_url_credentials(value.trim());
+        }
+    }
+}
+
+/// Removes cookies, authorization headers, and embedded URL credentials from a captured asset
+/// while preserving whether CORS blocked the response.
+pub(crate) fn sanitize_captured_asset(asset: &mut CapturedAsset) {
+    if is_blocked(asset) {
+        asset.http.response_headers.retain(|(name, _)| {
+            !name
+                .trim()
+                .eq_ignore_ascii_case("access-control-allow-origin")
+                && !name
+                    .trim()
+                    .eq_ignore_ascii_case("access-control-allow-credentials")
+        });
+    }
+    for url in asset.urls.iter_mut() {
+        *url = strip_url_credentials(url);
+    }
+    sanitize_headers(
+        &mut asset.http.request_headers,
+        &PRIVATE_REQUEST_HEADERS,
+        "referer",
+    );
+    sanitize_headers(
+        &mut asset.http.response_headers,
+        &PRIVATE_RESPONSE_HEADERS,
+        "location",
+    );
+    for redirect in asset.http.redirects.iter_mut() {
+        redirect.url = strip_url_credentials(&redirect.url);
+        sanitize_headers(
+            &mut redirect.request_headers,
+            &PRIVATE_REQUEST_HEADERS,
+            "referer",
+        );
+        sanitize_headers(
+            &mut redirect.response_headers,
+            &PRIVATE_RESPONSE_HEADERS,
+            "location",
+        );
+    }
+}
 
 fn escape_attribute(value: &str) -> String {
     value
@@ -284,9 +351,12 @@ pub(crate) fn to_script_literal(value: &str) -> String {
 }
 
 /// Tells whether the page's scripts could ask for this.
-/// Fonts only ever get requested by stylesheets, and the document itself has already been saved.
+/// Fonts only ever get requested by stylesheets, the document itself has already been saved,
+/// and responses blocked by CORS or carrying auth challenges don't belong in the replay.
 fn is_worth_storing(asset: &CapturedAsset) -> bool {
     !matches!(asset.destination.as_str(), "document" | "font")
+        && !matches!(asset.status, 401 | 407)
+        && !is_blocked(asset)
 }
 
 /// Creates what has to go in the beginning of the document for it to work on its own.

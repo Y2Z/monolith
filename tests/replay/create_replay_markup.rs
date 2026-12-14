@@ -148,10 +148,33 @@ mod passing {
             "data-monolith-url=\"https://c.d/allowed\" data-monolith-allow-origin=\"*\" \
              data-monolith-allow-credentials=\"\""
         ));
-        assert!(markup.contains(
-            "data-monolith-url=\"https://c.d/denied\" data-monolith-allow-origin=\"\" \
-             data-monolith-allow-credentials=\"\""
-        ));
+        assert!(!markup.contains("https://c.d/denied"));
+    }
+
+    #[test]
+    fn leaves_out_auth_challenges_and_credentialed_cors_blocks() {
+        let mut unauthorized = asset("https://a.b/auth", "");
+        unauthorized.status = 401;
+        let mut proxy_auth = asset("https://a.b/proxy-auth", "");
+        proxy_auth.status = 407;
+        let mut credentialed_wildcard = from_other_origin(
+            "https://c.d/cred",
+            "",
+            &[("Access-Control-Allow-Origin", "*")],
+        );
+        credentialed_wildcard
+            .http
+            .request_headers
+            .push(("Authorization".to_string(), "Bearer secret".to_string()));
+
+        let markup = create_replay_markup(
+            &[unauthorized, proxy_auth, credentialed_wildcard],
+            &[],
+            "https://a.b/",
+            7,
+        );
+
+        assert!(!markup.contains("data-monolith-url=\""));
     }
 
     #[test]

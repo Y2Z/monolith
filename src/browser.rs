@@ -33,8 +33,8 @@ use crate::cookies::Cookie;
 use crate::core::{MonolithOptions, print_error_message, print_info_message};
 use crate::net::{Credentials, is_domain_allowed};
 use crate::replay::{
-    CapturedAsset, CapturedPage, HttpDetails, Redirect, SNAPSHOT_SCRIPT, set_content_type,
-    with_utf8_charset,
+    CapturedAsset, CapturedPage, HttpDetails, Redirect, SNAPSHOT_SCRIPT, sanitize_captured_asset,
+    set_content_type, strip_url_credentials, with_utf8_charset,
 };
 use crate::session::Session;
 
@@ -224,11 +224,18 @@ pub enum ColorScheme {
 /// The browser stays out of sight, unless the page turns out to be a challenge that someone has to
 /// deal with, in which case it gets opened again in a window.
 pub fn render_page(url: &str, session: &Session) -> Result<CapturedPage, String> {
+    render_page_for_session(url, session).map(|(page, _)| page)
+}
+
+pub(crate) fn render_page_for_session(
+    url: &str,
+    session: &Session,
+) -> Result<(CapturedPage, bool), String> {
     let no_window = choose_no_window(&session.options)?;
     let executable = find_browser()?;
 
     if let Some(page) = visit_page(&executable, url, session, false)? {
-        return Ok(page);
+        return Ok((page, false));
     }
 
     if no_window {
@@ -241,7 +248,9 @@ pub fn render_page(url: &str, session: &Session) -> Result<CapturedPage, String>
         print_error_message("Waiting for the challenge to be solved in the browser window");
     }
 
-    visit_page(&executable, url, session, true)?.ok_or("challenge was not solved".to_string())
+    visit_page(&executable, url, session, true)?
+        .map(|page| (page, true))
+        .ok_or("challenge was not solved".to_string())
 }
 
 /// Provides nothing if there's a challenge in the way that nobody is around to solve.
@@ -1492,8 +1501,11 @@ impl<'a> Connection<'a> {
             .as_str()
             .ok_or("could not read the rendered page")?;
 
-        CapturedPage::from_snapshot_json(snapshot)
-            .map_err(|_| "could not read the rendered page".to_string())
+        let mut page = CapturedPage::from_snapshot_json(snapshot)
+            .map_err(|_| "could not read the rendered page".to_string())?;
+        page.url = strip_url_credentials(&page.url);
+
+        Ok(page)
     }
 
     /// Body of a response, along with whether it's text that has already been decoded.
@@ -1542,14 +1554,16 @@ impl<'a> Connection<'a> {
         let (Some(first_url), Some(last_url)) = (urls.first(), urls.last()) else {
             return;
         };
+        let first_url = strip_url_credentials(first_url);
+        let last_url = strip_url_credentials(last_url);
 
         if (status == 200 || status == 304) || self.options.ignore_errors {
             match first_url == last_url {
-                true => self.log_info(first_url, first_url.clone()),
-                false => self.log_info(last_url, format!("{} -> {}", first_url, last_url)),
+                true => self.log_info(&first_url, first_url.clone()),
+                false => self.log_info(&last_url, format!("{} -> {}", first_url, last_url)),
             }
         } else {
-            self.log_error(last_url, format!("{} {}", status, status_text).trim());
+            self.log_error(&last_url, format!("{} {}", status, status_text).trim());
         }
     }
 
@@ -1560,7 +1574,8 @@ impl<'a> Connection<'a> {
     }
 
     fn log_error(&mut self, url: &str, reason: &str) {
-        if self.is_worth_logging(url) {
+        let url = strip_url_credentials(url);
+        if self.is_worth_logging(&url) {
             print_error_message(&format!("{} ({})", url, reason));
         }
     }
@@ -1605,7 +1620,7 @@ impl<'a> Connection<'a> {
                     response.content_type = with_utf8_charset(&response.content_type);
                     set_content_type(&mut response.http.response_headers, &response.content_type);
                 }
-                assets.push(CapturedAsset {
+                let mut asset = CapturedAsset {
                     content_type: response.content_type,
                     data,
                     destination: response.destination,
@@ -1614,7 +1629,9 @@ impl<'a> Connection<'a> {
                     status: response.status,
                     urls: response.urls,
                     http: response.http,
-                });
+                };
+                sanitize_captured_asset(&mut asset);
+                assets.push(asset);
             }
         }
 
@@ -1622,7 +1639,7 @@ impl<'a> Connection<'a> {
         for url in std::mem::take(&mut self.worker_urls) {
             let is_missing = !assets.iter().any(|asset| asset.urls.contains(&url));
             if is_missing && let Some(data) = self.retrieve_from_page(&url) {
-                assets.push(CapturedAsset {
+                let mut asset = CapturedAsset {
                     content_type: "text/javascript".to_string(),
                     data,
                     destination: "worker".to_string(),
@@ -1631,7 +1648,9 @@ impl<'a> Connection<'a> {
                     status: 200,
                     urls: vec![url],
                     ..Default::default()
-                });
+                };
+                sanitize_captured_asset(&mut asset);
+                assets.push(asset);
             }
         }
 
