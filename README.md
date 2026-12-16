@@ -151,6 +151,7 @@ Results get saved into files named after the pages' titles. Several targets can 
  - `-f`: Exclude web fonts
  - `-F`: Specify output `format`: `HTML` (default), `MHTML`, `WARC`, or `WARCGZ`
  - `-h`: Print usage information
+ - `-H`: Send custom HTTP `header` (e.g. `"Accept-Language: en-US"`); can be given more than once (`Authorization`, `Cookie`, and `Host` are only sent to the target's origin; `Host` is not supported with `-B`)
  - `-i`: Remove all images
  - `-I`: Isolate the document
  - `-j`: Remove all scripts
@@ -203,7 +204,7 @@ Monolith doesn't feature a JavaScript engine, but it can make use of the one ins
 monolith -B https://example.com -o example.html
 ```
 
-The browser runs without a window, from a clean temporary profile which gets deleted afterwards. It never gets access to your own profile, cookies, or history, gets only those cookies that were passed in using `-C`, and sticks to the same rules as the rest of Monolith: domains forbidden with `-d` and whatever got excluded with `-i`, `-f`, or `-s` don't get requested by the browser either. It identifies itself as what it is, unless told otherwise with `-u`. Firefox gets used if it's installed. Set `MONOLITH_BROWSER` to the browser's path to choose another one: anything based on Firefox or Chromium works, such as LibreWolf, GNU IceCat, Chrome, Brave, or Edge.
+The browser runs without a window, from a clean temporary profile which gets deleted afterwards. It never gets access to your own profile, cookies, or history, gets only those cookies and headers that were passed in using `-C` and `-H`, and sticks to the same rules as the rest of Monolith: domains forbidden with `-d` and whatever got excluded with `-i`, `-f`, or `-s` don't get requested by the browser either. It identifies itself as what it is, unless told otherwise with `-u`. Firefox gets used if it's installed. Set `MONOLITH_BROWSER` to the browser's path to choose another one: anything based on Firefox or Chromium works, such as LibreWolf, GNU IceCat, Chrome, Brave, or Edge.
 
 The browser follows your system's light or dark mode, so pages that adapt to it get saved the way you'd see them. Set `MONOLITH_BROWSER_COLOR_SCHEME` to `dark`, `light`, or `auto` to choose for yourself.
 

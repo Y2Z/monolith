@@ -31,7 +31,8 @@ use url::Url;
 
 use crate::cookies::Cookie;
 use crate::core::{MonolithOptions, print_error_message, print_info_message};
-use crate::net::{Credentials, is_domain_allowed};
+use crate::cors::PageOrigin;
+use crate::net::{Credentials, is_domain_allowed, is_origin_scoped_header};
 use crate::replay::{
     CapturedAsset, CapturedPage, HttpDetails, Redirect, SNAPSHOT_SCRIPT, sanitize_captured_asset,
     set_content_type, strip_url_credentials, with_utf8_charset,
@@ -232,6 +233,14 @@ pub(crate) fn render_page_for_session(
     url: &str,
     session: &Session,
 ) -> Result<(CapturedPage, bool), String> {
+    if session
+        .options
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        return Err("custom Host header is not supported in browser mode".to_string());
+    }
     let no_window = choose_no_window(&session.options)?;
     choose_unsafe_replay(&session.options)?;
     let executable = find_browser()?;
@@ -270,8 +279,24 @@ fn visit_page(
     };
     let mut deadline = Instant::now() + timeout;
 
+    let target_url = Url::parse(url).ok();
+    let target_origin = session
+        .target_origin
+        .clone()
+        .or_else(|| target_url.as_ref().and_then(PageOrigin::of));
+    let cookie_target_url = target_url.as_ref().filter(|url| {
+        target_origin
+            .as_ref()
+            .is_some_and(|origin| origin.is_same_origin(url))
+    });
     let connection = browser.connection()?;
-    connection.start_session(session.cookies.as_deref(), &session.credentials, deadline)?;
+    connection.start_session(
+        session.cookies.as_deref(),
+        &session.credentials,
+        target_origin,
+        cookie_target_url,
+        deadline,
+    )?;
     let context = connection.open_page(url, deadline)?;
     connection.wait_for_network_to_settle(deadline);
 
@@ -600,6 +625,130 @@ pub fn cookie_to_json(cookie: &Cookie) -> Value {
     }
 
     result
+}
+
+/// Combines `-C` cookies with any `Cookie` headers from `options.headers` scoped to the target
+/// host, with `-H` cookies winning on overlapping names for the target URL.
+#[doc(hidden)]
+pub fn browser_cookies(
+    cookies: Option<&[Cookie]>,
+    headers: &[(String, String)],
+    target_url: Option<&Url>,
+) -> Vec<Cookie> {
+    let mut header_cookies: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for part in value.split(';') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (cookie_name, cookie_value) = match trimmed.split_once('=') {
+                Some((cookie_name, cookie_value)) => (cookie_name.trim(), cookie_value.trim()),
+                None => (trimmed, ""),
+            };
+            if cookie_name.is_empty() {
+                continue;
+            }
+            if let Some(existing) = header_cookies
+                .iter_mut()
+                .find(|(existing_name, _)| existing_name == cookie_name)
+            {
+                existing.1 = cookie_value.to_string();
+            } else {
+                header_cookies.push((cookie_name.to_string(), cookie_value.to_string()));
+            }
+        }
+    }
+
+    let mut result: Vec<Cookie> = cookies
+        .unwrap_or_default()
+        .iter()
+        .filter(|cookie| !cookie.is_expired())
+        .filter(|cookie| {
+            !(target_url.is_some_and(|url| cookie.matches_url(url.as_str()))
+                && header_cookies.iter().any(|(name, _)| name == &cookie.name))
+        })
+        .cloned()
+        .collect();
+
+    if let Some(target_url) = target_url
+        && matches!(target_url.scheme(), "http" | "https")
+        && let Some(host) = target_url.host_str()
+    {
+        let https_only = target_url.scheme() == "https";
+        for (name, value) in header_cookies {
+            result.push(Cookie {
+                domain: host.to_string(),
+                include_subdomains: false,
+                path: "/".to_string(),
+                https_only,
+                expires: 0,
+                name,
+                value,
+            });
+        }
+    }
+
+    result
+}
+
+/// Custom headers from `options.headers` that should be attached to a browser request for `url`.
+/// `Cookie` is seeded via the browser's cookie jar and `Host` is managed by the browser; other
+/// origin-scoped headers (`Authorization`) are only attached to requests matching `target_origin`.
+#[doc(hidden)]
+pub fn custom_headers_for_url(
+    headers: &[(String, String)],
+    target_origin: Option<&PageOrigin>,
+    url: &str,
+) -> Vec<(String, String)> {
+    let parsed = Url::parse(url).ok();
+    let same_origin = target_origin.is_some_and(|origin| {
+        parsed
+            .as_ref()
+            .is_some_and(|url| origin.is_same_origin(url))
+    });
+    let mut result: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        if is_origin_scoped_header(name) && !same_origin {
+            continue;
+        }
+        if let Some(existing) = result
+            .iter_mut()
+            .find(|(existing_name, _)| existing_name.eq_ignore_ascii_case(name))
+        {
+            existing.1 = value.clone();
+        } else {
+            result.push((name.clone(), value.clone()));
+        }
+    }
+
+    result
+}
+
+/// Applies custom header overrides onto a browser request's existing header list.
+#[doc(hidden)]
+pub fn merge_browser_headers(
+    mut existing: Vec<(String, String)>,
+    overrides: &[(String, String)],
+) -> Vec<(String, String)> {
+    for (name, value) in overrides {
+        if let Some(header) = existing
+            .iter_mut()
+            .find(|(existing_name, _)| existing_name.eq_ignore_ascii_case(name))
+        {
+            header.1 = value.clone();
+        } else {
+            existing.push((name.clone(), value.clone()));
+        }
+    }
+
+    existing
 }
 
 #[doc(hidden)]
@@ -1089,6 +1238,7 @@ struct Connection<'a> {
     refused_requests: HashSet<String>,
     requests_in_flight: HashSet<String>,
     socket: WebSocket<TcpStream>,
+    target_origin: Option<PageOrigin>,
     viewport: (u32, u32),
     worker_urls: Vec<String>,
 }
@@ -1131,6 +1281,7 @@ impl<'a> Connection<'a> {
             refused_requests: HashSet::new(),
             requests_in_flight: HashSet::new(),
             socket,
+            target_origin: None,
             viewport,
             worker_urls: vec![],
         })
@@ -1140,11 +1291,15 @@ impl<'a> Connection<'a> {
         &mut self,
         cookies: Option<&[Cookie]>,
         credentials: &Credentials,
+        target_origin: Option<PageOrigin>,
+        cookie_target_url: Option<&Url>,
         deadline: Instant,
     ) -> Result<(), String> {
         self.credentials = credentials.clone();
+        self.target_origin = target_origin;
+        let cookies = browser_cookies(cookies, &self.options.headers, cookie_target_url);
         if self.is_devtools {
-            return self.start_devtools_session(cookies, deadline);
+            return self.start_devtools_session(&cookies, deadline);
         }
 
         self.command(
@@ -1161,11 +1316,7 @@ impl<'a> Connection<'a> {
             events.push("network.authRequired");
         }
         self.command("session.subscribe", json!({"events": events}), deadline)?;
-        for cookie in cookies
-            .unwrap_or_default()
-            .iter()
-            .filter(|c| !c.is_expired())
-        {
+        for cookie in &cookies {
             self.command(
                 "storage.setCookie",
                 json!({"cookie": cookie_to_json(cookie)}),
@@ -1181,7 +1332,7 @@ impl<'a> Connection<'a> {
         }
         // Has to work, the alternative is contacting what the user has asked not to be contacted
         let mut phases: Vec<&str> = vec![];
-        if self.is_filtering_requests() {
+        if self.is_intercepting_requests() {
             phases.push("beforeRequestSent");
         }
         if !self.credentials.is_empty() {
@@ -1207,8 +1358,18 @@ impl<'a> Connection<'a> {
             || self.options.remove_styles
     }
 
+    fn has_custom_request_headers(&self) -> bool {
+        self.options.headers.iter().any(|(name, _)| {
+            !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("host")
+        })
+    }
+
+    fn is_intercepting_requests(&self) -> bool {
+        self.is_filtering_requests() || self.has_custom_request_headers()
+    }
+
     fn fetch_enable_params(&self) -> Option<Value> {
-        if self.is_filtering_requests() || !self.credentials.is_empty() {
+        if self.is_intercepting_requests() || !self.credentials.is_empty() {
             Some(json!({"handleAuthRequests": !self.credentials.is_empty()}))
         } else {
             None
@@ -1217,7 +1378,7 @@ impl<'a> Connection<'a> {
 
     fn start_devtools_session(
         &mut self,
-        cookies: Option<&[Cookie]>,
+        cookies: &[Cookie],
         deadline: Instant,
     ) -> Result<(), String> {
         // Browsers can be ready to talk before they've got anything to show
@@ -1282,11 +1443,7 @@ impl<'a> Connection<'a> {
                 deadline,
             )?;
         }
-        for cookie in cookies
-            .unwrap_or_default()
-            .iter()
-            .filter(|c| !c.is_expired())
-        {
+        for cookie in cookies {
             self.command("Network.setCookie", devtools_cookie(cookie), deadline)
                 .map_err(|error| {
                     format!(
@@ -1828,13 +1985,33 @@ impl<'a> Connection<'a> {
                         details["destination"].as_str().unwrap_or(""),
                         self.options,
                     );
-                    let method = match is_allowed {
-                        true => "network.continueRequest",
-                        false => "network.failRequest",
-                    };
-                    let _ = self.send(method, json!({"request": request}));
-
-                    if !is_allowed {
+                    if is_allowed {
+                        let mut params = json!({"request": request});
+                        let overrides = custom_headers_for_url(
+                            &self.options.headers,
+                            self.target_origin.as_ref(),
+                            url,
+                        );
+                        if !overrides.is_empty() {
+                            let merged = merge_browser_headers(
+                                bidi_headers(&details["headers"]),
+                                &overrides,
+                            );
+                            params["headers"] = Value::Array(
+                                merged
+                                    .into_iter()
+                                    .map(|(name, value)| {
+                                        json!({
+                                            "name": name,
+                                            "value": {"type": "string", "value": value},
+                                        })
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        let _ = self.send("network.continueRequest", params);
+                    } else {
+                        let _ = self.send("network.failRequest", json!({"request": request}));
                         self.refused_requests.insert(request.to_string());
                         if Url::parse(url).is_ok_and(|url| !is_domain_allowed(&url, self.options)) {
                             self.log_error(url, "domain not allowed");
@@ -1977,7 +2154,25 @@ impl Connection<'_> {
                 let paused_request = json!({"requestId": params["requestId"]});
 
                 if is_allowed {
-                    let _ = self.send_to(Some(session), "Fetch.continueRequest", paused_request);
+                    let mut continue_params = paused_request;
+                    let overrides = custom_headers_for_url(
+                        &self.options.headers,
+                        self.target_origin.as_ref(),
+                        url,
+                    );
+                    if !overrides.is_empty() {
+                        let merged = merge_browser_headers(
+                            devtools_headers(&params["request"]["headers"]),
+                            &overrides,
+                        );
+                        continue_params["headers"] = Value::Array(
+                            merged
+                                .into_iter()
+                                .map(|(name, value)| json!({"name": name, "value": value}))
+                                .collect(),
+                        );
+                    }
+                    let _ = self.send_to(Some(session), "Fetch.continueRequest", continue_params);
                 } else {
                     let mut failure = paused_request;
                     failure["errorReason"] = json!("BlockedByClient");

@@ -174,6 +174,7 @@ pub fn with_each_browser(test: impl Fn(&Path)) {
 pub struct Request {
     pub authorization: String,
     pub cookie: String,
+    pub headers: Vec<(String, String)>,
     pub host: String,
     pub path: String,
     pub user_agent: String,
@@ -281,6 +282,7 @@ fn respond(
     let mut request = Request {
         authorization: String::new(),
         cookie: String::new(),
+        headers: vec![],
         host: String::new(),
         path: request_line.next().unwrap_or("").to_string(),
         user_agent: String::new(),
@@ -289,6 +291,9 @@ fn respond(
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let value = value.trim();
+            request
+                .headers
+                .push((name.trim().to_ascii_lowercase(), value.to_string()));
             match name.to_ascii_lowercase().as_str() {
                 "content-length" => content_length = value.parse().unwrap_or(0),
                 "authorization" => request.authorization = value.to_string(),

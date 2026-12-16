@@ -13,8 +13,9 @@ mod passing {
     use std::time::Duration;
 
     use monolith::cache::Cache;
+    use monolith::cookies::Cookie;
     use monolith::core::{MonolithError, MonolithOptions, create_monolithic_document};
-    use monolith::net::{FetchRequest, FetchResponse, Fetcher};
+    use monolith::net::{FetchRequest, FetchResponse, Fetcher, parse_header};
     use monolith::replay::SNAPSHOT_SCRIPT;
     use monolith::session::{MonolithEvent, Session};
     use monolith::url::Url;
@@ -314,6 +315,441 @@ mod passing {
         assert!(req.max_bytes.is_none());
         assert!(!req.is_cancelled());
     }
+
+    #[test]
+    fn parse_header_splits_and_trims() {
+        assert_eq!(
+            parse_header("Accept-Language: en-US, en;q=0.9"),
+            Ok(("Accept-Language".to_string(), "en-US, en;q=0.9".to_string()))
+        );
+        assert_eq!(
+            parse_header("Authorization: Bearer abc:def"),
+            Ok(("Authorization".to_string(), "Bearer abc:def".to_string()))
+        );
+        assert_eq!(
+            parse_header("  X-Empty :   "),
+            Ok(("X-Empty".to_string(), "".to_string()))
+        );
+    }
+
+    #[test]
+    fn origin_scoped_headers_do_not_leak_to_third_party_or_redirects() {
+        let mut responses = HashMap::new();
+        responses.insert(
+            "https://example.com/".to_string(),
+            FetchResponse {
+                url: Url::parse("https://example.com/").unwrap(),
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "text/html".to_string())],
+                body: b"<!doctype html><html><head>\
+                    <link rel=\"stylesheet\" href=\"/own.css\">\
+                    <link rel=\"stylesheet\" href=\"https://cdn.other.com/ext.css\">\
+                    <link rel=\"stylesheet\" href=\"/redir.css\">\
+                    </head><body>ok</body></html>"
+                    .to_vec(),
+            },
+        );
+        responses.insert(
+            "https://example.com/own.css".to_string(),
+            FetchResponse {
+                url: Url::parse("https://example.com/own.css").unwrap(),
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "text/css".to_string())],
+                body: b"body{color:black}".to_vec(),
+            },
+        );
+        responses.insert(
+            "https://cdn.other.com/ext.css".to_string(),
+            FetchResponse {
+                url: Url::parse("https://cdn.other.com/ext.css").unwrap(),
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "text/css".to_string())],
+                body: b"@import url(\"https://cdn.other.com/nested.css\");".to_vec(),
+            },
+        );
+        responses.insert(
+            "https://cdn.other.com/nested.css".to_string(),
+            FetchResponse {
+                url: Url::parse("https://cdn.other.com/nested.css").unwrap(),
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "text/css".to_string())],
+                body: b"p{color:green}".to_vec(),
+            },
+        );
+        responses.insert(
+            "https://example.com/redir.css".to_string(),
+            FetchResponse {
+                url: Url::parse("https://example.com/redir.css").unwrap(),
+                status: 302,
+                headers: vec![(
+                    "Location".to_string(),
+                    "https://other.net/final.css".to_string(),
+                )],
+                body: vec![],
+            },
+        );
+        responses.insert(
+            "https://other.net/final.css".to_string(),
+            FetchResponse {
+                url: Url::parse("https://other.net/final.css").unwrap(),
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "text/css".to_string())],
+                body: b"a{color:blue}".to_vec(),
+            },
+        );
+
+        let requests: Arc<Mutex<Vec<FetchRequest>>> = Arc::new(Mutex::new(vec![]));
+        let fetcher = Arc::new(MockFetcher {
+            responses,
+            requests: Arc::clone(&requests),
+        });
+        let options = MonolithOptions {
+            headers: vec![
+                ("Accept-Language".to_string(), "de-DE".to_string()),
+                ("Authorization".to_string(), "Bearer top-secret".to_string()),
+                ("Cookie".to_string(), "sid=cli-only".to_string()),
+                ("Host".to_string(), "internal.example".to_string()),
+            ],
+            silent: true,
+            threads: 2,
+            ..Default::default()
+        };
+        let mut session = Session::new(Some(Cache::new(0, None)), None, options).unwrap();
+        session.set_fetcher(fetcher);
+
+        create_monolithic_document(session, "https://example.com/".to_string()).unwrap();
+
+        let requests = requests.lock().unwrap();
+        let header_of = |url: &str, name: &str| -> Option<String> {
+            requests
+                .iter()
+                .find(|req| req.url.as_str() == url)
+                .and_then(|req| {
+                    req.headers
+                        .iter()
+                        .find(|(h, _)| h.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v.clone())
+                })
+        };
+
+        for own_url in [
+            "https://example.com/",
+            "https://example.com/own.css",
+            "https://example.com/redir.css",
+        ] {
+            assert_eq!(
+                header_of(own_url, "accept-language").as_deref(),
+                Some("de-DE")
+            );
+            assert_eq!(
+                header_of(own_url, "authorization").as_deref(),
+                Some("Bearer top-secret")
+            );
+            assert_eq!(
+                header_of(own_url, "cookie").as_deref(),
+                Some("sid=cli-only")
+            );
+            assert_eq!(
+                header_of(own_url, "host").as_deref(),
+                Some("internal.example")
+            );
+        }
+
+        for third_party_url in [
+            "https://cdn.other.com/ext.css",
+            "https://cdn.other.com/nested.css",
+            "https://other.net/final.css",
+        ] {
+            assert_eq!(
+                header_of(third_party_url, "accept-language").as_deref(),
+                Some("de-DE")
+            );
+            assert_eq!(header_of(third_party_url, "authorization"), None);
+            assert_eq!(header_of(third_party_url, "cookie"), None);
+            assert_eq!(header_of(third_party_url, "host"), None);
+        }
+    }
+
+    #[test]
+    fn custom_cookie_header_merges_with_cookie_jar_and_overrides_overlaps() {
+        let mut responses = HashMap::new();
+        responses.insert(
+            "https://example.com/".to_string(),
+            FetchResponse {
+                url: Url::parse("https://example.com/").unwrap(),
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "text/html".to_string())],
+                body: b"<!doctype html><html><head>\
+                    <link rel=\"stylesheet\" href=\"https://cdn.other.com/ext.css\">\
+                    </head><body>ok</body></html>"
+                    .to_vec(),
+            },
+        );
+        responses.insert(
+            "https://cdn.other.com/ext.css".to_string(),
+            FetchResponse {
+                url: Url::parse("https://cdn.other.com/ext.css").unwrap(),
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "text/css".to_string())],
+                body: b"body{}".to_vec(),
+            },
+        );
+
+        let requests: Arc<Mutex<Vec<FetchRequest>>> = Arc::new(Mutex::new(vec![]));
+        let fetcher = Arc::new(MockFetcher {
+            responses,
+            requests: Arc::clone(&requests),
+        });
+        let cookies = vec![
+            Cookie {
+                domain: "example.com".to_string(),
+                include_subdomains: false,
+                path: "/".to_string(),
+                https_only: true,
+                expires: 0,
+                name: "shared".to_string(),
+                value: "from-file".to_string(),
+            },
+            Cookie {
+                domain: "example.com".to_string(),
+                include_subdomains: false,
+                path: "/".to_string(),
+                https_only: true,
+                expires: 0,
+                name: "kept".to_string(),
+                value: "yes".to_string(),
+            },
+            Cookie {
+                domain: "cdn.other.com".to_string(),
+                include_subdomains: false,
+                path: "/".to_string(),
+                https_only: true,
+                expires: 0,
+                name: "cdn".to_string(),
+                value: "1".to_string(),
+            },
+        ];
+        let options = MonolithOptions {
+            headers: vec![
+                ("Cookie".to_string(), "shared=from-cli; extra=2".to_string()),
+                ("Cookie".to_string(), "second=3".to_string()),
+            ],
+            silent: true,
+            threads: 1,
+            ..Default::default()
+        };
+        let mut session = Session::new(None, Some(cookies), options).unwrap();
+        session.set_fetcher(fetcher);
+
+        create_monolithic_document(session, "https://example.com/".to_string()).unwrap();
+
+        let requests = requests.lock().unwrap();
+        let cookie_of = |url: &str| -> Option<String> {
+            requests
+                .iter()
+                .find(|req| req.url.as_str() == url)
+                .and_then(|req| {
+                    req.headers
+                        .iter()
+                        .find(|(h, _)| h.eq_ignore_ascii_case("cookie"))
+                        .map(|(_, v)| v.clone())
+                })
+        };
+
+        assert_eq!(
+            cookie_of("https://example.com/").as_deref(),
+            Some("shared=from-cli; kept=yes; extra=2; second=3")
+        );
+        assert_eq!(
+            cookie_of("https://cdn.other.com/ext.css").as_deref(),
+            Some("cdn=1")
+        );
+    }
+
+    #[test]
+    fn custom_cookie_header_preserves_unoverridden_duplicate_jar_cookies() {
+        let mut responses = HashMap::new();
+        responses.insert(
+            "https://example.com/app".to_string(),
+            FetchResponse {
+                url: Url::parse("https://example.com/app").unwrap(),
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "text/html".to_string())],
+                body: b"<!doctype html><html><body>ok</body></html>".to_vec(),
+            },
+        );
+
+        let requests: Arc<Mutex<Vec<FetchRequest>>> = Arc::new(Mutex::new(vec![]));
+        let fetcher = Arc::new(MockFetcher {
+            responses,
+            requests: Arc::clone(&requests),
+        });
+        let cookies = vec![
+            Cookie {
+                domain: "example.com".to_string(),
+                include_subdomains: false,
+                path: "/app".to_string(),
+                https_only: true,
+                expires: 0,
+                name: "sid".to_string(),
+                value: "app".to_string(),
+            },
+            Cookie {
+                domain: "example.com".to_string(),
+                include_subdomains: false,
+                path: "/".to_string(),
+                https_only: true,
+                expires: 0,
+                name: "sid".to_string(),
+                value: "root".to_string(),
+            },
+        ];
+        let options = MonolithOptions {
+            headers: vec![("Cookie".to_string(), "extra=1".to_string())],
+            silent: true,
+            threads: 1,
+            ..Default::default()
+        };
+        let mut session = Session::new(None, Some(cookies), options).unwrap();
+        session.set_fetcher(fetcher);
+
+        create_monolithic_document(session, "https://example.com/app".to_string()).unwrap();
+
+        let requests = requests.lock().unwrap();
+        let cookie = requests[0]
+            .headers
+            .iter()
+            .find(|(h, _)| h.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(cookie, Some("sid=app; sid=root; extra=1"));
+    }
+
+    #[test]
+    fn shared_cache_separates_scoped_header_and_anonymous_fetches() {
+        struct AuthAwareFetcher;
+
+        impl Fetcher for AuthAwareFetcher {
+            fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, MonolithError> {
+                let has_auth = request.headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization") && value == "Bearer tok"
+                });
+                match request.url.as_str() {
+                    "https://a.example/" => Ok(FetchResponse {
+                        url: request.url.clone(),
+                        status: 200,
+                        headers: vec![("Content-Type".to_string(), "text/html".to_string())],
+                        body: b"<!doctype html><html><head>\
+                            <link rel=\"stylesheet\" href=\"https://b.example/style.css\">\
+                            </head><body>A</body></html>"
+                            .to_vec(),
+                    }),
+                    "https://b.example/" => Ok(FetchResponse {
+                        url: request.url.clone(),
+                        status: 200,
+                        headers: vec![("Content-Type".to_string(), "text/html".to_string())],
+                        body: b"<!doctype html><html><head>\
+                            <link rel=\"stylesheet\" href=\"/style.css\">\
+                            </head><body>B</body></html>"
+                            .to_vec(),
+                    }),
+                    "https://b.example/style.css" => Ok(FetchResponse {
+                        url: request.url.clone(),
+                        status: 200,
+                        headers: vec![("Content-Type".to_string(), "text/css".to_string())],
+                        body: match has_auth {
+                            true => b"body{color:auth}".to_vec(),
+                            false => b"body{color:anon}".to_vec(),
+                        },
+                    }),
+                    _ => Err(MonolithError::HttpStatus {
+                        url: request.url.to_string(),
+                        status: 404,
+                    }),
+                }
+            }
+        }
+
+        for order in [
+            ["https://a.example/", "https://b.example/"],
+            ["https://b.example/", "https://a.example/"],
+        ] {
+            let cache = Cache::new(0, None);
+            let options = MonolithOptions {
+                headers: vec![("Authorization".to_string(), "Bearer tok".to_string())],
+                silent: true,
+                threads: 2,
+                ..Default::default()
+            };
+            let mut docs = HashMap::new();
+            for target in order {
+                let mut session = Session::new(Some(cache.clone()), None, options.clone()).unwrap();
+                session.set_fetcher(Arc::new(AuthAwareFetcher));
+                let doc = create_monolithic_document(session, target.to_string()).unwrap();
+                docs.insert(target, String::from_utf8(doc.data).unwrap());
+            }
+
+            assert!(docs["https://a.example/"].contains("body{color:anon}"));
+            assert!(!docs["https://a.example/"].contains("body{color:auth}"));
+            assert!(docs["https://b.example/"].contains("body{color:auth}"));
+            assert!(!docs["https://b.example/"].contains("body{color:anon}"));
+        }
+    }
+
+    #[test]
+    fn pinned_target_origin_withholds_scoped_headers_on_redirected_save() {
+        let mut responses = HashMap::new();
+        responses.insert(
+            "https://b.example/landed".to_string(),
+            FetchResponse {
+                url: Url::parse("https://b.example/landed").unwrap(),
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "text/html".to_string())],
+                body: b"<!doctype html><html><head>\
+                    <link rel=\"stylesheet\" href=\"/app.css\">\
+                    </head><body>ok</body></html>"
+                    .to_vec(),
+            },
+        );
+        responses.insert(
+            "https://b.example/app.css".to_string(),
+            FetchResponse {
+                url: Url::parse("https://b.example/app.css").unwrap(),
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "text/css".to_string())],
+                body: b"body{}".to_vec(),
+            },
+        );
+
+        let requests: Arc<Mutex<Vec<FetchRequest>>> = Arc::new(Mutex::new(vec![]));
+        let fetcher = Arc::new(MockFetcher {
+            responses,
+            requests: Arc::clone(&requests),
+        });
+        let options = MonolithOptions {
+            headers: vec![("Authorization".to_string(), "Bearer secret".to_string())],
+            remove_images: true,
+            silent: true,
+            threads: 2,
+            ..Default::default()
+        };
+        let mut session = Session::new(Some(Cache::new(0, None)), None, options).unwrap();
+        session.set_fetcher(fetcher);
+        session.set_target_origin(&Url::parse("https://a.example/start").unwrap());
+
+        create_monolithic_document(session, "https://b.example/landed".to_string()).unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for req in requests.iter() {
+            assert!(
+                !req.headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+                "unexpected authorization on {}",
+                req.url
+            );
+        }
+    }
 }
 
 //  ███████╗ █████╗ ██╗██╗     ██╗███╗   ██╗ ██████╗
@@ -326,7 +762,16 @@ mod passing {
 #[cfg(test)]
 mod failing {
     use monolith::core::{MonolithError, MonolithOptions};
+    use monolith::net::parse_header;
     use monolith::session::Session;
+
+    #[test]
+    fn reject_malformed_header_strings() {
+        assert!(parse_header("NoColon").is_err());
+        assert!(parse_header(": value").is_err());
+        assert!(parse_header("bad name: value").is_err());
+        assert!(parse_header("X-Test: bad\r\nvalue").is_err());
+    }
 
     #[test]
     fn reject_invalid_header_name() {

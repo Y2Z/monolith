@@ -253,6 +253,7 @@ struct Ctx<'a> {
     credentials: RwLock<Credentials>,
     learned_credentials: Mutex<Credentials>,
     options: &'a MonolithOptions,
+    target_origin: Option<&'a PageOrigin>,
     progress: Option<&'a PrefetchProgress>,
     done: AtomicUsize,
     total: AtomicUsize,
@@ -390,7 +391,6 @@ pub fn is_domain_allowed(url: &Url, options: &MonolithOptions) -> bool {
 const MAX_REDIRECTS: usize = 10;
 
 /// Validates an HTTP header name (RFC 7230 token characters).
-#[cfg(not(feature = "http"))]
 pub(crate) fn is_valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
@@ -420,6 +420,107 @@ pub(crate) fn is_valid_header_value(value: &str) -> bool {
     value
         .bytes()
         .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
+
+/// Parses a `Name: Value` HTTP header string (as passed to `-H` / `--header`).
+pub fn parse_header(header: &str) -> Result<(String, String), String> {
+    let Some((name, value)) = header.split_once(':') else {
+        return Err(format!(
+            "invalid header \"{}\", expected \"Name: Value\"",
+            header
+        ));
+    };
+    let name = name.trim();
+    let value = value.trim();
+    if !is_valid_header_name(name) {
+        return Err(format!("invalid header name \"{}\"", name));
+    }
+    if !is_valid_header_value(value) {
+        return Err(format!("invalid header value for \"{}\"", name));
+    }
+
+    Ok((name.to_string(), value.to_string()))
+}
+
+/// Headers that must only be sent to the target's own origin (never to third-party subresources
+/// or cross-origin redirects).
+pub(crate) fn is_origin_scoped_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("host")
+}
+
+/// Cache key suffix distinguishing requests that carry origin-scoped custom headers
+/// (`Authorization`, `Cookie`, `Host`) from anonymous requests to the same URL.
+pub(crate) fn scoped_headers_cache_key_suffix(
+    options: &MonolithOptions,
+    target_origin: Option<&PageOrigin>,
+    url: &Url,
+    sends_credentials: bool,
+) -> &'static str {
+    if sends_credentials
+        && options
+            .headers
+            .iter()
+            .any(|(name, _)| is_origin_scoped_header(name))
+        && target_origin.is_some_and(|origin| origin.is_same_origin(url))
+    {
+        " [scoped-headers]"
+    } else {
+        ""
+    }
+}
+
+/// Combines two `Cookie` header values, preserving all entries from `base` except those whose
+/// cookie name is overridden by `override_header`.
+pub(crate) fn merge_cookie_headers(base: &str, override_header: &str) -> String {
+    let parse_entries = |header: &str| -> Vec<(String, String)> {
+        header
+            .split(';')
+            .filter_map(|part| {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let name = trimmed
+                    .split_once('=')
+                    .map_or(trimmed, |(name, _)| name)
+                    .trim();
+                (!name.is_empty()).then(|| (name.to_string(), trimmed.to_string()))
+            })
+            .collect()
+    };
+
+    let mut overrides: Vec<(String, String)> = Vec::new();
+    for (name, entry) in parse_entries(override_header) {
+        if let Some(existing) = overrides
+            .iter_mut()
+            .find(|(existing_name, _)| existing_name == &name)
+        {
+            existing.1 = entry;
+        } else {
+            overrides.push((name, entry));
+        }
+    }
+
+    let mut result: Vec<String> = Vec::new();
+    let mut placed: HashSet<String> = HashSet::new();
+    for (name, entry) in parse_entries(base) {
+        if let Some((_, override_entry)) = overrides.iter().find(|(n, _)| n == &name) {
+            if placed.insert(name) {
+                result.push(override_entry.clone());
+            }
+        } else {
+            result.push(entry);
+        }
+    }
+    for (name, entry) in overrides {
+        if !placed.contains(&name) {
+            result.push(entry);
+        }
+    }
+
+    result.join("; ")
 }
 
 fn request_header_pairs(
@@ -527,6 +628,7 @@ fn status_reason(status: u16) -> &'static str {
 fn build_fetch_request_headers(
     options: &MonolithOptions,
     sent_headers: &[(String, String)],
+    allow_origin_scoped: bool,
 ) -> Vec<(String, String)> {
     let mut merged: Vec<(String, String)> = Vec::new();
     let set_header = |headers: &mut Vec<(String, String)>, name: String, value: String| {
@@ -543,11 +645,35 @@ fn build_fetch_request_headers(
     if let Some(user_agent) = &options.user_agent {
         set_header(&mut merged, "user-agent".to_string(), user_agent.clone());
     }
+    for (name, value) in sent_headers {
+        if !name.eq_ignore_ascii_case("origin") {
+            set_header(&mut merged, name.to_ascii_lowercase(), value.clone());
+        }
+    }
     for (name, value) in &options.headers {
-        set_header(&mut merged, name.to_ascii_lowercase(), value.clone());
+        if is_origin_scoped_header(name) && !allow_origin_scoped {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("cookie") {
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|(existing_name, _)| existing_name.eq_ignore_ascii_case("cookie"))
+            {
+                existing.1 = merge_cookie_headers(&existing.1, value);
+            } else {
+                let normalized = merge_cookie_headers("", value);
+                if !normalized.is_empty() {
+                    merged.push(("cookie".to_string(), normalized));
+                }
+            }
+        } else {
+            set_header(&mut merged, name.to_ascii_lowercase(), value.clone());
+        }
     }
     for (name, value) in sent_headers {
-        set_header(&mut merged, name.to_ascii_lowercase(), value.clone());
+        if name.eq_ignore_ascii_case("origin") {
+            set_header(&mut merged, name.to_ascii_lowercase(), value.clone());
+        }
     }
     merged
 }
@@ -687,21 +813,27 @@ impl RawResponse {
 
 /// What was sent and received, the way archives keep it.
 fn create_exchange(
-    options: &MonolithOptions,
     url: &Url,
-    sent_headers: &[(String, String)],
+    merged_headers: &[(String, String)],
     response: &RawResponse,
 ) -> Exchange {
-    let mut request_headers = vec![(
-        "Host".to_string(),
-        url[::url::Position::BeforeHost..::url::Position::AfterPort].to_string(),
-    )];
-    if let Some(user_agent) = &options.user_agent {
-        request_headers.push(("User-Agent".to_string(), user_agent.clone()));
+    let mut request_headers: Vec<(String, String)> = vec![];
+    if !merged_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        request_headers.push((
+            "Host".to_string(),
+            url[::url::Position::BeforeHost..::url::Position::AfterPort].to_string(),
+        ));
     }
-    request_headers.extend(options.headers.iter().cloned());
-    request_headers.push(("Accept".to_string(), "*/*".to_string()));
-    request_headers.extend(sent_headers.iter().cloned());
+    request_headers.extend(merged_headers.iter().cloned());
+    if !merged_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
+    {
+        request_headers.push(("Accept".to_string(), "*/*".to_string()));
+    }
 
     Exchange {
         date: Utc::now(),
@@ -899,6 +1031,7 @@ fn fetch(
         cookies,
         credentials,
         cors,
+        target_origin,
         cancel,
         size_tracker,
         observer,
@@ -948,15 +1081,22 @@ fn fetch(
         },
     );
 
+    let target_origin = target_origin
+        .cloned()
+        .or_else(|| PageOrigin::of(parent_url));
     let mut current_url: Url = url.clone();
     let mut redirects: usize = 0;
-    let (response, sent_headers) = loop {
+    let (response, merged_headers) = loop {
         if is_cancelled(cancel_flag) {
             return Err(MonolithError::Cancelled);
         }
 
         // CORS requests carry credentials only where they're meant to, and say where they're from
         let sends_credentials = cors.is_none_or(|cors| cors.sends_credentials_to(&current_url));
+        let allow_origin_scoped = sends_credentials
+            && target_origin
+                .as_ref()
+                .is_some_and(|origin| origin.is_same_origin(&current_url));
         let mut sent_headers = request_header_pairs(
             cookies.filter(|_| sends_credentials),
             parent_url,
@@ -967,6 +1107,8 @@ fn fetch(
         {
             sent_headers.push(("origin".to_string(), origin.to_string()));
         }
+        let merged_headers =
+            build_fetch_request_headers(options, &sent_headers, allow_origin_scoped);
         let basic_auth = credentials
             .of(&current_url)
             .filter(|_| sends_credentials)
@@ -984,7 +1126,7 @@ fn fetch(
             };
             let fetch_request = FetchRequest {
                 url: current_url.clone(),
-                headers: build_fetch_request_headers(options, &sent_headers),
+                headers: merged_headers.clone(),
                 basic_auth,
                 timeout: (options.timeout > 0).then(|| Duration::from_secs(options.timeout)),
                 insecure: options.insecure,
@@ -1048,7 +1190,6 @@ fn fetch(
         } else {
             #[cfg(feature = "http")]
             {
-                let merged_headers = build_fetch_request_headers(options, &sent_headers);
                 let mut request = client
                     .get(current_url.as_str())
                     .headers(header_map_from_pairs(&merged_headers));
@@ -1101,11 +1242,11 @@ fn fetch(
             .flatten()
             .and_then(|location| current_url.join(location.trim()).ok());
         let Some(next_url) = next_url.filter(|_| status != 304) else {
-            break (response, sent_headers);
+            break (response, merged_headers);
         };
 
         if let Some(exchanges) = exchanges.as_deref_mut() {
-            let mut exchange = create_exchange(options, &current_url, &sent_headers, &response);
+            let mut exchange = create_exchange(&current_url, &merged_headers, &response);
             exchange.body = response
                 .read_body(&cache_key, options, cancel_flag, size_tracker)
                 .unwrap_or_default();
@@ -1149,7 +1290,7 @@ fn fetch(
 
     let exchange: Option<Exchange> = exchanges
         .is_some()
-        .then(|| create_exchange(options, &current_url, &sent_headers, &response));
+        .then(|| create_exchange(&current_url, &merged_headers, &response));
 
     if !options.ignore_errors && response.status() != 200 {
         let status = response.status();
@@ -1303,6 +1444,7 @@ pub struct Requester<'a> {
     pub credentials: &'a Credentials,
     /// For requests made in CORS mode
     pub cors: Option<&'a CorsRequest>,
+    pub(crate) target_origin: Option<&'a PageOrigin>,
     pub(crate) cancel: Option<&'a Arc<AtomicBool>>,
     pub(crate) size_tracker: Option<&'a SizeTracker>,
     pub(crate) observer: Option<&'a EventObserver>,
@@ -1321,6 +1463,7 @@ impl<'a> Requester<'a> {
             cookies,
             credentials,
             cors: None,
+            target_origin: None,
             cancel: None,
             size_tracker: None,
             observer: None,
@@ -1389,6 +1532,7 @@ pub(crate) fn prefetch_assets_with_credentials(
         fetcher,
         cookies,
         credentials,
+        target_origin,
         cancel,
         size_tracker,
         observer,
@@ -1399,7 +1543,12 @@ pub(crate) fn prefetch_assets_with_credentials(
     {
         return (vec![], Credentials::default());
     }
-    jobs.retain(|job| !is_cached(&credentials.cache_key(&job.url)));
+    let effective_origin = target_origin.or(origin);
+    let cache_key_for = |credentials: &Credentials, url: &Url| -> String {
+        credentials.cache_key(url)
+            + scoped_headers_cache_key_suffix(options, effective_origin, url, true)
+    };
+    jobs.retain(|job| !is_cached(&cache_key_for(credentials, &job.url)));
     if jobs.is_empty() {
         return (vec![], Credentials::default());
     }
@@ -1415,7 +1564,7 @@ pub(crate) fn prefetch_assets_with_credentials(
 
     let (tx, rx) = mpsc::channel();
     let mut seen: HashSet<String> = HashSet::new();
-    seen.insert(credentials.cache_key(document_url));
+    seen.insert(cache_key_for(credentials, document_url));
     let ctx = Ctx {
         #[cfg(feature = "http")]
         client,
@@ -1424,6 +1573,7 @@ pub(crate) fn prefetch_assets_with_credentials(
         credentials: RwLock::new(credentials.clone()),
         learned_credentials: Mutex::new(Credentials::default()),
         options,
+        target_origin: effective_origin,
         progress,
         done: AtomicUsize::new(0),
         total: AtomicUsize::new(0),
@@ -1454,7 +1604,7 @@ pub(crate) fn prefetch_assets_with_credentials(
     let learned = learned_credentials.into_inner().unwrap();
     let mut entries: Vec<CacheEntry> = vec![];
     for fetched in rx {
-        let final_key = credentials.cache_key(&fetched.final_url);
+        let final_key = cache_key_for(&credentials, &fetched.final_url);
         let final_url = Some(clean_url(without_credentials(&fetched.final_url)).to_string());
 
         // Session::retrieve_asset() looks assets up by their *request* URL. Keeping where the
@@ -1492,7 +1642,8 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
     if ctx.should_stop() {
         return;
     }
-    let request_key = ctx.credentials.read().unwrap().cache_key(&job.url);
+    let request_key = ctx.credentials.read().unwrap().cache_key(&job.url)
+        + scoped_headers_cache_key_suffix(ctx.options, ctx.target_origin, &job.url, true);
     if !ctx.seen.lock().unwrap().insert(request_key.clone()) {
         return; // Already fetched or in flight
     }
@@ -1514,6 +1665,7 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
             cookies: ctx.cookies,
             credentials: &snapshot,
             cors: None,
+            target_origin: ctx.target_origin,
             cancel: ctx.cancel,
             size_tracker: ctx.size_tracker,
             observer: ctx.observer,

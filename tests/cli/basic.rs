@@ -226,6 +226,22 @@ mod failing {
         // Exit code should be 1
         out.assert().code(1);
     }
+
+    #[test]
+    fn malformed_header() {
+        let mut cmd = crate::cli::monolith();
+        let out = cmd
+            .args(["-H", "NoColon", "data:text/html,<p>hi"])
+            .output()
+            .unwrap();
+
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "Error: invalid header \"NoColon\", expected \"Name: Value\"\n"
+        );
+        assert_eq!(crate::cli::without_metadata(&out.stdout), "");
+        out.assert().code(1);
+    }
 }
 
 #[cfg(test)]

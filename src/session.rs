@@ -168,6 +168,9 @@ pub struct Session {
     /// Origin of the document being saved, None for documents that have none (CORS doesn't
     /// apply to those)
     pub(crate) page_origin: Option<PageOrigin>,
+    /// Origin of the initial target URL: sensitive custom headers (Authorization, Cookie, Host)
+    /// are only sent to this origin
+    pub(crate) target_origin: Option<PageOrigin>,
     /// Whether the document has been put together by a browser (its assets are what the browser
     /// has received)
     pub(crate) is_captured: bool,
@@ -213,19 +216,18 @@ impl Session {
                 header_map.insert(USER_AGENT, value);
             }
             for (name, value) in &options.headers {
-                let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                let _ = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
                     MonolithError::InvalidInput(format!(
                         "invalid header name \"{}\": {}",
                         name, error
                     ))
                 })?;
-                let header_value = HeaderValue::from_str(value).map_err(|error| {
+                let _ = HeaderValue::from_str(value).map_err(|error| {
                     MonolithError::InvalidInput(format!(
                         "invalid header value for \"{}\": {}",
                         name, error
                     ))
                 })?;
-                header_map.insert(header_name, header_value);
             }
             Client::builder()
                 .timeout(Duration::from_secs(if options.timeout > 0 {
@@ -302,6 +304,7 @@ impl Session {
             recorded_urls: Records::default(),
             source_archives: vec![],
             page_origin: None,
+            target_origin: None,
             is_captured: false,
             used_visible_browser: false,
             recorded_headers: HashMap::new(),
@@ -568,9 +571,14 @@ impl Session {
                 .and_then(recorded_content_security_policy);
         }
         self.received_policies.get(&key).cloned().or_else(|| {
-            self.cache
-                .as_ref()
-                .and_then(|cache| cache.policy(&self.credentials.cache_key(url)))
+            let effective_origin = self.target_origin.as_ref().or(self.page_origin.as_ref());
+            let scoped_key = self.credentials.cache_key(url)
+                + net::scoped_headers_cache_key_suffix(&self.options, effective_origin, url, true);
+            self.cache.as_ref().and_then(|cache| {
+                cache
+                    .policy(&scoped_key)
+                    .or_else(|| cache.policy(&self.credentials.cache_key(url)))
+            })
         })
     }
 
@@ -671,6 +679,12 @@ impl Session {
     /// Adds credentials from another store, keeping newer ones for the same origin.
     pub fn add_credentials(&mut self, credentials: &Credentials) {
         self.credentials.extend_from(credentials);
+    }
+
+    /// Pins the origin that receives sensitive custom headers (`Authorization`, `Cookie`, `Host`),
+    /// so saving a redirected URL does not grant those headers to the redirect destination.
+    pub fn set_target_origin(&mut self, url: &Url) {
+        self.target_origin = PageOrigin::of(url);
     }
 
     /// Makes links to other documents lead to files they get saved in: given the file this
@@ -928,6 +942,7 @@ impl Session {
                 cookies: self.cookies.as_deref(),
                 credentials: &self.credentials,
                 cors: None,
+                target_origin: self.target_origin.as_ref().or(self.page_origin.as_ref()),
                 cancel: self.cancel.as_ref(),
                 size_tracker: Some(&self.size_tracker),
                 observer: self.observer.as_ref(),
@@ -1007,7 +1022,23 @@ impl Session {
             .as_ref()
             .map(CorsRequest::cache_key_suffix)
             .unwrap_or_default();
-        let identity_key: String = self.credentials.cache_key(url) + &cors_suffix;
+        let effective_origin = self
+            .target_origin
+            .as_ref()
+            .or(self.page_origin.as_ref())
+            .cloned()
+            .or_else(|| PageOrigin::of(parent_url));
+        let sends_credentials = cors
+            .as_ref()
+            .is_none_or(|cors| cors.sends_credentials_to(url));
+        let request_headers_suffix = net::scoped_headers_cache_key_suffix(
+            &self.options,
+            effective_origin.as_ref(),
+            url,
+            sends_credentials,
+        );
+        let identity_key: String =
+            self.credentials.cache_key(url) + &cors_suffix + request_headers_suffix;
 
         if url.scheme() == "data" {
             let (media_type, charset, data) = parse_data_url(url);
@@ -1313,6 +1344,7 @@ impl Session {
                     cookies: self.cookies.as_deref(),
                     credentials: &self.credentials,
                     cors: cors.as_ref(),
+                    target_origin: self.target_origin.as_ref().or(self.page_origin.as_ref()),
                     cancel: self.cancel.as_ref(),
                     size_tracker: Some(&self.size_tracker),
                     observer: self.observer.as_ref(),
@@ -1360,8 +1392,18 @@ impl Session {
 
             // Add retrieved resource to cache
             if let Some(cache) = self.cache.as_mut() {
-                let new_cache_key: String =
-                    self.credentials.cache_key(&response_url) + &cors_suffix;
+                let response_sends_credentials = cors
+                    .as_ref()
+                    .is_none_or(|cors| cors.sends_credentials_to(&response_url));
+                let response_headers_suffix = net::scoped_headers_cache_key_suffix(
+                    &self.options,
+                    effective_origin.as_ref(),
+                    &response_url,
+                    response_sends_credentials,
+                );
+                let new_cache_key: String = self.credentials.cache_key(&response_url)
+                    + &cors_suffix
+                    + response_headers_suffix;
                 let final_url: String = clean_url(without_credentials(&response_url)).to_string();
                 // What was asked for is worth keeping along with where it ended up
                 if new_cache_key != identity_key {

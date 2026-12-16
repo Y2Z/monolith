@@ -876,6 +876,9 @@ pub fn create_monolithic_document(mut session: Session, target: String) -> Monol
 
     // Credentials go along with requests from now on, and never into what gets saved
     let mut target_url = session.take_credentials(&parse_target(&target)?);
+    if session.target_origin.is_none() {
+        session.target_origin = PageOrigin::of(&target_url);
+    }
 
     if session.uses_archives() {
         // Everything comes from archives, nothing from anywhere else
@@ -1052,6 +1055,9 @@ pub fn probe_target(mut session: Session, target: &str) -> Result<ProbedTarget, 
     session.check_abort()?;
 
     let target_url = session.take_credentials(&parse_target(target)?);
+    if session.target_origin.is_none() {
+        session.target_origin = PageOrigin::of(&target_url);
+    }
 
     if session.uses_archives() {
         let archive = archive_with(&session, &target_url)?;
