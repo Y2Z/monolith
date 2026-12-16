@@ -32,7 +32,7 @@ pub use crate::core::{
 };
 pub use crate::net::{
     AssetKind, Credentials, DiscoveredAsset, FetchRequest, FetchResponse, Fetcher,
-    PrefetchProgress, discover_css_assets, discover_html_assets,
+    PrefetchProgress, discover_css_assets, discover_html_assets, parse_header,
 };
 pub use crate::replay::{CapturedAsset, CapturedPage, HttpDetails, Redirect, SNAPSHOT_SCRIPT};
 pub use crate::session::{EventObserver, MonolithEvent, OutputOpener, Records, Session};

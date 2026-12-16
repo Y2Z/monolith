@@ -129,6 +129,76 @@ fn sends_specified_cookies_and_user_agent() {
 }
 
 #[test]
+fn sends_custom_headers_and_scopes_sensitive_ones() {
+    with_each_browser(|browser| {
+        let third_party = Server::new(&[("/third.png", "image/png", b"\x89PNG")]);
+        let third_party_url = third_party
+            .url("/third.png")
+            .replace("127.0.0.1", "localhost");
+        let page = format!(
+            "<!doctype html><title>t</title><img src=\"{}\">",
+            third_party_url
+        );
+        let server = Server::with_responder(Box::new(move |request| match request.path.as_str() {
+            "/" => (200, "text/html", page.clone().into_bytes()),
+            _ => (404, "text/plain", b"Not Found".to_vec()),
+        }));
+        let workspace = Workspace::new(browser);
+        let cookies = workspace.directory.path().join("cookies.txt");
+        std::fs::write(
+            &cookies,
+            "# Netscape HTTP Cookie File\n\
+             127.0.0.1\tFALSE\t/\tFALSE\t0\tfresh\tfromfile\n\
+             127.0.0.1\tFALSE\t/\tFALSE\t0\tkept\tyes\n",
+        )
+        .unwrap();
+
+        let html = workspace.render(
+            &server.url("/"),
+            &[
+                "-C",
+                cookies.to_str().unwrap(),
+                "-H",
+                "Accept-Language: de-DE",
+                "-H",
+                "Authorization: Bearer secret-token",
+                "-H",
+                "Cookie: fresh=override; extra=1",
+            ],
+        );
+
+        assert!(!html.contains("data-monolith-url"));
+
+        let own_requests = server.requests();
+        let own = own_requests.iter().find(|r| r.path == "/").unwrap();
+        assert_eq!(own.authorization, "Bearer secret-token");
+        assert!(
+            own.headers
+                .iter()
+                .any(|(name, value)| { name == "accept-language" && value == "de-DE" })
+        );
+        assert!(own.cookie.contains("fresh=override"), "{}", own.cookie);
+        assert!(own.cookie.contains("kept=yes"), "{}", own.cookie);
+        assert!(own.cookie.contains("extra=1"), "{}", own.cookie);
+        assert!(!own.cookie.contains("fromfile"), "{}", own.cookie);
+
+        let third_requests = third_party.requests();
+        let third = third_requests
+            .iter()
+            .find(|r| r.path == "/third.png")
+            .unwrap();
+        assert!(
+            third
+                .headers
+                .iter()
+                .any(|(name, value)| { name == "accept-language" && value == "de-DE" })
+        );
+        assert!(third.authorization.is_empty(), "{}", third.authorization);
+        assert!(third.cookie.is_empty(), "{}", third.cookie);
+    });
+}
+
+#[test]
 fn freezes_captures_with_cookies() {
     with_each_browser(|browser| {
         let server = Server::new(&[

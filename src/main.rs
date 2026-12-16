@@ -19,7 +19,7 @@ use monolith::core::{
     output_file_pattern, parse_target, print_error_message, probe_target, read_archives,
     untitled_name,
 };
-use monolith::net::Credentials;
+use monolith::net::{Credentials, parse_header};
 use monolith::session::{Records, Session};
 use url::Url;
 
@@ -79,6 +79,12 @@ struct Cli {
     /// Remove fonts
     #[arg(short = 'f', long)]
     remove_fonts: bool,
+
+    /// Send custom HTTP header (e.g. "Accept-Language: en-US"); can be given more than once;
+    /// Authorization, Cookie, and Host are only sent to the target's origin (Host is not
+    /// supported with -B)
+    #[arg(short = 'H', long = "header", value_name = "Name: Value")]
+    headers: Vec<String>,
 
     /// Remove images
     #[arg(short = 'i', long)]
@@ -367,6 +373,12 @@ fn main() {
             temp_cache_file,
         );
     }
+    for raw_header in &cli.headers {
+        match parse_header(raw_header) {
+            Ok(header) => options.headers.push(header),
+            Err(error) => exit(&error, temp_cache_file),
+        }
+    }
     let stdin_count = cli.targets.iter().filter(|target| *target == "-").count();
     if cli.browser && stdin_count > 0 {
         exit("browser can't be used with STDIN", temp_cache_file);
@@ -510,7 +522,22 @@ fn main() {
                     }
                 },
             };
-            let identity = url.as_ref().map(|url| credentials.cache_key(url));
+            let mut identity = url.as_ref().map(|url| credentials.cache_key(url));
+            if let (Some(id), Some(probed_url)) = (identity.as_mut(), url.as_ref()) {
+                let has_scoped = options.headers.iter().any(|(name, _)| {
+                    name.eq_ignore_ascii_case("authorization")
+                        || name.eq_ignore_ascii_case("cookie")
+                        || name.eq_ignore_ascii_case("host")
+                });
+                let effective_url = original_url.as_ref().unwrap_or(probed_url);
+                if has_scoped
+                    && matches!(effective_url.scheme(), "http" | "https")
+                    && matches!(probed_url.scheme(), "http" | "https")
+                    && effective_url.origin() == probed_url.origin()
+                {
+                    id.push_str(" [scoped-headers]");
+                }
+            }
             // Same document given twice (or redirected to) gets saved once
             if identity.is_some() && claims.iter().any(|claim| claim.identity == identity) {
                 continue;
@@ -559,6 +586,9 @@ fn main() {
             };
             // It gets saved from where it has turned out to be, as whoever it was asked for as
             session.add_credentials(&claim.credentials);
+            if let Some(original_url) = &claim.original_url {
+                session.set_target_origin(original_url);
+            }
             session.link_files(Path::new(&claim.path), &files);
             let path = claim.path.clone();
             session.set_destination(Box::new(move |_| {

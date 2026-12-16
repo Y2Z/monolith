@@ -1,5 +1,6 @@
 mod captured_response;
 mod cookie_to_json;
+mod custom_headers;
 mod decode_bytes;
 mod destination_of;
 mod devtools_arguments;
