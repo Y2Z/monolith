@@ -24,6 +24,7 @@ include = [
     "assets/icon/icon-128.png",
     "assets/icon/icon.ico",
     "assets/scripts/replay.js",
+    "man/monolith.1",
 ]
 license = "0BSD"
 
