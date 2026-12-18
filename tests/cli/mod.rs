@@ -9,6 +9,7 @@ mod cycles;
 mod data_url;
 mod http_encoding;
 mod local_files;
+mod man_page;
 mod mhtml;
 mod noscript;
 mod source_maps;

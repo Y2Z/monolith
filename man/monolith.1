@@ -1,0 +1,418 @@
+.TH MONOLITH 1 "2026-12-18" "monolith 3.0.0" "User Commands"
+.SH NAME
+monolith \- save complete web pages as a single file
+.SH SYNOPSIS
+.B monolith
+.RI [ OPTIONS ]
+.IR TARGETS ...
+.SH DESCRIPTION
+.B monolith
+bundles a web page together with its stylesheets, images, fonts, scripts,
+frames, and other assets into a single self-contained file.
+.PP
+Each entry in
+.I TARGETS
+may be an HTTP(S) URL, a
+.I data:
+URL, a local HTML/MHTML/WARC/HAR/WebArchive file path, or
+.B \-
+to read HTML from standard input.
+When several targets are given, each document is saved into its own file and
+links between them are rewritten to point to those local files so they can be
+browsed offline.
+When saving to WARC or WARCGZ, all targets are written into a single archive.
+.PP
+Existing files are never overwritten: if the destination path already exists,
+.B monolith
+saves under a numbered name (such as
+.IR "Page (2).html" ).
+.PP
+Pages are saved with their Content Security Policy preserved and rewritten to
+allow only the assets embedded in the document, tightened further by options
+such as
+.BR \-I ,
+.BR \-j ,
+.BR \-s ,
+.BR \-f ,
+and
+.BR \-i .
+.SH OPTIONS
+.TP
+.BR \-a ", " \-\-archive " " \fIcrawl.warc\fR
+Take everything from the given archive (WARC, HAR, MHTML, or WebArchive)
+without going online.
+Targets are URLs of pages inside the archive.
+May be given more than once.
+Cannot be combined with
+.B \-B
+or standard input.
+.TP
+.BR \-b ", " \-\-base\-url " " \fIurl\fR
+Set a custom base URL for resolving relative links and assets (for example
+when reading HTML from standard input).
+Does not apply to replayed browser captures.
+.TP
+.BR \-B ", " \-\-browser
+Render each target in an installed Firefox- or Chromium-based browser before
+saving it.
+The browser runs headless from a clean temporary profile that is deleted
+afterwards, with no access to your personal profile, cookies, or history.
+See
+.B BROWSER MODE
+and
+.B ENVIRONMENT
+below.
+.TP
+.BR \-C ", " \-\-cookie\-file " " \fIcookies.txt\fR
+Read cookies from a Netscape HTTP Cookie File.
+Expired cookies are ignored, and matching cookies are sent according to their
+domain, path, and
+.I Secure
+attributes.
+.TP
+.BR \-d ", " \-\-domain " " \fIdomain\fR
+Forbid retrieving assets from the specified domain (and its subdomains when
+prefixed with a dot, e.g.\&
+.IR .example.com ).
+May be given more than once.
+Inverted by
+.BR \-W .
+.TP
+.BR \-e ", " \-\-ignore\-errors
+Ignore network and HTTP status errors when retrieving assets.
+.TP
+.BR \-E ", " \-\-encoding " " \fIcharset\fR
+Enforce a custom output character encoding (e.g.\&
+.IR UTF\-8 ).
+.TP
+.BR \-F ", " \-\-format " " \fIformat\fR
+Set the output format:
+.B HTML
+(default),
+.BR MHTML ,
+.BR WARC ,
+or
+.B WARCGZ
+(WARC compressed record by record).
+.TP
+.BR \-f ", " \-\-remove\-fonts
+Exclude web fonts from the saved document.
+.TP
+.BR \-H ", " \-\-header " " "\fIName: Value\fR"
+Send a custom HTTP request header (for example
+.IR "Accept\-Language: en\-US" ).
+May be given more than once.
+Works in both direct HTTP mode and
+.B \-B
+browser mode.
+To prevent credential leaks to third-party hosts,
+.BR Authorization ,
+.BR Cookie ,
+and
+.B Host
+headers are only sent to the target's own origin (never to third-party
+subresources or cross-origin redirects).
+When combined with
+.BR \-C ,
+.B Cookie
+entries from
+.B \-H
+are merged onto matching cookie-file entries for the target, with
+.B \-H
+taking precedence on overlapping cookie names.
+Custom
+.B Host
+headers are not supported with
+.BR \-B .
+.TP
+.BR \-i ", " \-\-remove\-images
+Exclude images from the saved document.
+.TP
+.BR \-I ", " \-\-isolate
+Cut the saved document off from the Internet by adding a strict Content
+Security Policy that blocks external requests.
+.TP
+.BR \-j ", " \-\-remove\-js
+Remove JavaScript from the saved document.
+When combined with
+.BR \-B ,
+the browser still executes the page's scripts while rendering, and
+.B monolith
+saves a frozen copy of the rendered DOM without scripts.
+.TP
+.BR \-k ", " \-\-insecure
+Accept invalid X.509 (TLS) certificates.
+.TP
+.BR \-n ", " \-\-unwrap\-noscript
+Replace
+.I <noscript>
+elements with their contents.
+.TP
+.BR \-o ", " \-\-output " " \fIpath\fR
+Write output to
+.IR path ,
+or use
+.B \-
+for standard output.
+Placeholders
+.BR %title% ,
+.BR %url% ,
+.BR %timestamp% ,
+and
+.B %extension%
+are expanded.
+Directory paths (ending with a slash or having no file extension) save files
+named
+.I %title%.%extension%
+inside that directory.
+Defaults to
+.IR %title%.%extension% .
+.TP
+.BR \-q ", " \-\-quiet
+Suppress informational and error messages on standard error.
+.TP
+.BR \-r ", " \-\-remove " " \fIselector\fR
+Remove elements matching the given CSS selector (e.g.\&
+.I "audio,video"
+or
+.IR "main div iframe" )
+from the document before embedding assets.
+May be given more than once.
+.TP
+.BR \-S ", " \-\-simplify
+Save a simplified, reader-mode version of the page containing only the main
+article.
+Always produces a frozen copy when combined with
+.BR \-B .
+.TP
+.BR \-s ", " \-\-remove\-styles
+Exclude stylesheets and inline styles from the saved document.
+.TP
+.BR \-t ", " \-\-timeout " " \fIseconds\fR
+Set the per-request network timeout in seconds (default:
+.BR 120 ).
+.TP
+.BR \-u ", " \-\-user\-agent " " \fIstring\fR
+Set a custom
+.I User\-Agent
+string.
+In
+.B \-B
+mode, this overrides the browser's own identity (including
+.IR navigator.userAgent ).
+.TP
+.BR \-w ", " \-\-wipe " " \fIselector\fR
+Wipe elements matching the given CSS selector, emptying their contents or
+sources while keeping the nodes in the DOM (e.g.\&
+.I a
+turns links into plain text;
+.I img,iframe
+strips their sources).
+May be given more than once.
+.TP
+.BR \-W ", " \-\-whitelist
+Only retrieve assets from domains specified with
+.BR \-d / \-\-domain .
+Requires at least one
+.B \-d
+option.
+.TP
+.BR \-h ", " \-\-help
+Print usage information and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit.
+.SH "BROWSER MODE"
+With
+.BR \-B ,
+.B monolith
+launches an installed Firefox- or Chromium-based browser (preferring Firefox by
+default), obeys the same
+.BR \-d ,
+.BR \-W ,
+.BR \-i ,
+.BR \-f ,
+.BR \-s ,
+.BR \-k ,
+.BR \-C ,
+.BR \-H ,
+and
+.B \-u
+rules, scrolls the page to trigger lazy-loaded content, and captures both the
+rendered DOM and network responses.
+.PP
+For anonymous HTML captures without
+.B \-j
+or
+.BR \-S ,
+the saved page keeps its JavaScript together with an offline replay shim that
+serves captured responses without network access.
+To avoid embedding private API responses or session tokens into saved files,
+captures that use
+.BR \-C ,
+HTTP/URL credentials,
+.B Authorization
+or
+.B Cookie
+headers, or a visible challenge window automatically fall back to saving a
+frozen DOM snapshot instead (unless
+.B MONOLITH_BROWSER_UNSAFE_REPLAY
+is enabled).
+.PP
+If a page presents a bot/CAPTCHA challenge that does not solve itself
+headlessly, the browser reopens in a visible window and waits for you to solve
+it (unless
+.B MONOLITH_BROWSER_NO_WINDOW
+is set).
+.SH ENVIRONMENT
+.TP
+.B MONOLITH_BROWSER
+Path to a specific Firefox- or Chromium-based browser executable (such as
+Firefox, LibreWolf, GNU IceCat, Chromium, Chrome, Brave, Vivaldi, Opera, or
+Edge) to use with
+.BR \-B .
+.TP
+.B MONOLITH_BROWSER_COLOR_SCHEME
+Preferred color scheme for
+.B \-B
+mode:
+.BR dark ,
+.BR light ,
+or
+.B auto
+(default: follow system preference).
+.TP
+.B MONOLITH_BROWSER_DISABLE_JS
+Set to
+.B 1
+(or
+.BR true ,
+.BR yes ,
+.BR on )
+to keep the browser from executing JavaScript while loading the page in
+.B \-B
+mode (separate from
+.BR \-j ,
+which strips scripts from the saved document).
+.TP
+.B MONOLITH_BROWSER_NO_WINDOW
+Set to
+.B 1
+(or
+.BR true ,
+.BR yes ,
+.BR on )
+to fail instead of opening a visible browser window when a page presents a
+challenge.
+.TP
+.B MONOLITH_BROWSER_SCROLL_LIMIT
+Maximum number of viewport heights to scroll through before capturing in
+.B \-B
+mode (default:
+.BR 30 ;
+set to
+.B 0
+to disable scrolling).
+.TP
+.B MONOLITH_BROWSER_UNSAFE_REPLAY
+Set to
+.B 1
+(or
+.BR true ,
+.BR yes ,
+.BR on )
+to keep JavaScript replay enabled on authenticated or cookie-bearing
+.B \-B
+captures instead of freezing them.
+Note that the resulting HTML file may contain sensitive API responses or tokens
+returned to the page.
+.TP
+.B MONOLITH_BROWSER_VIEWPORT
+Viewport dimensions for
+.B \-B
+mode as
+.IB WIDTH x HEIGHT
+(default:
+.IR 1920x1080 ).
+.TP
+.BR http_proxy ", " https_proxy ", " no_proxy
+Standard proxy configuration environment variables (also recognized in
+uppercase).
+.SH "EXIT STATUS"
+.TP
+.B 0
+All targets were saved successfully.
+.TP
+.B 1
+An error occurred while reading inputs, fetching resources, rendering in a
+browser, or writing output.
+.TP
+.B 2
+Invalid command-line syntax.
+.TP
+.B 130
+Interrupted by
+.B SIGINT
+(Ctrl+C); temporary cache files and any browser process are cleaned up before
+exiting.
+.SH EXAMPLES
+Save a web page to a file named after its title:
+.PP
+.RS
+.EX
+monolith https://example.com
+.EE
+.RE
+.PP
+Save a dynamic JavaScript page using an installed browser:
+.PP
+.RS
+.EX
+monolith \-B https://example.com \-o example.html
+.EE
+.RE
+.PP
+Save several pages into a directory with offline links between them:
+.PP
+.RS
+.EX
+monolith https://example.com/ https://example.com/about \-o saved/
+.EE
+.RE
+.PP
+Archive multiple pages into a compressed WARC file, then extract a single page
+offline:
+.PP
+.RS
+.EX
+monolith \-F WARCGZ https://example.com/ https://example.com/about \-o site.warc.gz
+monolith \-a site.warc.gz https://example.com/about \-o about.html
+.EE
+.RE
+.PP
+Save a page with custom headers, isolated from the network, without images or
+fonts:
+.PP
+.RS
+.EX
+monolith \-I \-i \-f \-H "Accept\-Language: en\-US" https://example.com \-o clean.html
+.EE
+.RE
+.PP
+Read HTML from standard input and write the bundled result to standard output:
+.PP
+.RS
+.EX
+cat page.html | monolith \-b https://example.com/ \- \-o \- > bundled.html
+.EE
+.RE
+.SH AUTHOR
+Written by Sunshine and contributors.
+.SH "REPORTING BUGS"
+Report issues at
+.IR https://github.com/Y2Z/monolith/issues .
+.SH LICENSE
+0BSD (Zero-Clause BSD).
+.SH "SEE ALSO"
+.BR curl (1),
+.BR wget (1)
