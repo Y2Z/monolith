@@ -2,6 +2,7 @@ use cssparser::{
     ParseError, Parser, SourcePosition, Token, serialize_identifier, serialize_string,
 };
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
+use std::borrow::Cow;
 
 use crate::core::{MonolithOutputFormat, declared_encoding, print_error_message};
 use crate::cors::RequestMode;
@@ -32,6 +33,115 @@ const CSS_PROPS_WITH_IMAGE_URLS: &[&str] = &[
     "suffix",
     "symbols",
 ];
+
+/// Attributes that don't keep their values: those become data URLs, absolute URLs, or have
+/// what they point at embedded (see AttributeSelector)
+pub(crate) const REWRITTEN_ATTRIBUTES: [&str; 9] = [
+    "action",
+    "background",
+    "data",
+    "href",
+    "poster",
+    "src",
+    "srcdoc",
+    "srcset",
+    "style",
+];
+/// Attribute that elements get the numbers of attribute selectors they match in
+/// (see AttributeSelector)
+pub(crate) const MATCHES_ATTRIBUTE: &str = "data-monolith-matches";
+
+#[derive(PartialEq, Eq, Hash)]
+enum AttributeOperator {
+    /// =
+    Equal,
+    /// ~=
+    Includes,
+    /// |=
+    DashMatch,
+    /// ^=
+    Prefix,
+    /// $=
+    Suffix,
+    /// *=
+    Substring,
+}
+
+/// Attribute selector that tests the value of an attribute that gets rewritten,
+/// e.g. [src$="logo.png"]. Once the attribute has a data URL or an absolute URL in it, the test
+/// would come out different, so elements also get marked with the selector's number if what
+/// they had in the attribute matches (see html::walk_contents()). The selector then matches
+/// either one: elements that scripts add later only have what they have.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) struct AttributeSelector {
+    name: String,
+    operator: AttributeOperator,
+    /// In lowercase if the selector is case-insensitive
+    value: String,
+    is_case_insensitive: bool,
+}
+
+impl AttributeSelector {
+    /// Parses what's in [], if it tests the value of an attribute that gets rewritten
+    fn parse(parser: &mut Parser) -> Result<Self, ParseError<()>> {
+        let name = parser.expect_ident()?.to_ascii_lowercase();
+        if !REWRITTEN_ATTRIBUTES.contains(&name.as_str()) {
+            return Err(ParseError::unexpected_token());
+        }
+        let operator = match parser.next()? {
+            Token::Delim('=') => AttributeOperator::Equal,
+            Token::IncludeMatch => AttributeOperator::Includes,
+            Token::DashMatch => AttributeOperator::DashMatch,
+            Token::PrefixMatch => AttributeOperator::Prefix,
+            Token::SuffixMatch => AttributeOperator::Suffix,
+            Token::SubstringMatch => AttributeOperator::Substring,
+            _ => return Err(ParseError::unexpected_token()),
+        };
+        let value = parser.expect_ident_or_string()?.to_string();
+        let is_case_insensitive = match parser.try_parse(|parser| parser.expect_ident_cloned()) {
+            Ok(flag) if flag.eq_ignore_ascii_case("i") => true,
+            Ok(flag) if !flag.eq_ignore_ascii_case("s") => {
+                return Err(ParseError::unexpected_token());
+            }
+            _ => false,
+        };
+
+        Ok(AttributeSelector {
+            name,
+            operator,
+            value: match is_case_insensitive {
+                true => value.to_ascii_lowercase(),
+                false => value,
+            },
+            is_case_insensitive,
+        })
+    }
+
+    /// Whether the selector matches an element that has given value in given attribute
+    pub(crate) fn matches(&self, name: &str, value: &str) -> bool {
+        if name != self.name {
+            return false;
+        }
+
+        let value: Cow<str> = match self.is_case_insensitive {
+            true => Cow::Owned(value.to_ascii_lowercase()),
+            false => Cow::Borrowed(value),
+        };
+        let wanted: &str = &self.value;
+        match self.operator {
+            AttributeOperator::Equal => value == wanted,
+            AttributeOperator::Includes => {
+                value.split_ascii_whitespace().any(|item| item == wanted)
+            }
+            AttributeOperator::DashMatch => value
+                .strip_prefix(wanted)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-')),
+            AttributeOperator::Prefix => !wanted.is_empty() && value.starts_with(wanted),
+            AttributeOperator::Suffix => !wanted.is_empty() && value.ends_with(wanted),
+            AttributeOperator::Substring => !wanted.is_empty() && value.contains(wanted),
+        }
+    }
+}
 
 pub fn embed_css(session: &mut Session, document_url: &Url, css: &str) -> String {
     let mut parser = Parser::new(css);
@@ -233,6 +343,16 @@ fn url_mode(rule_name: &str) -> RequestMode {
     }
 }
 
+/// Number of the attribute selector, the same one for the same selector
+fn attribute_selector_number(session: &mut Session, selector: AttributeSelector) -> usize {
+    let next_number = session.attribute_selectors.len();
+
+    *session
+        .attribute_selectors
+        .entry(selector)
+        .or_insert(next_number)
+}
+
 pub fn process_css(
     session: &mut Session,
     document_url: &Url,
@@ -283,6 +403,23 @@ pub fn process_css(
                     result.push('{');
                     "}"
                 };
+
+                // Attribute selectors that test what's about to get rewritten also match by the
+                // number that elements get for having had it (see AttributeSelector)
+                if closure == "]"
+                    && let Ok(selector) = parser
+                        .try_parse(|parser| parser.parse_nested_block(AttributeSelector::parse))
+                {
+                    // The selector is going in as it was, its "[" included
+                    result.pop();
+                    result.push_str(&format!(
+                        ":is({}, [{}~=\"{}\"])",
+                        parser.slice_from(token_offset),
+                        MATCHES_ATTRIBUTE,
+                        attribute_selector_number(session, selector)
+                    ));
+                    continue;
+                }
 
                 // What's inside of @font-face blocks is about fonts, all the way down
                 let block_rule: &str = if curr_rule == FONT_FACE_RULE {

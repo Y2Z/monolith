@@ -1,4 +1,5 @@
 mod archives;
+mod attribute_selectors;
 mod base_url;
 mod basic;
 mod browser;

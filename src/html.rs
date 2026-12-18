@@ -10,6 +10,7 @@ use html5ever::{parse_document, parse_fragment};
 use markup5ever_rcdom::{Handle, Node, NodeData, RcDom, SerializableHandle};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::default::Default;
 use std::io::{self, Write};
 use std::rc::Rc;
@@ -20,7 +21,9 @@ use crate::core::{
 };
 use crate::cors::{PageOrigin, RequestMode};
 use crate::csp::{Destination, Inline, Policies, Policy, Request, Restrictions};
-use crate::css::{embed_css, embed_stylesheet};
+use crate::css::{
+    AttributeSelector, MATCHES_ATTRIBUTE, REWRITTEN_ATTRIBUTES, embed_css, embed_stylesheet,
+};
 use crate::js::{attr_is_event_handler, escape_script_end_tag};
 use crate::net::without_credentials;
 use crate::replay::rewrite_imports;
@@ -1627,6 +1630,7 @@ pub struct OuterDocument {
     policies: Policies,
     names_elements: bool,
     remove_js: bool,
+    attribute_selectors: HashMap<AttributeSelector, usize>,
 }
 
 /// Makes given policies the ones of the document that's about to be processed.
@@ -1643,6 +1647,8 @@ pub fn enter_document(session: &mut Session, dom: &RcDom, policies: Policies) ->
         policies: std::mem::replace(&mut session.content_security, policies),
         names_elements: session.names_elements,
         remove_js: session.options.remove_js,
+        // Stylesheets of documents only apply to their own elements
+        attribute_selectors: std::mem::take(&mut session.attribute_selectors),
     };
     // Documents have the policies of what they're in, once saved (see csp.rs)
     session.names_elements = session.names_elements
@@ -1669,6 +1675,7 @@ pub fn leave_document(session: &mut Session, dom: &RcDom, n: usize, outer: Outer
     session.content_security = outer.policies;
     session.names_elements = outer.names_elements;
     session.options.remove_js = outer.remove_js;
+    session.attribute_selectors = outer.attribute_selectors;
 }
 
 /// Where the document's BASE element points, if it does, and its policies allow it.
@@ -1723,9 +1730,7 @@ fn embed_srcdoc(session: &mut Session, document_url: &Url, srcdoc: &str) -> Stri
     let environment_encoding = session.environment_encoding.replace(UTF_8);
     // What's in it isn't anything that could be referencing itself, so it goes past the check
     // that the document itself would get stopped by (it has the URL of what it's in)
-    for child_node in frame_dom.document.children.borrow().iter() {
-        walk(session, &frame_url, child_node);
-    }
+    walk_contents(session, &frame_url, &frame_dom.document);
     session.environment_encoding = environment_encoding;
     leave_document(session, &frame_dom, inherited, outer);
 
@@ -2065,6 +2070,59 @@ pub fn retrieve_and_embed_asset(
     }
 }
 
+/// Elements of the tree that have attributes which get rewritten, along with those attributes
+fn rewritten_attributes(node: &Handle) -> Vec<(Handle, Vec<Attribute>)> {
+    let mut elements = vec![];
+
+    if let NodeData::Element { attrs, .. } = &node.data {
+        let attrs: Vec<Attribute> = attrs
+            .borrow()
+            .iter()
+            .filter(|attr| {
+                attr.name.ns == ns!() && REWRITTEN_ATTRIBUTES.contains(&attr.name.local.as_ref())
+            })
+            .cloned()
+            .collect();
+        if !attrs.is_empty() {
+            elements.push((node.clone(), attrs));
+        }
+    }
+    for child_node in node.children.borrow().iter() {
+        elements.extend(rewritten_attributes(child_node));
+    }
+
+    elements
+}
+
+/// Walks what's in the document (or in a fragment of one), then gives its elements the numbers
+/// of attribute selectors that match what they had before (see css::AttributeSelector).
+/// Stylesheets can come after the elements they apply to, which is why that's done last.
+fn walk_contents(session: &mut Session, document_url: &Url, document: &Handle) {
+    let elements: Vec<(Handle, Vec<Attribute>)> = rewritten_attributes(document);
+
+    for child_node in document.children.borrow().iter() {
+        walk(session, document_url, child_node);
+    }
+
+    for (element, attrs) in elements {
+        let mut numbers: Vec<usize> = session
+            .attribute_selectors
+            .iter()
+            .filter(|(selector, _)| {
+                attrs
+                    .iter()
+                    .any(|attr| selector.matches(&attr.name.local, &attr.value))
+            })
+            .map(|(_, number)| *number)
+            .collect();
+        if !numbers.is_empty() {
+            numbers.sort();
+            let numbers: Vec<String> = numbers.iter().map(usize::to_string).collect();
+            set_node_attr(&element, MATCHES_ATTRIBUTE, Some(numbers.join(" ")));
+        }
+    }
+}
+
 pub fn walk(session: &mut Session, document_url: &Url, node: &Handle) {
     if session.should_stop() {
         return;
@@ -2079,9 +2137,7 @@ pub fn walk(session: &mut Session, document_url: &Url, node: &Handle) {
             };
 
             // Dig deeper
-            for child_node in node.children.borrow().iter() {
-                walk(session, document_url, child_node);
-            }
+            walk_contents(session, document_url, node);
 
             session.leave_expansion(&expansion_key);
         }
@@ -2941,9 +2997,7 @@ pub fn walk(session: &mut Session, document_url: &Url, node: &Handle) {
                     process_noscript_contents(node, |fragment| {
                         // This fragment is part of the current document, not a document of its
                         // own, so it doesn't need its own expansion scope
-                        for child_node in fragment.document.children.borrow().iter() {
-                            walk(session, document_url, child_node);
-                        }
+                        walk_contents(session, document_url, &fragment.document);
                     });
                 }
                 _ => {}

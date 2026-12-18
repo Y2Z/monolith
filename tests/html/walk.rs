@@ -1121,4 +1121,197 @@ mod passing {
             "{output}"
         );
     }
+
+    #[test]
+    fn attribute_selectors_match_what_attributes_had() {
+        let url: Url = Url::parse("https://example.com/page.html").unwrap();
+        // Stylesheets can come after what they apply to
+        let html = "<img src=\"/img/logo.svg\"><a href=\"/docs/\">Docs</a>\
+            <style>\
+                img[src$=\"logo.svg\"] { outline: 4px solid red }\
+                img[src^=\"data:\"] { border: 5px solid }\
+                a[href^=\"/docs\"] { color: red }\
+            </style>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.add_asset(
+            &Url::parse("https://example.com/img/logo.svg").unwrap(),
+            &b"<svg/>".to_vec(),
+            "image/svg+xml".to_string(),
+            "".to_string(),
+        );
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        assert_eq!(
+            serialized(&dom),
+            "<html><head></head><body>\
+                <img src=\"data:image/svg+xml,%3Csvg/%3E\" data-monolith-matches=\"0\">\
+                <a href=\"https://example.com/docs/\" data-monolith-matches=\"2\">Docs</a>\
+                <style>\
+                    img:is([src$=\"logo.svg\"], [data-monolith-matches~=\"0\"]) \
+                    { outline: 4px solid red }\
+                    img:is([src^=\"data:\"], [data-monolith-matches~=\"1\"]) \
+                    { border: 5px solid }\
+                    a:is([href^=\"/docs\"], [data-monolith-matches~=\"2\"]) { color: red }\
+                </style>\
+            </body></html>"
+        );
+    }
+
+    #[test]
+    fn attribute_selectors_operators_and_flags() {
+        let url: Url = Url::parse("https://example.com/").unwrap();
+
+        for (selector, href, matches) in [
+            ("[href=\"/a.pdf\"]", "/a.pdf", true),
+            ("[href=\"/a.pdf\"]", "/b/a.pdf", false),
+            ("[href~=\"b\"]", "a b c", true),
+            ("[href~=\"b c\"]", "a b c", false),
+            ("[href~=\"\"]", "a b c", false),
+            ("[href|=\"en\"]", "en-US", true),
+            ("[href|=\"en\"]", "english", false),
+            ("[href|=\"\"]", "en-US", false),
+            ("[href|=\"\"]", "-en", true),
+            ("[href^=\"/docs\"]", "/docs/a", true),
+            ("[href^=\"\"]", "/docs/a", false),
+            ("[href$=\".PDF\" i]", "/a.pdf", true),
+            ("[href$=\".PDF\"]", "/a.pdf", false),
+            ("[href$=\".PDF\" s]", "/a.pdf", false),
+            ("[HREF*=docs]", "/a/docs/b", true),
+            ("[href*=\"\"]", "/a/docs/b", false),
+        ] {
+            let html = format!("<style>a{} {{}}</style><a href=\"{}\"></a>", selector, href);
+            let mut session: Session = Session::new(
+                None,
+                None,
+                MonolithOptions {
+                    silent: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+            html::walk(&mut session, &url, &dom.document);
+
+            let output = serialized(&dom);
+            assert!(
+                output.contains(&format!(
+                    "<style>a:is({}, [data-monolith-matches~=\"0\"]) {{}}</style>",
+                    selector
+                )),
+                "{output}"
+            );
+            assert_eq!(
+                output.contains("data-monolith-matches=\"0\"></a>"),
+                matches,
+                "{selector} on {href}: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn attribute_selectors_keep_matching_what_comes_later() {
+        let url: Url = Url::parse("https://example.com/").unwrap();
+        let html = "<style>[style*=\"fill\"] {}</style><svg><use href=\"pic.svg\"></use></svg>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.add_asset(
+            &Url::parse("https://example.com/pic.svg").unwrap(),
+            &b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect style=\"fill: blue\"/></svg>"
+                .to_vec(),
+            "image/svg+xml".to_string(),
+            "".to_string(),
+        );
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        // What USE elements bring in (and what scripts add) gets no number, it still has what
+        // the selector tests
+        let output = serialized(&dom);
+        assert!(
+            output.contains("<style>:is([style*=\"fill\"], [data-monolith-matches~=\"0\"]) {}"),
+            "{output}"
+        );
+        assert!(
+            output.contains("<use href=\"pic.svg\"><rect style=\"fill: blue\"></rect></use>"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn attribute_selectors_in_frames_srcdoc_noscript_and_shadow_roots() {
+        let url: Url = Url::parse("https://example.com/").unwrap();
+        let html = "<style>a[href$=\"/a\"] {}</style>\
+            <iframe src=\"frame.html\"></iframe>\
+            <iframe srcdoc=\"<style>a[href^='/b'] {}</style><a href='/b'></a>\"></iframe>\
+            <noscript><a href=\"/a\"></a></noscript>\
+            <div><template shadowrootmode=\"open\">\
+                <style>a[href^=\"/c\"] {}</style><a href=\"/c\"></a>\
+            </template></div>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.add_asset(
+            &Url::parse("https://example.com/frame.html").unwrap(),
+            &b"<style>a[href^=\"/d\"] {}</style><a href=\"/d\"></a><a href=\"/a\"></a>".to_vec(),
+            "text/html".to_string(),
+            "utf-8".to_string(),
+        );
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        let output = serialized(&dom);
+        // Selectors of frames are numbered on their own, and only apply to what's in them
+        let frame = decoded_data_url(&iframe_data_urls(&output)[0]);
+        assert!(
+            frame.contains("<a href=\"https://example.com/d\" data-monolith-matches=\"0\">"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("<a href=\"https://example.com/a\"></a>"),
+            "{frame}"
+        );
+        assert!(
+            output.contains(
+                "&lt;a href=&quot;https://example.com/b&quot; \
+                data-monolith-matches=&quot;0&quot;&gt;"
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                "<noscript><a href=\"https://example.com/a\" data-monolith-matches=\"0\">"
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains("<a href=\"https://example.com/c\" data-monolith-matches=\"1\">"),
+            "{output}"
+        );
+    }
 }
