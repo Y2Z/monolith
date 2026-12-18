@@ -1257,6 +1257,101 @@ mod passing {
     }
 
     #[test]
+    fn attribute_selectors_in_what_use_elements_bring_in() {
+        let url: Url = Url::parse("https://example.com/").unwrap();
+        let html = "<svg><use href=\"sprite.svg#i\"></use></svg>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.add_asset(
+            &Url::parse("https://example.com/sprite.svg").unwrap(),
+            &b"<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><symbol id=\"i\">\
+                <style>image[href$=\"logo.svg\"] {}</style><image href=\"logo.svg\"/>\
+            </symbol></defs></svg>"
+                .to_vec(),
+            "image/svg+xml".to_string(),
+            "".to_string(),
+        );
+        session.add_asset(
+            &Url::parse("https://example.com/logo.svg").unwrap(),
+            &b"<svg/>".to_vec(),
+            "image/svg+xml".to_string(),
+            "".to_string(),
+        );
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        let output = serialized(&dom);
+        assert!(
+            output.contains(
+                "<image href=\"data:image/svg+xml,%3Csvg/%3E\" data-monolith-matches=\"0\">"
+            ),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn attribute_names_are_case_sensitive_on_svg_elements() {
+        let url: Url = Url::parse("https://example.com/").unwrap();
+        let html =
+            "<style>a[HREF=\"/x\"] {}</style><a href=\"/x\"></a><svg><a href=\"/x\"></a></svg>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        assert_eq!(
+            serialized(&dom),
+            "<html><head><style>a:is([HREF=\"/x\"], [data-monolith-matches~=\"0\"]) {}</style>\
+            </head><body>\
+                <a href=\"https://example.com/x\" data-monolith-matches=\"0\"></a>\
+                <svg><a href=\"https://example.com/x\"></a></svg>\
+            </body></html>"
+        );
+    }
+
+    #[test]
+    fn attributes_that_stay_the_same_get_no_numbers() {
+        let url: Url = Url::parse("https://example.com/").unwrap();
+        let html = "<style>a[href=\"#one\"] {}</style><a href=\"#one\"></a>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        // The selector itself keeps matching, even once scripts change what's in there
+        assert_eq!(
+            serialized(&dom),
+            "<html><head>\
+                <style>a:is([href=\"#one\"], [data-monolith-matches~=\"0\"]) {}</style>\
+            </head><body><a href=\"#one\"></a></body></html>"
+        );
+    }
+
+    #[test]
     fn attribute_selectors_in_frames_srcdoc_noscript_and_shadow_roots() {
         let url: Url = Url::parse("https://example.com/").unwrap();
         let html = "<style>a[href$=\"/a\"] {}</style>\

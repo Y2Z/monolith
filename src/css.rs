@@ -74,6 +74,7 @@ enum AttributeOperator {
 /// either one: elements that scripts add later only have what they have.
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) struct AttributeSelector {
+    /// As written, names of attributes are only case-insensitive for HTML elements
     name: String,
     operator: AttributeOperator,
     /// In lowercase if the selector is case-insensitive
@@ -84,8 +85,11 @@ pub(crate) struct AttributeSelector {
 impl AttributeSelector {
     /// Parses what's in [], if it tests the value of an attribute that gets rewritten
     fn parse(parser: &mut Parser) -> Result<Self, ParseError<()>> {
-        let name = parser.expect_ident()?.to_ascii_lowercase();
-        if !REWRITTEN_ATTRIBUTES.contains(&name.as_str()) {
+        let name = parser.expect_ident()?.to_string();
+        if !REWRITTEN_ATTRIBUTES
+            .iter()
+            .any(|rewritten| name.eq_ignore_ascii_case(rewritten))
+        {
             return Err(ParseError::unexpected_token());
         }
         let operator = match parser.next()? {
@@ -118,8 +122,12 @@ impl AttributeSelector {
     }
 
     /// Whether the selector matches an element that has given value in given attribute
-    pub(crate) fn matches(&self, name: &str, value: &str) -> bool {
-        if name != self.name {
+    pub(crate) fn matches(&self, name: &str, value: &str, is_html_element: bool) -> bool {
+        let is_same_name = match is_html_element {
+            true => name.eq_ignore_ascii_case(&self.name),
+            false => name == self.name,
+        };
+        if !is_same_name {
             return false;
         }
 
@@ -353,6 +361,15 @@ fn attribute_selector_number(session: &mut Session, selector: AttributeSelector)
         .or_insert(next_number)
 }
 
+/// Whether a colon comes next, the way it does after names of properties
+fn is_followed_by_colon(parser: &mut Parser) -> bool {
+    let state = parser.state();
+    let is_followed_by_colon = parser.next().is_ok_and(|token| *token == Token::Colon);
+    parser.reset(&state);
+
+    is_followed_by_colon
+}
+
 pub fn process_css(
     session: &mut Session,
     document_url: &Url,
@@ -365,6 +382,8 @@ pub fn process_css(
 
     let mut curr_rule: String = rule_name.to_string();
     let mut curr_prop: String = prop_name.to_string();
+    // Values of custom properties can be anything, what looks like attribute selectors included
+    let mut is_custom_property_value: bool = false;
     let mut token: &Token;
     let mut token_offset: SourcePosition;
 
@@ -385,7 +404,10 @@ pub fn process_css(
                     result.push_str(token_slice);
                 }
             }
-            Token::Semicolon => result.push(';'),
+            Token::Semicolon => {
+                is_custom_property_value = false;
+                result.push(';')
+            }
             Token::Colon => result.push(':'),
             Token::Comma => result.push(','),
             Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
@@ -407,6 +429,7 @@ pub fn process_css(
                 // Attribute selectors that test what's about to get rewritten also match by the
                 // number that elements get for having had it (see AttributeSelector)
                 if closure == "]"
+                    && !is_custom_property_value
                     && let Ok(selector) = parser
                         .try_parse(|parser| parser.parse_nested_block(AttributeSelector::parse))
                 {
@@ -461,6 +484,10 @@ pub fn process_css(
                 curr_rule = "".to_string();
                 curr_prop = value.to_string();
                 result.push_str(&format_ident(value));
+                // Names of elements can't start with "-", this can only be a custom property
+                if curr_prop.starts_with("--") && is_followed_by_colon(parser) {
+                    is_custom_property_value = true;
+                }
             }
             // @import, @font-face, @charset, @media...
             Token::AtKeyword(ref value) => {

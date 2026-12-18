@@ -348,6 +348,31 @@ mod passing {
     }
 
     #[test]
+    fn custom_properties_keep_what_looks_like_attribute_selectors() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            :root { --pattern: [href=\"/docs\"]; }\n\
+            .card { --pattern: [href=\"/docs\"]; &[href=\"/docs\"] { color: red } --last: [src$=\"a\"] }\n\
+            ";
+
+        assert_eq!(
+            embed_css(&mut session, &document_url, CSS),
+            "\
+            :root { --pattern: [href=\"/docs\"]; }\n\
+            .card { --pattern: [href=\"/docs\"]; \
+            &:is([href=\"/docs\"], [data-monolith-matches~=\"0\"]) { color: red } \
+            --last: [src$=\"a\"] }\n\
+            "
+        );
+    }
+
+    #[test]
     fn invalid_attribute_selectors_stay_the_same() {
         let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
         let options = MonolithOptions {

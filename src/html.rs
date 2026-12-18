@@ -2070,8 +2070,11 @@ pub fn retrieve_and_embed_asset(
     }
 }
 
+/// Elements along with what they had in attributes that get rewritten
+type OriginalAttributes = Vec<(Handle, Vec<Attribute>)>;
+
 /// Elements of the tree that have attributes which get rewritten, along with those attributes
-fn rewritten_attributes(node: &Handle) -> Vec<(Handle, Vec<Attribute>)> {
+fn rewritten_attributes(node: &Handle) -> OriginalAttributes {
     let mut elements = vec![];
 
     if let NodeData::Element { attrs, .. } = &node.data {
@@ -2095,23 +2098,34 @@ fn rewritten_attributes(node: &Handle) -> Vec<(Handle, Vec<Attribute>)> {
 }
 
 /// Walks what's in the document (or in a fragment of one), then gives its elements the numbers
-/// of attribute selectors that match what they had before (see css::AttributeSelector).
-/// Stylesheets can come after the elements they apply to, which is why that's done last.
+/// of attribute selectors that match what they had before, in attributes that the walk has
+/// changed (see css::AttributeSelector). Stylesheets can come after the elements they apply to,
+/// which is why that's done last.
 fn walk_contents(session: &mut Session, document_url: &Url, document: &Handle) {
-    let elements: Vec<(Handle, Vec<Attribute>)> = rewritten_attributes(document);
+    // What USE elements bring in gets added on the way
+    let mut original_attributes: OriginalAttributes = rewritten_attributes(document);
 
     for child_node in document.children.borrow().iter() {
-        walk(session, document_url, child_node);
+        walk_node(session, document_url, child_node, &mut original_attributes);
     }
 
-    for (element, attrs) in elements {
+    for (element, original_attrs) in original_attributes {
+        let NodeData::Element { name, attrs, .. } = &element.data else {
+            continue;
+        };
+        // What the walk has left alone gets tested by the selector itself, which keeps up with
+        // what scripts do to it
+        let changed_attrs: Vec<Attribute> = original_attrs
+            .into_iter()
+            .filter(|attr| !attrs.borrow().contains(attr))
+            .collect();
         let mut numbers: Vec<usize> = session
             .attribute_selectors
             .iter()
             .filter(|(selector, _)| {
-                attrs
-                    .iter()
-                    .any(|attr| selector.matches(&attr.name.local, &attr.value))
+                changed_attrs.iter().any(|attr| {
+                    selector.matches(&attr.name.local, &attr.value, name.ns == ns!(html))
+                })
             })
             .map(|(_, number)| *number)
             .collect();
@@ -2124,6 +2138,16 @@ fn walk_contents(session: &mut Session, document_url: &Url, document: &Handle) {
 }
 
 pub fn walk(session: &mut Session, document_url: &Url, node: &Handle) {
+    walk_node(session, document_url, node, &mut vec![]);
+}
+
+/// Same as walk(), adds elements that USE elements bring in to given ones (see walk_contents())
+fn walk_node(
+    session: &mut Session,
+    document_url: &Url,
+    node: &Handle,
+    original_attributes: &mut OriginalAttributes,
+) {
     if session.should_stop() {
         return;
     }
@@ -3070,10 +3094,17 @@ pub fn walk(session: &mut Session, document_url: &Url, node: &Handle) {
                 }
             }
 
+            // What USE elements have brought in gets tested along with the rest of the document
+            if child_document_url.is_some() {
+                for child_node in node.children.borrow().iter() {
+                    original_attributes.extend(rewritten_attributes(child_node));
+                }
+            }
+
             // Dig deeper
             let child_document_url: &Url = child_document_url.as_ref().unwrap_or(document_url);
             for child_node in node.children.borrow().iter() {
-                walk(session, child_document_url, child_node);
+                walk_node(session, child_document_url, child_node, original_attributes);
             }
 
             for (expansion_key, alias) in expansions_to_leave {
