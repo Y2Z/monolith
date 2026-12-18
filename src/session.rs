@@ -23,6 +23,7 @@ use crate::core::{
 };
 use crate::cors::{CorsRequest, PageOrigin, RequestMode};
 use crate::csp::{Destination, Policies, Request, Saved};
+use crate::css::AttributeSelector;
 use crate::mhtml::MhtmlArchive;
 use crate::net::{
     self, Credentials, Fetcher, PrefetchProgress, SizeTracker, recorded_content_security_policy,
@@ -190,6 +191,8 @@ pub struct Session {
     /// What STYLE elements a browser has made out of constructed stylesheets are marked with,
     /// those aren't up to policies
     pub(crate) adopted_style_marker: Option<String>,
+    /// Attribute selectors of the document being processed, along with their numbers
+    pub(crate) attribute_selectors: HashMap<AttributeSelector, usize>,
     /// What Content-Security-Policy headers have said, by URL (see received_policy())
     received_policies: HashMap<String, String>,
     /// Shared byte counter for enforcing max_total_size across workers
@@ -313,6 +316,7 @@ impl Session {
             saved_content: Saved::new(),
             names_elements: false,
             adopted_style_marker: None,
+            attribute_selectors: HashMap::new(),
             received_policies: HashMap::new(),
             size_tracker: SizeTracker::default(),
             title: None,
