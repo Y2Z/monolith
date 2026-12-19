@@ -370,6 +370,25 @@ fn attribute_selector_number(session: &mut Session, selector: AttributeSelector)
         .or_insert(next_number)
 }
 
+/// Parses what's in :is(), if it's an attribute selector that has been rewritten already, when the
+/// page was saved before
+fn parse_rewritten_attribute_selector(parser: &mut Parser) -> Result<(), ParseError<()>> {
+    parser.expect_square_bracket_block()?;
+    parser.parse_nested_block(AttributeSelector::parse)?;
+    parser.expect_comma()?;
+    parser.expect_square_bracket_block()?;
+    parser.parse_nested_block(|parser| {
+        parser.expect_ident_matching(MATCHES_ATTRIBUTE)?;
+        if *parser.next()? != Token::IncludeMatch {
+            return Err(ParseError::unexpected_token());
+        }
+        match parser.expect_string()?.parse::<usize>() {
+            Ok(_) => Ok(()),
+            Err(_) => Err(ParseError::unexpected_token()),
+        }
+    })
+}
+
 /// Whether a colon comes next, the way it does after names of properties
 fn is_followed_by_colon(parser: &mut Parser) -> bool {
     let state = parser.state();
@@ -701,6 +720,21 @@ pub fn process_css(
             Token::Delim(ref value) => result.push(*value),
             Token::Function(ref name) => {
                 let function_name: &str = &name.clone();
+
+                // What's been rewritten when the page was saved before stays as it is, the
+                // elements have their numbers already
+                if rewrites_selectors
+                    && function_name.eq_ignore_ascii_case("is")
+                    && parser
+                        .try_parse(|parser| {
+                            parser.parse_nested_block(parse_rewritten_attribute_selector)
+                        })
+                        .is_ok()
+                {
+                    result.push_str(parser.slice_from(token_offset));
+                    continue;
+                }
+
                 result.push_str(function_name);
                 result.push('(');
 

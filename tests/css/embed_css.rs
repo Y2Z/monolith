@@ -414,6 +414,47 @@ mod passing {
     }
 
     #[test]
+    fn attribute_selectors_rewritten_before_stay_the_same() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            img:is([src$=\"logo.svg\"], [data-monolith-matches~=\"0\"]) {}\n\
+            a:not(:is([HREF^='/docs' i], [data-monolith-matches~=\"1\"])) {}\n\
+            ";
+
+        assert_eq!(embed_css(&mut session, &document_url, CSS), CSS);
+    }
+
+    #[test]
+    fn attribute_selectors_that_only_look_rewritten_get_rewritten() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            a:is([href^=\"/docs\"], .docs) {}\n\
+            a:is([href^=\"/docs\"], [data-monolith-matches~=\"x\"]) {}\n\
+            ";
+
+        assert_eq!(
+            embed_css(&mut session, &document_url, CSS),
+            "\
+            a:is(:is([href^=\"/docs\"], [data-monolith-matches~=\"0\"]), .docs) {}\n\
+            a:is(:is([href^=\"/docs\"], [data-monolith-matches~=\"0\"]), \
+            [data-monolith-matches~=\"x\"]) {}\n\
+            "
+        );
+    }
+
+    #[test]
     fn invalid_attribute_selectors_stay_the_same() {
         let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
         let options = MonolithOptions {
