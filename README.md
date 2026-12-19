@@ -75,8 +75,10 @@ Proceed with installing from source:
 ```console
 git clone https://github.com/Y2Z/monolith.git
 cd monolith
-make install
+make INSTALL
 ```
+
+To develop, build, lint, or test Monolith in an isolated Docker or Podman container (offline, with no host Rust toolchain required), run `make help` to list the lower-case container targets (`make build`, `make test`, `make lint-check`, `make format`, `make docker-image`, etc.). UPPER_CASE targets run directly on the host.
 
 Rendering pages in browsers (`-B`) comes as a feature that's on by default, builds that don't need it can be made smaller without it:
 
