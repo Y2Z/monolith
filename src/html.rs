@@ -2110,6 +2110,10 @@ fn walk_contents(session: &mut Session, document_url: &Url, document: &Handle) {
         walk_node(session, document_url, child_node, &mut original_attributes);
     }
 
+    if session.attribute_selectors.is_empty() {
+        return;
+    }
+
     for (element, original_attrs) in original_attributes {
         let NodeData::Element { name, attrs, .. } = &element.data else {
             continue;
