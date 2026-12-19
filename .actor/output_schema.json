@@ -1,0 +1,26 @@
+{
+    "actorOutputSchemaVersion": 1,
+    "title": "Monolith output",
+    "description": "Links to the dataset summary and bundled files stored in the run's key-value store.",
+    "type": "object",
+    "properties": {
+        "overview": {
+            "type": "string",
+            "title": "Overview",
+            "description": "Table of processed URLs, output formats, file sizes, exit statuses, and download links.",
+            "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+        },
+        "results": {
+            "type": "string",
+            "title": "Full Dataset (JSON)",
+            "description": "All dataset items in JSON format.",
+            "template": "{{links.apiDefaultDatasetUrl}}/items?format=json"
+        },
+        "keyValueStore": {
+            "type": "string",
+            "title": "Bundled Files (Key-Value Store)",
+            "description": "List of saved bundle records in the default key-value store.",
+            "template": "{{links.apiDefaultKeyValueStoreUrl}}/keys"
+        }
+    }
+}

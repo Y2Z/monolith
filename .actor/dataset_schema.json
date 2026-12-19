@@ -1,56 +1,104 @@
 {
     "actorSpecification": 1,
-    "fields":{
-      "title": "Sherlock actor input",
-      "description": "This is actor input schema",
-      "type": "object",
-      "schemaVersion": 1,
-      "properties": {
-        "kvsUrl": {
-          "title": "Object URL",
-          "type": "string",
-          "description": "A link to the Apify key-value store object where the monolithic html is available"
+    "fields": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "Monolith dataset item",
+        "description": "Result metadata for a single bundled web page.",
+        "type": "object",
+        "properties": {
+            "url": {
+                "title": "Page URL",
+                "type": "string",
+                "description": "The original target URL passed to Monolith."
+            },
+            "status": {
+                "title": "Exit status",
+                "type": "string",
+                "description": "Exit status code of the monolith process (\"0\" indicates success)."
+            },
+            "format": {
+                "title": "Format",
+                "type": "string",
+                "description": "Output bundle format (HTML, MHTML, WARC, or WARCGZ)."
+            },
+            "recordKey": {
+                "title": "Record key",
+                "type": [
+                    "string",
+                    "null"
+                ],
+                "description": "Key of the saved file inside the run's default key-value store (null on failure)."
+            },
+            "kvsUrl": {
+                "title": "Download URL",
+                "type": [
+                    "string",
+                    "null"
+                ],
+                "description": "Direct link to download the bundled file from the Apify key-value store (null on failure)."
+            },
+            "sizeBytes": {
+                "title": "Size (bytes)",
+                "type": [
+                    "integer",
+                    "null"
+                ],
+                "description": "Size of the saved bundle in bytes (null on failure)."
+            },
+            "error": {
+                "title": "Error",
+                "type": [
+                    "string",
+                    "null"
+                ],
+                "description": "Error output from Monolith if bundling failed, otherwise null."
+            }
         },
-        "status": {
-          "title": "Exist status",
-          "type": "string",
-          "description": "Exit status of the monolith process"
-        },
-        "url": {
-          "title": "URL",
-          "type": "string",
-          "description": "The original start URL for the monolith process "
-        }
-        
-      },
-      "required": [
-        "kvsUrl", 
-        "status",
-        "url"
-      ]
+        "required": [
+            "url",
+            "status",
+            "format"
+        ]
     },
     "views": {
         "overview": {
             "title": "Overview",
             "transformation": {
-              "fields": [
-                "url",
-                "kvsUrl",
-                "status"
-              ],
+                "fields": [
+                    "url",
+                    "format",
+                    "status",
+                    "sizeBytes",
+                    "kvsUrl",
+                    "error"
+                ]
             },
             "display": {
-               "component": "table",
-               "url": {
-                 "label": "Page URL"
-               },
-               "kvsUrl": {
-                 "label": "KVS URL" 
-               },
-               "status": {
-                 "label": "Status"
-               }
-           }
+                "component": "table",
+                "properties": {
+                    "url": {
+                        "label": "Page URL",
+                        "format": "link"
+                    },
+                    "format": {
+                        "label": "Format"
+                    },
+                    "status": {
+                        "label": "Exit status"
+                    },
+                    "sizeBytes": {
+                        "label": "Size (bytes)",
+                        "format": "number"
+                    },
+                    "kvsUrl": {
+                        "label": "Bundled file",
+                        "format": "link"
+                    },
+                    "error": {
+                        "label": "Error"
+                    }
+                }
+            }
         }
     }
 }
