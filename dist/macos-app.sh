@@ -1,21 +1,21 @@
 #!/bin/sh
 # Builds target/Monolith.app and target/Monolith-macos.zip (macOS only).
-# With BIN unset it uses target/release/monolith-gui (cargo build --release
-# --bin monolith-gui --features gui); the CD workflow passes a universal
+# With BIN unset it uses target/release/monolith (cargo build --release
+# --features gui); the CD workflow passes a universal
 # (Intel + Apple silicon) binary made with lipo.
 # Ad-hoc signed, not notarized: the first time, open it with right-click → Open.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1)
-BIN=${BIN:-$root/target/release/monolith-gui}
+BIN=${BIN:-$root/target/release/monolith}
 app="$root/target/Monolith.app"
 iconset="$root/target/monolith.iconset"
 
 rm -rf "$app" "$iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$iconset"
 
-cp "$BIN" "$app/Contents/MacOS/monolith-gui"
+cp "$BIN" "$app/Contents/MacOS/monolith"
 sed "s/@VERSION@/$version/g" "$root/dist/macos/Info.plist" > "$app/Contents/Info.plist"
 
 # Icon: render every size iconutil wants from the large source PNG

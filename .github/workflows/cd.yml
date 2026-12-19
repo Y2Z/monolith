@@ -124,7 +124,7 @@ jobs:
         sudo chmod +x /usr/local/bin/appimagetool
 
     - name: Build the GUI executable
-      run: cargo build --locked --release --bin monolith-gui --features="gui"
+      run: cargo build --locked --release --features="gui"
 
     - name: Sync version and architecture
       run: |
@@ -137,7 +137,7 @@ jobs:
     - name: Copy files into AppDir
       run: |
         mkdir -p AppDir/usr/bin AppDir/usr/share/icons/hicolor/128x128/apps
-        cp target/release/monolith-gui AppDir/usr/bin/monolith-gui
+        cp target/release/monolith AppDir/usr/bin/monolith
         cp assets/icon/icon-128.png AppDir/usr/share/icons/hicolor/128x128/apps/monolith.png
 
     - name: Build the AppImage
@@ -189,15 +189,15 @@ jobs:
       env:
         MACOSX_DEPLOYMENT_TARGET: "11.0"
       run: |
-        cargo build --locked --release --bin monolith-gui --features="gui" --target aarch64-apple-darwin
-        cargo build --locked --release --bin monolith-gui --features="gui" --target x86_64-apple-darwin
+        cargo build --locked --release --features="gui" --target aarch64-apple-darwin
+        cargo build --locked --release --features="gui" --target x86_64-apple-darwin
         mkdir -p target/universal
-        lipo -create -output target/universal/monolith-gui \
-          target/aarch64-apple-darwin/release/monolith-gui \
-          target/x86_64-apple-darwin/release/monolith-gui
+        lipo -create -output target/universal/monolith \
+          target/aarch64-apple-darwin/release/monolith \
+          target/x86_64-apple-darwin/release/monolith
 
     - name: Bundle Monolith.app
-      run: BIN=target/universal/monolith-gui sh dist/macos-app.sh
+      run: BIN=target/universal/monolith sh dist/macos-app.sh
 
     - name: Attach artifact to the release
       shell: bash
@@ -231,12 +231,12 @@ jobs:
       uses: actions/checkout@v4
 
     - name: Build the GUI executable
-      run: cargo build --locked --release --bin monolith-gui --features="gui"
+      run: cargo build --locked --release --features="gui"
 
     - name: Attach artifact to the release
       shell: bash
       run: |
-        cp target/release/monolith-gui.exe Monolith.exe
+        cp target/release/monolith.exe Monolith.exe
         gh release upload "$TAG" Monolith.exe --clobber
 
   windows_cli_aarch64:
@@ -267,10 +267,10 @@ jobs:
       uses: actions/checkout@v4
 
     - name: Build the GUI executable
-      run: cargo build --locked --release --bin monolith-gui --features="gui"
+      run: cargo build --locked --release --features="gui"
 
     - name: Attach artifact to the release
       shell: bash
       run: |
-        cp target/release/monolith-gui.exe Monolith-aarch64.exe
+        cp target/release/monolith.exe Monolith-aarch64.exe
         gh release upload "$TAG" Monolith-aarch64.exe --clobber
