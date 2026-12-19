@@ -16,7 +16,8 @@ fn has_display() -> bool {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
     }
 }
 
