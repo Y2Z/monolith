@@ -1352,6 +1352,53 @@ mod passing {
     }
 
     #[test]
+    fn attribute_selectors_stay_the_same_when_saved_again() {
+        let url: Url = Url::parse("https://example.com/").unwrap();
+        let html = "<style>img[src$=\"logo.svg\"] {} a[href^=\"/docs\"] {}</style>\
+            <img src=\"/logo.svg\"><a href=\"/docs/\"></a>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.add_asset(
+            &Url::parse("https://example.com/logo.svg").unwrap(),
+            &b"<svg/>".to_vec(),
+            "image/svg+xml".to_string(),
+            "".to_string(),
+        );
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+        let saved = serialized(&dom);
+
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dom = html::html_to_dom(saved.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        assert_eq!(serialized(&dom), saved);
+        assert!(
+            saved.contains(
+                "<style>img:is([src$=\"logo.svg\"], [data-monolith-matches~=\"0\"]) {} \
+                a:is([href^=\"/docs\"], [data-monolith-matches~=\"1\"]) {}</style>"
+            ),
+            "{saved}"
+        );
+    }
+
+    #[test]
     fn style_attributes_have_no_selectors_to_rewrite() {
         let url: Url = Url::parse("https://example.com/").unwrap();
         let html = "<a href=\"/docs\" style='quotes: [href^=\"/docs\"]'></a>";
