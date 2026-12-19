@@ -1,13 +1,21 @@
 {
-	"actorSpecification": 1,
-	"name": "monolith",
-	"version": "0.0",
-	"buildTag": "latest",
-	"environmentVariables": {},
-  "dockerFile": "./Dockerfile", 
-  "dockerContext": "../",
-  "input": "./input_schema.json",
-  "storages": {
-    "dataset": "./dataset_schema.json"
-  }
+    "actorSpecification": 1,
+    "name": "monolith",
+    "title": "Monolith — Web Page Bundler",
+    "description": "Save complete web pages (with CSS, images, fonts, and optional headless browser rendering) as single self-contained HTML, MHTML, or WARC files.",
+    "version": "3.0",
+    "buildTag": "latest",
+    "environmentVariables": {
+        "MONOLITH_BROWSER_NO_WINDOW": "1"
+    },
+    "dockerfile": "./Dockerfile",
+    "dockerContext": "../",
+    "readme": "./README.md",
+    "input": "./input_schema.json",
+    "output": "./output_schema.json",
+    "storages": {
+        "dataset": "./dataset_schema.json"
+    },
+    "minMemoryMbytes": 512,
+    "maxMemoryMbytes": 4096
 }

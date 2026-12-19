@@ -1,18 +1,175 @@
 {
-  "title": "Sherlock actor input",
-  "description": "This is actor input schema",
-  "type": "object",
-  "schemaVersion": 1,
-  "properties": {
-    "urls": {
-      "title": "Urls",
-      "type": "array",
-      "description": "A list of urls of pages to bundle into single HTML document",
-      "editor": "stringList",
-      "prefill": ["http://www.google.com"]
-    }
-  },
-  "required": [
-    "urls"
-  ]
+    "title": "Monolith input",
+    "description": "Configure URLs and Monolith v3 bundling options.",
+    "type": "object",
+    "schemaVersion": 1,
+    "properties": {
+        "urls": {
+            "title": "URLs",
+            "type": "array",
+            "description": "Web page URLs to bundle into self-contained files.",
+            "editor": "stringList",
+            "prefill": [
+                "https://example.com"
+            ],
+            "sectionCaption": "Target & Output",
+            "sectionDescription": "Pages to archive and the output format to produce."
+        },
+        "format": {
+            "title": "Output format",
+            "type": "string",
+            "description": "Output bundle format: self-contained HTML, MHTML, WARC, or gzip-compressed WARCGZ.",
+            "enum": [
+                "HTML",
+                "MHTML",
+                "WARC",
+                "WARCGZ"
+            ],
+            "default": "HTML",
+            "editor": "select"
+        },
+        "simplify": {
+            "title": "Simplify (reader mode)",
+            "type": "boolean",
+            "description": "Extract only the main article content, stripping navigation, sidebars, and clutter (-S).",
+            "default": false
+        },
+        "isolate": {
+            "title": "Isolate document",
+            "type": "boolean",
+            "description": "Cut the saved document off from the Internet with a strict Content Security Policy (-I).",
+            "default": false
+        },
+        "browser": {
+            "title": "Render in headless browser",
+            "type": "boolean",
+            "description": "Open each page in headless Firefox before saving so JavaScript-rendered content is captured (-B). Recommended to run with at least 1024 MB RAM.",
+            "default": false,
+            "sectionCaption": "Browser Rendering",
+            "sectionDescription": "Optional headless Firefox rendering for dynamic JavaScript pages."
+        },
+        "browserViewport": {
+            "title": "Browser viewport",
+            "type": "string",
+            "description": "Viewport size for browser rendering as WIDTHxHEIGHT (e.g. 1920x1080 or 1280x720).",
+            "editor": "textfield",
+            "pattern": "^[0-9]+x[0-9]+$"
+        },
+        "browserColorScheme": {
+            "title": "Browser color scheme",
+            "type": "string",
+            "description": "Preferred color scheme reported to the page in browser mode.",
+            "enum": [
+                "auto",
+                "light",
+                "dark"
+            ],
+            "default": "auto",
+            "editor": "select"
+        },
+        "browserScrollLimit": {
+            "title": "Browser scroll limit",
+            "type": "integer",
+            "description": "Maximum number of viewport heights to scroll through before capturing (0 disables scrolling).",
+            "default": 30,
+            "minimum": 0,
+            "maximum": 200
+        },
+        "browserDisableJs": {
+            "title": "Disable JS in browser",
+            "type": "boolean",
+            "description": "Prevent the browser from executing JavaScript while loading the page (MONOLITH_BROWSER_DISABLE_JS=1).",
+            "default": false
+        },
+        "removeJs": {
+            "title": "Remove JavaScript",
+            "type": "boolean",
+            "description": "Strip scripts from the saved document (-j). With browser mode enabled, scripts still run during rendering and a frozen DOM is saved.",
+            "default": false,
+            "sectionCaption": "Asset & DOM Filtering",
+            "sectionDescription": "Exclude asset types or remove/wipe matching CSS selectors."
+        },
+        "removeImages": {
+            "title": "Remove images",
+            "type": "boolean",
+            "description": "Exclude images from the saved document (-i).",
+            "default": false
+        },
+        "removeFonts": {
+            "title": "Remove web fonts",
+            "type": "boolean",
+            "description": "Exclude web fonts from the saved document (-f).",
+            "default": false
+        },
+        "removeStyles": {
+            "title": "Remove styles",
+            "type": "boolean",
+            "description": "Exclude stylesheets and inline styles from the saved document (-s).",
+            "default": false
+        },
+        "unwrapNoscript": {
+            "title": "Unwrap <noscript>",
+            "type": "boolean",
+            "description": "Replace <noscript> elements with their inner contents (-n).",
+            "default": false
+        },
+        "removeElements": {
+            "title": "Remove elements (CSS selectors)",
+            "type": "array",
+            "description": "CSS selectors of elements to remove completely (e.g. \"audio,video\" or \"aside,footer\") (-r).",
+            "editor": "stringList"
+        },
+        "wipeElements": {
+            "title": "Wipe elements (CSS selectors)",
+            "type": "array",
+            "description": "CSS selectors of elements whose contents or sources should be emptied while keeping the nodes (-w).",
+            "editor": "stringList"
+        },
+        "timeout": {
+            "title": "Request timeout (seconds)",
+            "type": "integer",
+            "description": "Per-request network timeout in seconds (-t).",
+            "default": 60,
+            "minimum": 5,
+            "maximum": 600,
+            "sectionCaption": "Network & Request Options",
+            "sectionDescription": "Timeout, headers, User-Agent, and proxy settings."
+        },
+        "ignoreErrors": {
+            "title": "Ignore network errors",
+            "type": "boolean",
+            "description": "Continue bundling even if subresource requests fail (-e).",
+            "default": false
+        },
+        "insecure": {
+            "title": "Allow invalid TLS certificates",
+            "type": "boolean",
+            "description": "Accept invalid X.509 (TLS) certificates (-k).",
+            "default": false
+        },
+        "userAgent": {
+            "title": "Custom User-Agent",
+            "type": "string",
+            "description": "Override the User-Agent string sent with requests (-u).",
+            "editor": "textfield"
+        },
+        "headers": {
+            "title": "Custom HTTP headers",
+            "type": "array",
+            "description": "Custom HTTP headers in \"Name: Value\" format (e.g. \"Accept-Language: en-US\"). Authorization, Cookie, and Host headers are scoped to the target's origin (-H).",
+            "editor": "stringList"
+        },
+        "proxyConfiguration": {
+            "title": "Proxy configuration",
+            "type": "object",
+            "description": "Optional Apify Proxy or custom HTTP(S) proxy URLs to route Monolith requests through.",
+            "editor": "proxy",
+            "default": {
+                "useApifyProxy": false
+            }
+        }
+    },
+    "required": [
+        "urls"
+    ]
 }
