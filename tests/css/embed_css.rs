@@ -373,6 +373,47 @@ mod passing {
     }
 
     #[test]
+    fn custom_properties_keep_what_looks_like_attribute_selectors_in_blocks_and_functions() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            :root { --pattern: ([href=\"/docs\"]); }\n\
+            :root { --fallback: var(--x, [href=\"/docs\"]); }\n\
+            :root { --nested: { [src$=\"logo.svg\"] }; }\n\
+            ";
+
+        assert_eq!(embed_css(&mut session, &document_url, CSS), CSS);
+    }
+
+    #[test]
+    fn property_rules_keep_what_looks_like_attribute_selectors() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            @property --x { syntax: \"*\"; inherits: false; initial-value: [href=\"/docs\"]; }\n\
+            a[href=\"/docs\"] { color: red }\n\
+            ";
+
+        assert_eq!(
+            embed_css(&mut session, &document_url, CSS),
+            "\
+            @property --x { syntax: \"*\"; inherits: false; initial-value: [href=\"/docs\"]; }\n\
+            a:is([href=\"/docs\"], [data-monolith-matches~=\"0\"]) { color: red }\n\
+            "
+        );
+    }
+
+    #[test]
     fn invalid_attribute_selectors_stay_the_same() {
         let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
         let options = MonolithOptions {

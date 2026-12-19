@@ -154,7 +154,7 @@ impl AttributeSelector {
 pub fn embed_css(session: &mut Session, document_url: &Url, css: &str) -> String {
     let mut parser = Parser::new(css);
 
-    process_css(session, document_url, &mut parser, "", "", "").unwrap()
+    process_css(session, document_url, &mut parser, "", "", "", true).unwrap()
 }
 
 /// Decodes a stylesheet's raw bytes into text (see `decode_stylesheet`), without knowing
@@ -334,6 +334,7 @@ pub fn is_image_url_prop(prop_name: &str) -> bool {
 }
 
 const FONT_FACE_RULE: &str = "font-face";
+const PROPERTY_RULE: &str = "property";
 
 /// How what url() points at gets requested: fonts in CORS mode, everything else not.
 /// What url()s are for, when it comes to policies (see csp.rs).
@@ -370,6 +371,8 @@ fn is_followed_by_colon(parser: &mut Parser) -> bool {
     is_followed_by_colon
 }
 
+/// Embeds what given CSS refers to, and rewrites attribute selectors in it (see
+/// AttributeSelector), unless rewrite_selectors is false: what's in values can't be selectors
 pub fn process_css(
     session: &mut Session,
     document_url: &Url,
@@ -377,13 +380,16 @@ pub fn process_css(
     rule_name: &str,
     prop_name: &str,
     func_name: &str,
+    rewrite_selectors: bool,
 ) -> Result<String, ParseError<String>> {
     let mut result: String = "".to_string();
 
     let mut curr_rule: String = rule_name.to_string();
     let mut curr_prop: String = prop_name.to_string();
-    // Values of custom properties can be anything, what looks like attribute selectors included
+    // Values of custom properties can be anything, what looks like attribute selectors included,
+    // and so can what's in @property rules (initial-value)
     let mut is_custom_property_value: bool = false;
+    let mut is_property_rule: bool = false;
     let mut token: &Token;
     let mut token_offset: SourcePosition;
 
@@ -395,6 +401,8 @@ pub fn process_css(
                 break;
             }
         };
+        let rewrites_selectors: bool =
+            rewrite_selectors && !is_custom_property_value && !is_property_rule;
 
         match *token {
             Token::Comment(_) => {
@@ -406,6 +414,7 @@ pub fn process_css(
             }
             Token::Semicolon => {
                 is_custom_property_value = false;
+                is_property_rule = false;
                 result.push(';')
             }
             Token::Colon => result.push(':'),
@@ -429,7 +438,7 @@ pub fn process_css(
                 // Attribute selectors that test what's about to get rewritten also match by the
                 // number that elements get for having had it (see AttributeSelector)
                 if closure == "]"
-                    && !is_custom_property_value
+                    && rewrites_selectors
                     && let Ok(selector) = parser
                         .try_parse(|parser| parser.parse_nested_block(AttributeSelector::parse))
                 {
@@ -459,12 +468,16 @@ pub fn process_css(
                             block_rule,
                             curr_prop.as_str(),
                             func_name,
+                            rewrites_selectors,
                         )
                     })
                     .unwrap();
                 result.push_str(block_css.as_str());
 
                 result.push_str(closure);
+                if closure == "}" {
+                    is_property_rule = false;
+                }
             }
             Token::CloseParenthesis => result.push(')'),
             Token::CloseSquareBracket => result.push(']'),
@@ -492,6 +505,7 @@ pub fn process_css(
             // @import, @font-face, @charset, @media...
             Token::AtKeyword(ref value) => {
                 curr_rule = value.to_string();
+                is_property_rule = value.eq_ignore_ascii_case(PROPERTY_RULE);
                 if session.options.remove_fonts && curr_rule == "font-face" {
                     continue;
                 }
@@ -696,6 +710,7 @@ pub fn process_css(
                             function_rule,
                             curr_prop.as_str(),
                             function_name,
+                            rewrites_selectors,
                         )
                     })
                     .unwrap();
