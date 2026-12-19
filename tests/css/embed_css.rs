@@ -292,6 +292,103 @@ mod passing {
     }
 
     #[test]
+    fn attribute_selectors_of_rewritten_attributes() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            img[src$=\"logo.png\"], a[HREF^='/docs' i] { outline: none }\n\
+            [srcset *= hero s], div > img[src$=\"logo.png\"]::after { width: 1px }\n\
+            img[src], img[data-src$=\"logo.png\"], [xlink|href$=\"a.svg\"] {}\n\
+            ";
+
+        assert_eq!(
+            embed_css(&mut session, &document_url, CSS),
+            "\
+            img:is([src$=\"logo.png\"], [data-monolith-matches~=\"0\"]), \
+            a:is([HREF^='/docs' i], [data-monolith-matches~=\"1\"]) { outline: none }\n\
+            :is([srcset *= hero s], [data-monolith-matches~=\"2\"]), \
+            div > img:is([src$=\"logo.png\"], [data-monolith-matches~=\"0\"])::after { width: 1px }\n\
+            img[src], img[data-src$=\"logo.png\"], [xlink|href$=\"a.svg\"] {}\n\
+            "
+        );
+    }
+
+    #[test]
+    fn attribute_selectors_in_nested_rules_and_at_rules() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            @media print { img:not([src^=\"data:\"]) { display: none } }\n\
+            .card { color: red; &[style*=\"bg.png\"] { color: blue } }\n\
+            @supports selector(:has(a[href$=\".pdf\"])) {}\n\
+            @scope (a[href^=\"/docs\"]) {}\n\
+            ";
+
+        assert_eq!(
+            embed_css(&mut session, &document_url, CSS),
+            "\
+            @media print { img:not(:is([src^=\"data:\"], [data-monolith-matches~=\"0\"])) \
+            { display: none } }\n\
+            .card { color: red; &:is([style*=\"bg.png\"], [data-monolith-matches~=\"1\"]) \
+            { color: blue } }\n\
+            @supports selector(:has(a:is([href$=\".pdf\"], [data-monolith-matches~=\"2\"]))) {}\n\
+            @scope (a:is([href^=\"/docs\"], [data-monolith-matches~=\"3\"])) {}\n\
+            "
+        );
+    }
+
+    #[test]
+    fn custom_properties_keep_what_looks_like_attribute_selectors() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            :root { --pattern: [href=\"/docs\"]; }\n\
+            .card { --pattern: [href=\"/docs\"]; &[href=\"/docs\"] { color: red } --last: [src$=\"a\"] }\n\
+            ";
+
+        assert_eq!(
+            embed_css(&mut session, &document_url, CSS),
+            "\
+            :root { --pattern: [href=\"/docs\"]; }\n\
+            .card { --pattern: [href=\"/docs\"]; \
+            &:is([href=\"/docs\"], [data-monolith-matches~=\"0\"]) { color: red } \
+            --last: [src$=\"a\"] }\n\
+            "
+        );
+    }
+
+    #[test]
+    fn invalid_attribute_selectors_stay_the_same() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            img[src$=2x], img[src$=\"a\" x], img[src$=\"a\" i i], img[src=] {}\n\
+            ";
+
+        assert_eq!(embed_css(&mut session, &document_url, CSS), CSS);
+    }
+
+    #[test]
     fn import_string() {
         let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
         let options = MonolithOptions {
@@ -445,7 +542,7 @@ mod passing {
                 white-space: pre }\n\
             ";
         const CSS_OUT: &str = "\
-            #language a[href=\"#translations\"]:before {\n\
+            #language a:is([href=\"#translations\"], [data-monolith-matches~=\"0\"]):before {\n\
                 content: url(\"data:text/plain,\") \"\\a \";\n\
                 white-space: pre }\n\
             ";
