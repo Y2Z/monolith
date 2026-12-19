@@ -22,7 +22,8 @@ use crate::core::{
 use crate::cors::{PageOrigin, RequestMode};
 use crate::csp::{Destination, Inline, Policies, Policy, Request, Restrictions};
 use crate::css::{
-    AttributeSelector, MATCHES_ATTRIBUTE, REWRITTEN_ATTRIBUTES, embed_css, embed_stylesheet,
+    AttributeSelector, MATCHES_ATTRIBUTE, REWRITTEN_ATTRIBUTES, embed_css, embed_declarations,
+    embed_stylesheet,
 };
 use crate::js::{attr_is_event_handler, escape_script_end_tag};
 use crate::net::without_credentials;
@@ -3040,7 +3041,7 @@ fn walk_node(
                         &node_attr_style_value,
                     ) {
                         let embedded_style =
-                            embed_css(session, document_url, &node_attr_style_value);
+                            embed_declarations(session, document_url, &node_attr_style_value);
                         if session.names_elements {
                             session
                                 .saved_content
