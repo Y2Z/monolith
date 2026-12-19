@@ -8,8 +8,8 @@ build:
 .PHONY: build
 
 build-gui:
-	@cargo build --locked --bin monolith-gui --features="gui"
-.PHONY: build_gui
+	@cargo build --locked --features="gui"
+.PHONY: build-gui
 
 clean:
 	@cargo clean

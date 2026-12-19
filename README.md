@@ -135,6 +135,8 @@ chromium \
 
 Results get saved into files named after the pages' titles. Several targets can be given at once: each one gets a file of its own, and links between them lead to those files, so that they can be browsed without going online. With `-F WARC` (or `WARCGZ`), all of them go into a single archive.
 
+Builds with GUI support (`--features gui`) open the graphical interface when launched with no arguments, and accept all CLI options when given arguments.
+
 
 ---------------------------------------------------
 

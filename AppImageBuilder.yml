@@ -8,7 +8,7 @@ AppDir:
     name: monolith
     icon: monolith
     version: 2.11.3
-    exec: usr/bin/monolith-gui
+    exec: usr/bin/monolith
     exec_args: "$@"
 
   apt:

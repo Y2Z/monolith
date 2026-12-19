@@ -9,7 +9,7 @@
   <key>CFBundleIdentifier</key>
   <string>com.y2z.monolith</string>
   <key>CFBundleExecutable</key>
-  <string>monolith-gui</string>
+  <string>monolith</string>
   <key>CFBundleIconFile</key>
   <string>monolith</string>
   <key>CFBundlePackageType</key>

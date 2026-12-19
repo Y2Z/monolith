@@ -88,10 +88,12 @@ tempfile = "=3.27.0"
 
 [features]
 default = ["browser", "cli", "disk-cache", "http", "threads"]
+bin = [] # Internal: enabled by cli and gui to build the monolith executable
 browser = ["dep:libc", "dep:tempfile", "dep:tungstenite"] # Make it possible to render pages in browsers before saving them
-cli = ["clap", "ctrlc", "dep:tempfile", "disk-cache", "http", "threads"] # Build a CLI tool that includes main() function
+cli = ["bin", "clap", "ctrlc", "dep:tempfile", "disk-cache", "http", "threads"] # Build a CLI tool that includes main() function
 disk-cache = ["dep:redb"] # Allow caching large assets and exchanges in an on-disk database
 gui = [
+    "bin",
     "ctrlc",
     "dep:tempfile",
     "directories",
@@ -116,13 +118,7 @@ doctest = false
 name = "monolith"
 path = "src/main.rs"
 test = false
-required-features = ["cli"]
-
-[[bin]]
-name = "monolith-gui"
-path = "src/gui.rs"
-test = false
-required-features = ["gui"]
+required-features = ["bin"]
 
 [profile.release]
 opt-level = 3

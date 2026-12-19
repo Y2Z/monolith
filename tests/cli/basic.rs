@@ -242,6 +242,19 @@ mod failing {
         assert_eq!(crate::cli::without_metadata(&out.stdout), "");
         out.assert().code(1);
     }
+
+    #[cfg(any(not(feature = "gui"), not(any(target_os = "macos", target_os = "windows"))))]
+    #[test]
+    fn no_arguments_prints_usage_without_gui_display() {
+        let out = crate::cli::monolith_writing_files()
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap();
+
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Usage:"));
+        out.assert().code(2);
+    }
 }
 
 #[cfg(test)]

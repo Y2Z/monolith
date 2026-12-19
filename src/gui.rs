@@ -233,7 +233,7 @@ fn clean_up() {
     }
 }
 
-fn main() -> eframe::Result {
+pub(crate) fn run() -> eframe::Result {
     let _ = ctrlc::set_handler(|| {
         clean_up();
         process::exit(INTERRUPTED_EXIT_CODE);
