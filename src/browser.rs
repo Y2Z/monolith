@@ -323,7 +323,8 @@ fn visit_page(
 // Without one of these on Linux and BSD a window has nowhere to appear
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn has_display() -> bool {
-    env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some()
+    env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

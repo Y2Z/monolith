@@ -257,6 +257,15 @@ mod failing {
 
         assert!(String::from_utf8_lossy(&out.stderr).contains("Usage:"));
         out.assert().code(2);
+
+        let out = crate::cli::monolith_writing_files()
+            .env("DISPLAY", "")
+            .env("WAYLAND_DISPLAY", "")
+            .output()
+            .unwrap();
+
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Usage:"));
+        out.assert().code(2);
     }
 }
 
