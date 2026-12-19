@@ -1,4 +1,7 @@
-#![cfg_attr(all(feature = "gui", not(feature = "cli")), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(feature = "gui", not(feature = "cli")),
+    windows_subsystem = "windows"
+)]
 
 #[cfg(feature = "cli")]
 mod cli;
