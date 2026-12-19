@@ -1352,6 +1352,32 @@ mod passing {
     }
 
     #[test]
+    fn style_attributes_have_no_selectors_to_rewrite() {
+        let url: Url = Url::parse("https://example.com/").unwrap();
+        let html = "<a href=\"/docs\" style='quotes: [href^=\"/docs\"]'></a>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        assert_eq!(
+            serialized(&dom),
+            "<html><head></head><body>\
+                <a href=\"https://example.com/docs\" style=\"quotes: [href^=&quot;/docs&quot;]\">\
+                </a>\
+            </body></html>"
+        );
+    }
+
+    #[test]
     fn attribute_selectors_in_frames_srcdoc_noscript_and_shadow_roots() {
         let url: Url = Url::parse("https://example.com/").unwrap();
         let html = "<style>a[href$=\"/a\"] {}</style>\

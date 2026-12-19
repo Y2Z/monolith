@@ -157,6 +157,14 @@ pub fn embed_css(session: &mut Session, document_url: &Url, css: &str) -> String
     process_css(session, document_url, &mut parser, "", "", "", true).unwrap()
 }
 
+/// Same as embed_css(), for declarations on their own, like what's in STYLE attributes:
+/// there are no selectors in those
+pub fn embed_declarations(session: &mut Session, document_url: &Url, css: &str) -> String {
+    let mut parser = Parser::new(css);
+
+    process_css(session, document_url, &mut parser, "", "", "", false).unwrap()
+}
+
 /// Decodes a stylesheet's raw bytes into text (see `decode_stylesheet`), without knowing
 /// the encoding of the document that references it.
 pub fn decode_css(data: &[u8], charset: &str) -> String {
