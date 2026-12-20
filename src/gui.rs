@@ -139,15 +139,12 @@ const WINDOW_MARGIN: egui::Margin = egui::Margin {
 // Roughly 9:4, proportions of the monolith; it's the same height no matter what's in it
 const WINDOW_SIZE: [f32; 2] = [
     716.0,
-    316.0 + field_height(TARGET_LINES) - ROW_HEIGHT + field_height(ARCHIVES_LINES) + ROW_SPACING,
+    289.0 + field_height(TARGET_LINES) - ROW_HEIGHT + field_height(ARCHIVES_LINES) + ROW_SPACING,
 ];
 
 /// What saving one of the targets has come to: path of the written file, along with
 /// the encoding used (not known for files that get saved as they are), or an error message
 type TargetResult = Result<(String, Option<String>), String>;
-
-/// Outcome of a background job, for each of the targets
-type JobResult = Vec<(String, TargetResult)>;
 
 /// What a background job lets know about, as it goes
 enum JobEvent {
@@ -455,7 +452,9 @@ fn parse_bplist_url(data: &[u8]) -> Option<String> {
                 let byte_len = len.checked_mul(2)?;
                 let bytes = data.get(start..start.checked_add(byte_len)?)?;
                 let units: Vec<u16> = bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
                     .collect();
                 String::from_utf16(&units).ok()
@@ -902,18 +901,15 @@ fn pill(
     locked: bool,
 ) -> (bool, bool) {
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let (text, tooltip) = match look {
-        TagLook::Saved(file) => (
-            Path::new(&file.path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| file.text.clone()),
-            Some(file.text.clone()),
-        ),
-        _ => (value.to_string(), None),
+    let text = match look {
+        TagLook::Saved(file) => Path::new(&file.path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.text.clone()),
+        _ => value.to_string(),
     };
     let shown = elide_middle(ui, &text, &font, PILL_MAX_TEXT_WIDTH);
-    let tooltip = tooltip.or_else(|| (shown != text).then(|| text.clone()));
+    let tooltip = (shown != text).then(|| text.clone());
     let is_busy = matches!(look, TagLook::Waiting | TagLook::Saving(_));
     let has_close = !locked && !is_busy;
 
@@ -1033,6 +1029,16 @@ fn pill(
             ui.label(value);
             ui.label(egui::RichText::new(error).color(ERROR_RED));
         });
+    } else if let TagLook::Saved(file) = look {
+        response = response.on_hover_ui(|ui| {
+            ui.label(&file.text);
+            if let Some(encoding) = &file.encoding {
+                ui.label(
+                    egui::RichText::new(format!("Saved in {encoding}"))
+                        .color(egui::Color32::from_gray(MUTED_GRAY)),
+                );
+            }
+        });
     } else if let Some(tooltip) = tooltip {
         response = response.on_hover_text(tooltip);
     }
@@ -1045,7 +1051,7 @@ fn pill(
 
 /// Page that got written to disk
 struct SavedFile {
-    message: String, // What goes before it
+    encoding: Option<String>,
     path: String,
     text: String, // For display: same as the URL, except it's not percent-encoded
     url: String,
@@ -1101,8 +1107,6 @@ struct MonolithApp {
     progress: Arc<JobProgress>,           // Of the pages being saved
     job_targets: Vec<u64>,                // Tags of what's being saved, or has been, in order
     outcomes: HashMap<u64, TargetResult>, // Of the targets that are done
-    saved_file: Option<SavedFile>,
-    status: String,
 }
 
 impl Default for MonolithApp {
@@ -1134,8 +1138,6 @@ impl Default for MonolithApp {
             progress: Arc::default(),
             job_targets: vec![],
             outcomes: HashMap::new(),
-            saved_file: None,
-            status: String::new(),
         }
     }
 }
@@ -1311,21 +1313,13 @@ fn name_of(title: Option<&str>, url: Option<&Url>) -> String {
     }
 }
 
-/// What goes before the path of a saved file
-fn saved_message(encoding: Option<&str>) -> String {
-    match encoding {
-        Some(encoding) => format!("Saved in {encoding} to"),
-        None => "Saved to".to_string(),
-    }
-}
-
-fn saved_file(path: &str, message: String) -> Option<SavedFile> {
+fn saved_file(path: &str, encoding: Option<String>) -> Option<SavedFile> {
     let path = std::path::absolute(path).ok()?;
     let url = Url::from_file_path(&path).ok()?.to_string();
     let display_path = path.display().to_string().replace(MAIN_SEPARATOR, "/");
     let text = format!("file:///{}", display_path.trim_start_matches('/'));
     Some(SavedFile {
-        message,
+        encoding,
         path: path.display().to_string(),
         text,
         url,
@@ -2114,7 +2108,6 @@ impl MonolithApp {
         self.job = None;
 
         if self.cancel.load(Ordering::Relaxed) {
-            self.show_stopped_results();
             return;
         }
 
@@ -2123,22 +2116,6 @@ impl MonolithApp {
                 .entry(*id)
                 .or_insert_with(|| Err("worker thread stopped unexpectedly".to_string()));
         }
-        let results: JobResult = self
-            .job_targets
-            .iter()
-            .map(|id| {
-                let target = self
-                    .targets
-                    .tags
-                    .iter()
-                    .find(|tag| tag.id == *id)
-                    .map(|tag| tag.value.clone())
-                    .unwrap_or_default();
-                let result = self.outcomes[id].clone();
-                (target, result)
-            })
-            .collect();
-        self.show_results(results);
     }
 
     /// Snapshot of settings other than tags, to detect edits after a completed save
@@ -2173,8 +2150,6 @@ impl MonolithApp {
     fn clear_results(&mut self) {
         self.job_targets.clear();
         self.outcomes.clear();
-        self.saved_file = None;
-        self.status.clear();
     }
 
     /// How tags of targets look: what's being saved, what's been saved, and what couldn't be
@@ -2184,12 +2159,10 @@ impl MonolithApp {
         let mut looks = HashMap::new();
         for id in &self.job_targets {
             let look = match self.outcomes.get(id) {
-                Some(Ok((path, encoding))) => {
-                    match saved_file(path, saved_message(encoding.as_deref())) {
-                        Some(file) => TagLook::Saved(Rc::new(file)),
-                        None => TagLook::Plain,
-                    }
-                }
+                Some(Ok((path, encoding))) => match saved_file(path, encoding.clone()) {
+                    Some(file) => TagLook::Saved(Rc::new(file)),
+                    None => TagLook::Plain,
+                },
                 Some(Err(error)) => TagLook::Failed(error.clone()),
                 None if self.job.is_none() => TagLook::Plain,
                 None if *id == current_id && total > 0 => {
@@ -2201,95 +2174,6 @@ impl MonolithApp {
             looks.insert(*id, look);
         }
         looks
-    }
-
-    /// What's been saved, and where
-    fn show_results(&mut self, results: JobResult) {
-        let count = results.len();
-        let mut saved: Vec<(String, Option<String>)> = vec![];
-        let mut saved_targets = 0;
-        for (_, result) in results {
-            // What went wrong is on the tags of what it went wrong with
-            if let Ok(file) = result {
-                saved_targets += 1;
-                if !saved.iter().any(|(path, _)| *path == file.0) {
-                    saved.push(file);
-                }
-            }
-        }
-        let all_saved = saved_targets == count;
-
-        match saved.as_slice() {
-            // One file, whether there was one target or an archive of all of them
-            [(path, encoding)] if all_saved => {
-                let message = saved_message(encoding.as_deref());
-                self.status = format!("{message} {path}");
-                self.saved_file = saved_file(path, message);
-            }
-            // One file, with some targets having failed
-            [(path, encoding)] => {
-                let message = match encoding.as_deref() {
-                    Some(encoding) => format!("Saved {saved_targets} of {count} in {encoding} to"),
-                    None => format!("Saved {saved_targets} of {count} to"),
-                };
-                self.status = format!("{message} {path}");
-                self.saved_file = saved_file(path, message);
-            }
-            // Several, they're where the first one is
-            [(path, _), ..] => {
-                let directory = Path::new(path)
-                    .parent()
-                    .map(|directory| directory.display().to_string())
-                    .unwrap_or_default();
-                let message = match all_saved {
-                    true => format!("Saved {} files to", saved.len()),
-                    false => format!("Saved {saved_targets} of {count} files to"),
-                };
-                self.status = format!("{message} {directory}");
-                self.saved_file = saved_file(&directory, message);
-            }
-            [] => {}
-        }
-    }
-
-    /// Summary after the user stopped an in-progress save
-    fn show_stopped_results(&mut self) {
-        let count = self.job_targets.len();
-        let mut saved: Vec<(String, Option<String>)> = vec![];
-        let mut saved_targets = 0;
-        for id in &self.job_targets {
-            if let Some(Ok(file)) = self.outcomes.get(id) {
-                saved_targets += 1;
-                if !saved.iter().any(|(path, _)| *path == file.0) {
-                    saved.push(file.clone());
-                }
-            }
-        }
-        match saved.as_slice() {
-            [(path, encoding)] => {
-                let message = match encoding.as_deref() {
-                    Some(encoding) => {
-                        format!("Stopped, saved {saved_targets} of {count} in {encoding} to")
-                    }
-                    None => format!("Stopped, saved {saved_targets} of {count} to"),
-                };
-                self.status = format!("{message} {path}");
-                self.saved_file = saved_file(path, message);
-            }
-            [(path, _), ..] => {
-                let directory = Path::new(path)
-                    .parent()
-                    .map(|directory| directory.display().to_string())
-                    .unwrap_or_default();
-                let message = format!("Stopped, saved {saved_targets} of {count} files to");
-                self.status = format!("{message} {directory}");
-                self.saved_file = saved_file(&directory, message);
-            }
-            [] => {
-                self.saved_file = None;
-                self.status = "Stopped".to_string();
-            }
-        }
     }
 
     /// Picks a file for the given tag, or any number of them for new tags
@@ -2649,40 +2533,6 @@ impl MonolithApp {
             }
         });
     }
-
-    /// Link to the saved file; a tooltip with all of its text is there if it didn't fit
-    fn saved_file_message(&self, ui: &mut egui::Ui, saved_file: &SavedFile) {
-        ui.horizontal(|ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            ui.spacing_mut().item_spacing.x = GRID_SPACING;
-
-            ui.label(&saved_file.message);
-
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let text = elide_middle(ui, &saved_file.text, &font, ui.available_width());
-            let is_elided = text != saved_file.text;
-            let mut link = ui.add(egui::Link::new(text));
-            if is_elided {
-                link = link.on_hover_text(saved_file.text.as_str());
-            }
-            if link.clicked() {
-                open_url(&saved_file.url);
-            }
-        });
-    }
-
-    /// Row for messages, once saving is done
-    fn status_row(&self, ui: &mut egui::Ui, busy: bool) {
-        // How saving goes shows on the tags
-        if busy {
-            return;
-        }
-        if let Some(saved_file) = &self.saved_file {
-            self.saved_file_message(ui, saved_file);
-        } else if !self.status.is_empty() {
-            ui.add(egui::Label::new(&self.status).truncate()); // Full text is shown on hover
-        }
-    }
 }
 
 impl eframe::App for MonolithApp {
@@ -2781,9 +2631,6 @@ impl eframe::App for MonolithApp {
 
                 ui.add_space(ROW_SPACING);
                 self.start_row(ui, busy, is_locked);
-
-                ui.add_space(ROW_SPACING);
-                self.status_row(ui, busy);
             });
     }
 }
