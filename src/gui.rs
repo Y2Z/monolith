@@ -1,9 +1,13 @@
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process::{self, Command};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread;
 use std::time::Duration;
 
@@ -16,11 +20,12 @@ use tempfile::{Builder, NamedTempFile};
 use monolith::browser;
 use monolith::cache::Cache;
 use monolith::core::{
-    MonolithOptions, MonolithOutputFormat, create_monolithic_document, create_output_file,
-    format_output_path, output_file_pattern, parse_target,
+    MonolithError, MonolithOptions, MonolithOutputFormat, create_monolithic_document,
+    create_output_file, format_output_path, output_file_pattern, parse_target, probe_target,
+    read_archives, untitled_name,
 };
-use monolith::net::PrefetchProgress;
-use monolith::session::Session;
+use monolith::net::{Credentials, PrefetchProgress};
+use monolith::session::{Records, Session};
 use monolith::url::Url;
 
 const BORDER_GRAY: u8 = 0x22;
@@ -36,7 +41,7 @@ const CHECKBOX_ROW_HEIGHT: f32 = 18.0;
 const CHECKBOX_ROW_SPACING: f32 = 3.0;
 const CHECKBOX_SIZE: f32 = 13.0;
 const CORNER_RADIUS: u8 = 5;
-const DEFAULT_OUTPUT_FILE_NAME: &str = "%title% - %timestamp%.%extension%";
+const DEFAULT_OUTPUT_FILE_NAME: &str = "%title%.%extension%";
 // Sorted, except for the first one; UTF-16 isn't here because encoding_rs can't write it
 const ORIGINAL_ENCODING_LABEL: &str = "Original charset";
 const OUTPUT_ENCODINGS: &[&str] = &[
@@ -80,7 +85,6 @@ const INPUT_MARGIN: egui::Margin = egui::Margin::symmetric(6, 2);
 const MIN_FIELD_WIDTH: f32 = 120.0;
 const MUTED_GRAY: u8 = 0x8A; // Row labels and checkboxes that are turned off
 const POINTER_CURSOR: egui::CursorIcon = egui::CursorIcon::PointingHand;
-const PROGRESS_BAR_HEIGHT: f32 = 20.0;
 const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 const ROW_HEIGHT: f32 = 24.0;
 const ROW_SPACING: f32 = 7.0; // Vertical gap between the rows of the window
@@ -91,6 +95,23 @@ const SPINNER_SIZE: f32 = 16.0;
 const START_BUTTON_HEIGHT: f32 = 44.0;
 const TARGET_BUTTON: &str = "Open file";
 const TARGET_LABEL: &str = "Target:";
+const TARGET_HINT: &str = "Paste URLs or file paths";
+const TARGET_LINES: usize = 2; // Tags wrap onto this many lines, then they scroll
+const ARCHIVES_LABEL: &str = "Archives:";
+const ARCHIVES_HINT: &str = "WARC, HAR, MHTML or WebArchive files to take pages from";
+const ARCHIVES_LINES: usize = 1;
+const ARCHIVE_EXTENSIONS: &[&str] = &["mht", "mhtml", "warc", "gz", "har", "webarchive"];
+const ERROR_RED: egui::Color32 = egui::Color32::from_rgb(0xD0, 0x55, 0x55);
+const ENTRY_MIN_WIDTH: f32 = 180.0; // Less than that left on the line, and it goes onto the next one
+const FIELD_PADDING: f32 = 2.0; // Between the border of a field of tags and what's in it
+const PILL_CLOSE_SIZE: f32 = 14.0;
+const PILL_FILL_GRAY: u8 = 0x26;
+const PILL_HEIGHT: f32 = 20.0;
+const PILL_HOVER_GRAY: u8 = 0x36;
+const PILL_MAX_TEXT_WIDTH: f32 = 260.0; // Longer text gets an ellipsis in the middle
+const PILL_PADDING: f32 = 7.0;
+const PILL_SPACING: f32 = 4.0;
+const SCROLL_BAR_WIDTH: f32 = 4.0;
 const TITLE_BAR_BUTTON_SIZE: [f32; 2] = [26.0, 24.0];
 const TITLE_BAR_ICON_EXTENT: f32 = 5.5; // Half the width of the icons, stroke and blur included
 const TITLE_BAR_HEIGHT: f32 = 28.0;
@@ -104,7 +125,7 @@ const WINDOW_CORNER_RADIUS: u8 = 10;
 const WINDOW_CORNER_RADIUS: u8 = 8;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const WINDOW_CORNER_RADIUS: u8 = 12;
-const TIMEOUT_DEFAULT: u64 = 120; // Same as the CLI
+const TIMEOUT_DEFAULT: u64 = 60; // Pages that take longer are rare, the slider goes further
 const TIMEOUT_MAX: u64 = 600; // What Session falls back to, also the most that can be typed in
 const TIMEOUT_MIN: u64 = 1; // Session treats 0 as the maximum, which isn't what it looks like
 const TIMEOUT_SLIDER_MAX: u64 = 120; // Anything above that is rarely needed, and can be typed in
@@ -116,11 +137,111 @@ const WINDOW_MARGIN: egui::Margin = egui::Margin {
     top: 2,
     bottom: 6,
 };
-const WINDOW_SIZE: [f32; 2] = [716.0, 316.0]; // Roughly 9:4, proportions of the monolith
+// Roughly 9:4, proportions of the monolith; it's the same height no matter what's in it
+const WINDOW_SIZE: [f32; 2] = [
+    716.0,
+    316.0 + field_height(TARGET_LINES) - ROW_HEIGHT + field_height(ARCHIVES_LINES) + ROW_SPACING,
+];
 
-/// Outcome of a background job: path of the written file, along with
+/// What saving one of the targets has come to: path of the written file, along with
 /// the encoding used (not known for files that get saved as they are), or an error message
-type JobResult = Result<(String, Option<String>), String>;
+type TargetResult = Result<(String, Option<String>), String>;
+
+/// Outcome of a background job, for each of the targets
+type JobResult = Vec<(String, TargetResult)>;
+
+/// What a background job lets know about, as it goes
+enum JobEvent {
+    /// Target of the tag with given ID is done
+    Saved(u64, TargetResult),
+}
+
+/// How far a background job has gotten
+struct JobProgress {
+    /// Number of the target being saved, from 1
+    target: AtomicUsize,
+    targets: usize,
+    /// Tag ID currently being worked on, or u64::MAX when idle
+    current_id: AtomicU64,
+    /// Of the target being saved
+    prefetch: Mutex<Arc<PrefetchProgress>>,
+}
+
+impl Default for JobProgress {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl JobProgress {
+    fn new(targets: usize) -> Self {
+        Self {
+            target: AtomicUsize::new(0),
+            targets,
+            current_id: AtomicU64::new(u64::MAX),
+            prefetch: Mutex::new(Arc::default()),
+        }
+    }
+
+    fn prefetch(&self) -> Arc<PrefetchProgress> {
+        Arc::clone(
+            &self
+                .prefetch
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+}
+
+/// File that targets get written into: WARC archives hold all of them, it's one for each
+/// target otherwise
+#[derive(Clone, Default)]
+struct SharedFile {
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    path: Arc<Mutex<Option<String>>>,
+}
+
+impl Write for SharedFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.writer.lock().unwrap().as_mut() {
+            Some(writer) => writer.write(buf),
+            None => Ok(buf.len()),
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self.writer.lock().unwrap().as_mut() {
+            Some(writer) => writer.write_all(buf),
+            None => Ok(()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.writer.lock().unwrap().as_mut() {
+            Some(writer) => writer.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A document to be saved alongside others, and the file it has claimed on disk so that links
+/// between them can be rewritten to lead to each other
+struct Claim {
+    /// Tag IDs that resolved to this document (usually one, more if targets redirected here)
+    tags: Vec<u64>,
+    /// 1-based position of the first tag in the job, for progress display
+    position: usize,
+    /// Where it has turned out to be, after redirects
+    url: Url,
+    /// Where it was asked for (if redirected), including any duplicate tags that also led here
+    original_urls: Vec<Url>,
+    /// Credentials for HTTP authentication, given along with the target or learned from redirects
+    credentials: Credentials,
+    /// What it is, as who: the same page can be something else for someone who's logged in
+    identity: String,
+    /// Claimed output file path on disk
+    path: String,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum OutputFormat {
@@ -157,15 +278,632 @@ impl OutputFormat {
     }
 }
 
+/// What a file dialog is open for
+enum Browsing {
+    /// Tag of the given ID, new tags if there's none
+    Tag(Field, Option<u64>),
+    OutputPath,
+}
+
+/// Where the dialog for picking where to save opens, and what file name it suggests: directories
+/// (and paths that end with a separator) are where files go, the last part of the path is only a
+/// file name otherwise
+fn output_dialog_location(output_path: &str) -> (Option<PathBuf>, String) {
+    let output_path = output_path.trim();
+    let path = Path::new(output_path);
+    let is_directory =
+        output_path.ends_with('/') || output_path.ends_with(MAIN_SEPARATOR) || path.is_dir();
+
+    match (output_path.is_empty(), is_directory, path.file_name()) {
+        (true, _, _) => (
+            default_output_directory(),
+            DEFAULT_OUTPUT_FILE_NAME.to_string(),
+        ),
+        (false, true, _) | (false, false, None) => (
+            Some(path.to_path_buf()),
+            DEFAULT_OUTPUT_FILE_NAME.to_string(),
+        ),
+        (false, false, Some(name)) => (
+            path.parent().map(Path::to_path_buf),
+            name.to_string_lossy().into_owned(),
+        ),
+    }
+}
+
+/// Runs a future to completion on the current thread (used for waiting on async file dialogs
+/// off the UI thread)
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct ThreadWaker(thread::Thread);
+
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut context = TaskContext::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+/// Which of the fields of tags it is
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Targets,
+    Archives,
+}
+
+/// Height of a field of tags with given number of lines
+const fn field_height(lines: usize) -> f32 {
+    lines as f32 * PILL_HEIGHT + (lines - 1) as f32 * PILL_SPACING + 2.0 * FIELD_PADDING
+}
+
+/// What a tag looks like at the moment
+#[derive(Clone)]
+enum TagLook {
+    Plain,
+    /// Its turn hasn't come yet
+    Waiting,
+    /// Being saved, this much of it is done
+    Saving(f32),
+    /// Saved into this file
+    Saved(Rc<SavedFile>),
+    /// Couldn't be saved, this is why
+    Failed(String),
+}
+
+struct Tag {
+    id: u64,
+    value: String,
+}
+
+/// Text field that turns what gets put into it into tags: it's the last thing in it, after the
+/// tags, and tags turn back into text fields once they're clicked
+#[derive(Default)]
+struct TagField {
+    tags: Vec<Tag>,
+    entry: String,                  // What's being typed at the end
+    editing: Option<(u64, String)>, // Tag that's a text field again, and what's in it
+    next_id: u64,
+    focus: Option<Option<u64>>, // What gets typed into next: the entry, or a tag being edited
+}
+
+/// What happened to a field of tags
+#[derive(Default)]
+struct TagFieldOutput {
+    changed: bool,               // Tags got added, removed, or changed
+    submitted: bool,             // Enter got pressed with nothing to add
+    browse: Option<Option<u64>>, // Open file got clicked: for the given tag, or for new ones
+}
+
+impl TagField {
+    fn values(&self) -> Vec<String> {
+        self.tags.iter().map(|tag| tag.value.clone()).collect()
+    }
+
+    /// Adds a tag, unless it's empty or there's one like it already
+    fn add(&mut self, value: &str) -> bool {
+        let value = value.trim();
+        if value.is_empty() || self.tags.iter().any(|tag| tag.value == value) {
+            return false;
+        }
+        self.tags.push(Tag {
+            id: self.next_id,
+            value: value.to_string(),
+        });
+        self.next_id += 1;
+        true
+    }
+
+    /// Makes tags out of what's been typed, whitespace separates them
+    fn commit_entry(&mut self) -> bool {
+        let entry = std::mem::take(&mut self.entry);
+        let mut changed = false;
+        for value in entry.split_whitespace() {
+            changed |= self.add(value);
+        }
+        changed
+    }
+
+    /// Changes what's in the tag, removes it if there's nothing left
+    fn set(&mut self, id: u64, value: &str) -> bool {
+        let value = value.trim();
+        if value.is_empty() {
+            return self.remove(id);
+        }
+        match self.tags.iter_mut().find(|tag| tag.id == id) {
+            Some(tag) if tag.value != value => {
+                tag.value = value.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn remove(&mut self, id: u64) -> bool {
+        let count = self.tags.len();
+        self.tags.retain(|tag| tag.id != id);
+        self.tags.len() != count
+    }
+
+    /// Ends editing of the tag that's being edited, keeping what's been typed into it
+    fn finish_editing(&mut self) -> bool {
+        match self.editing.take() {
+            Some((id, value)) => self.set(id, &value),
+            None => false,
+        }
+    }
+
+    fn entry_id(id_salt: &str) -> egui::Id {
+        egui::Id::unique((id_salt, "entry"))
+    }
+
+    fn tag_id(id_salt: &str, id: u64) -> egui::Id {
+        egui::Id::unique((id_salt, "tag", id))
+    }
+
+    /// Draws the field, nothing in it can be changed while it's locked
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        (id_salt, hint, lines): (&str, &str, usize),
+        locked: bool,
+        looks: &HashMap<u64, TagLook>,
+    ) -> TagFieldOutput {
+        let mut output = TagFieldOutput::default();
+        let focused = ui.ctx().memory(|memory| memory.focused());
+        let has_focus = focused == Some(Self::entry_id(id_salt))
+            || self
+                .editing
+                .as_ref()
+                .is_some_and(|(id, _)| focused == Some(Self::tag_id(id_salt, *id)));
+        let border = match has_focus {
+            true => FOCUS_GRAY,
+            false => BORDER_GRAY,
+        };
+        let inner_height = field_height(lines) - 2.0 * FIELD_PADDING;
+        // Clicking anywhere in the field that isn't a tag gets to typing; it's what's under the
+        // tags, it has to be there before them
+        let background = ui.interact(
+            egui::Rect::from_min_size(
+                ui.cursor().min,
+                egui::vec2(ui.available_width(), field_height(lines)),
+            ),
+            egui::Id::unique((id_salt, "background")),
+            egui::Sense::click(),
+        );
+
+        let frame = egui::Frame::NONE
+            .fill(egui::Color32::from_gray(INPUT_GRAY))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(border)))
+            .corner_radius(CORNER_RADIUS)
+            .inner_margin(FIELD_PADDING);
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // A scroll bar of its own, rather than one that only shows up once it's hovered
+            ui.spacing_mut().scroll = egui::style::ScrollStyle {
+                bar_width: SCROLL_BAR_WIDTH,
+                bar_inner_margin: FIELD_PADDING,
+                bar_outer_margin: 0.0,
+                ..egui::style::ScrollStyle::solid()
+            };
+            egui::ScrollArea::vertical()
+                .id_salt((id_salt, "scroll"))
+                .min_scrolled_height(inner_height)
+                .max_height(inner_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(PILL_SPACING, PILL_SPACING);
+                        self.show_tags(ui, id_salt, locked, looks, &mut output);
+                        self.show_entry(ui, (id_salt, hint), locked, &mut output);
+                    });
+                });
+        });
+
+        if !locked && background.clicked() {
+            self.focus = Some(None);
+        }
+        // What's to be focused, and tags that have just turned into text fields, get shown next time
+        if self.focus.is_some() || output.changed {
+            ui.ctx().request_repaint();
+        }
+        output
+    }
+
+    fn show_tags(
+        &mut self,
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        locked: bool,
+        looks: &HashMap<u64, TagLook>,
+        output: &mut TagFieldOutput,
+    ) {
+        let mut removed: Option<u64> = None;
+        let mut edited = false;
+        for tag in &self.tags {
+            let id = Self::tag_id(id_salt, tag.id);
+
+            // Being edited, it's a text field with a button to pick a file
+            if let Some((_, value)) = self
+                .editing
+                .as_mut()
+                .filter(|(editing, _)| *editing == tag.id)
+            {
+                let width = (text_width(ui, value)
+                    + 2.0 * PILL_PADDING
+                    + PILL_SPACING
+                    + button_width(ui)
+                    + 6.0)
+                    .clamp(ENTRY_MIN_WIDTH, ui.available_width());
+                let (field, browse) = entry_pill(ui, id, value, ("", true), width, locked);
+                if self.focus == Some(Some(tag.id)) {
+                    focus_at_end(ui, &field, value);
+                    self.focus = None;
+                }
+                if browse {
+                    self.editing = None;
+                    output.browse = Some(Some(tag.id));
+                } else if field.lost_focus() {
+                    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                        self.editing = None;
+                    } else {
+                        edited = true;
+                    }
+                    if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                        self.focus = Some(None);
+                    }
+                }
+                continue;
+            }
+
+            let look = looks.get(&tag.id).cloned().unwrap_or(TagLook::Plain);
+            let (clicked, closed) = pill(ui, id, &tag.value, &look, locked);
+            if closed {
+                removed = Some(tag.id);
+            } else if clicked {
+                match &look {
+                    TagLook::Saved(file) => open_url(&file.url),
+                    _ => {
+                        self.editing = Some((tag.id, tag.value.clone()));
+                        self.focus = Some(Some(tag.id));
+                    }
+                }
+            }
+        }
+
+        if edited {
+            output.changed |= self.finish_editing();
+        }
+        if let Some(id) = removed {
+            output.changed |= self.remove(id);
+        }
+    }
+
+    fn show_entry(
+        &mut self,
+        ui: &mut egui::Ui,
+        (id_salt, hint): (&str, &str),
+        locked: bool,
+        output: &mut TagFieldOutput,
+    ) {
+        // It takes up the rest of the line, or the next one if there's too little left
+        if ui.available_size_before_wrap().x < ENTRY_MIN_WIDTH {
+            ui.end_row();
+        }
+        let width = ui.available_size_before_wrap().x;
+        let hint = match self.tags.is_empty() {
+            true => hint,
+            false => "",
+        };
+        let (field, browse) = entry_pill(
+            ui,
+            Self::entry_id(id_salt),
+            &mut self.entry,
+            (hint, false),
+            width,
+            locked,
+        );
+        if browse {
+            output.browse = Some(None);
+        }
+        if self.focus == Some(None) {
+            focus_at_end(ui, &field, &self.entry);
+            self.focus = None;
+        }
+
+        // Whitespace separates tags: everything before the last of it becomes tags
+        if field.changed() && self.entry.contains(char::is_whitespace) {
+            let rest = match self.entry.ends_with(char::is_whitespace) {
+                true => String::new(),
+                false => self
+                    .entry
+                    .split_whitespace()
+                    .next_back()
+                    .unwrap_or("")
+                    .to_string(),
+            };
+            let done = self.entry[..self.entry.len() - rest.len()].to_string();
+            self.entry = done;
+            output.changed |= self.commit_entry();
+            self.entry = rest;
+        }
+
+        let pressed = |key| ui.input(|input| input.key_pressed(key));
+        if field.lost_focus() && pressed(egui::Key::Enter) {
+            match self.entry.trim().is_empty() {
+                true => output.submitted = true,
+                false => {
+                    output.changed |= self.commit_entry();
+                    self.focus = Some(None);
+                }
+            }
+        } else if field.lost_focus() {
+            output.changed |= self.commit_entry();
+        } else if field.has_focus() && self.entry.is_empty() && pressed(egui::Key::Backspace) {
+            // Backspace at the very start takes the last tag away
+            if let Some(tag) = self.tags.last() {
+                let id = tag.id;
+                output.changed |= self.remove(id);
+            }
+        }
+        if field.gained_focus() {
+            field.scroll_to_me(None);
+        }
+    }
+}
+
+/// Text field with a button that picks a file at its end, outlined if it's a tag being edited;
+/// returns the field, and whether the button got clicked
+fn entry_pill(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    value: &mut String,
+    (hint, is_outlined): (&str, bool),
+    width: f32,
+    locked: bool,
+) -> (egui::Response, bool) {
+    let button_width = button_width(ui);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, PILL_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            if is_outlined {
+                let rect =
+                    egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, PILL_HEIGHT));
+                ui.painter().rect(
+                    rect,
+                    CORNER_RADIUS,
+                    egui::Color32::from_gray(PILL_FILL_GRAY),
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(CHECKBOX_OUTLINE_GRAY)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            ui.spacing_mut().item_spacing.x = PILL_SPACING;
+            let field_width = (width - button_width - PILL_SPACING).max(0.0);
+            let field = ui.add_sized(
+                [field_width, PILL_HEIGHT],
+                egui::TextEdit::singleline(value)
+                    .id(id)
+                    .hint_text(hint)
+                    .frame(
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(PILL_PADDING as i8, 0)),
+                    )
+                    .interactive(!locked)
+                    .text_color(egui::Color32::WHITE)
+                    .desired_width(field_width),
+            );
+            let browse = ui
+                .add_enabled_ui(!locked, |ui| {
+                    ui.add_sized(
+                        [button_width, PILL_HEIGHT],
+                        egui::Button::new(TARGET_BUTTON),
+                    )
+                    .on_hover_cursor(POINTER_CURSOR)
+                    .clicked()
+                })
+                .inner;
+            (field, browse)
+        },
+    )
+    .inner
+}
+
+fn text_width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            text.to_string(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            egui::Color32::WHITE,
+        )
+        .size()
+        .x
+}
+
+fn button_width(ui: &egui::Ui) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    ui.painter()
+        .layout_no_wrap(TARGET_BUTTON.to_string(), font, egui::Color32::WHITE)
+        .size()
+        .x
+        .ceil()
+        + 2.0 * ui.spacing().button_padding.x
+}
+
+/// Tag: what's in it (with an ellipsis in the middle if it's too long), and a button that takes it
+/// away; returns whether it got clicked, and whether it got taken away
+fn pill(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    value: &str,
+    look: &TagLook,
+    locked: bool,
+) -> (bool, bool) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let (text, tooltip) = match look {
+        TagLook::Saved(file) => (
+            Path::new(&file.path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.text.clone()),
+            Some(file.text.clone()),
+        ),
+        _ => (value.to_string(), None),
+    };
+    let shown = elide_middle(ui, &text, &font, PILL_MAX_TEXT_WIDTH);
+    let tooltip = tooltip.or_else(|| (shown != text).then(|| text.clone()));
+    let is_busy = matches!(look, TagLook::Waiting | TagLook::Saving(_));
+    let has_close = !locked && !is_busy;
+
+    let mut width = text_width(ui, &shown) + 2.0 * PILL_PADDING;
+    if has_close {
+        width += PILL_CLOSE_SIZE;
+    }
+    let width = width.min(ui.available_width());
+    let sense = match locked || is_busy {
+        true => egui::Sense::hover(),
+        false => egui::Sense::click(),
+    };
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width, PILL_HEIGHT), sense);
+    let close_rect = egui::Rect::from_center_size(
+        egui::pos2(
+            rect.right() - PILL_PADDING - PILL_CLOSE_SIZE / 2.0 + 3.0,
+            rect.center().y,
+        ),
+        egui::vec2(PILL_CLOSE_SIZE, PILL_CLOSE_SIZE),
+    );
+    let close = has_close.then(|| ui.interact(close_rect, id.with("close"), egui::Sense::click()));
+    let is_hovered = response.hovered() && !close.as_ref().is_some_and(|close| close.hovered());
+
+    let painter = ui.painter_at(rect);
+    let text_pos = egui::pos2(rect.left() + PILL_PADDING, rect.center().y);
+    match look {
+        TagLook::Waiting | TagLook::Saving(_) => {
+            // A progress bar: filled with white as far as it's gotten, text turns black there
+            let done = match look {
+                TagLook::Saving(done) => *done,
+                _ => 0.0,
+            };
+            painter.rect_filled(rect, CORNER_RADIUS, egui::Color32::from_gray(INPUT_GRAY));
+            painter.rect_stroke(
+                rect,
+                CORNER_RADIUS,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(CHECKBOX_OUTLINE_GRAY)),
+                egui::StrokeKind::Inside,
+            );
+            // Its turn hasn't come yet
+            let text_gray = match look {
+                TagLook::Waiting => MUTED_GRAY,
+                _ => 0xFF,
+            };
+            painter.text(
+                text_pos,
+                egui::Align2::LEFT_CENTER,
+                &shown,
+                font.clone(),
+                egui::Color32::from_gray(text_gray),
+            );
+            let filled = rect.with_max_x(rect.left() + rect.width() * done.clamp(0.0, 1.0));
+            let filled_painter = ui.painter_at(filled);
+            filled_painter.rect_filled(rect, CORNER_RADIUS, egui::Color32::WHITE);
+            filled_painter.text(
+                text_pos,
+                egui::Align2::LEFT_CENTER,
+                &shown,
+                font,
+                egui::Color32::BLACK,
+            );
+        }
+        _ => {
+            let fill = match is_hovered {
+                true => PILL_HOVER_GRAY,
+                false => PILL_FILL_GRAY,
+            };
+            painter.rect_filled(rect, CORNER_RADIUS, egui::Color32::from_gray(fill));
+            if matches!(look, TagLook::Failed(_)) {
+                painter.rect_stroke(
+                    rect,
+                    CORNER_RADIUS,
+                    egui::Stroke::new(1.0, ERROR_RED),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let galley = painter.layout_no_wrap(shown.clone(), font, egui::Color32::WHITE);
+            let text_rect = egui::Align2::LEFT_CENTER.anchor_size(text_pos, galley.size());
+            painter.galley(text_rect.min, galley, egui::Color32::WHITE);
+            // Saved files are links
+            if matches!(look, TagLook::Saved(_)) && is_hovered {
+                painter.hline(
+                    text_rect.x_range(),
+                    text_rect.bottom(),
+                    egui::Stroke::new(1.0, egui::Color32::WHITE),
+                );
+            }
+        }
+    }
+    if let Some(close) = &close {
+        let gray = match close.hovered() {
+            true => 0xFF,
+            false => MUTED_GRAY,
+        };
+        let stroke = egui::Stroke::new(1.5, egui::Color32::from_gray(gray));
+        let center = close_rect.center();
+        let extent = 3.5;
+        painter.line_segment(
+            [
+                center + egui::vec2(-extent, -extent),
+                center + egui::vec2(extent, extent),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                center + egui::vec2(-extent, extent),
+                center + egui::vec2(extent, -extent),
+            ],
+            stroke,
+        );
+    }
+
+    if let TagLook::Failed(error) = look {
+        // What went wrong, in red, under what it went wrong with
+        response = response.on_hover_ui(|ui| {
+            ui.label(value);
+            ui.label(egui::RichText::new(error).color(ERROR_RED));
+        });
+    } else if let Some(tooltip) = tooltip {
+        response = response.on_hover_text(tooltip);
+    }
+    if !locked && !is_busy {
+        response = response.on_hover_cursor(POINTER_CURSOR);
+    }
+    let closed = close.is_some_and(|close| close.clicked());
+    (response.clicked() && !closed, closed)
+}
+
 /// Page that got written to disk
 struct SavedFile {
-    encoding: Option<String>,
+    message: String, // What goes before it
+    path: String,
     text: String, // For display: same as the URL, except it's not percent-encoded
     url: String,
 }
 
 struct MonolithApp {
-    target: String,
+    targets: TagField,
+    archives: TagField, // Pages get taken from these, never from the network (-a)
+    dialog: Option<(Browsing, Receiver<Vec<PathBuf>>)>, // Some while a file dialog is open
     output_path: String,
     output_format: OutputFormat,
     output_encoding: Option<&'static str>, // None keeps the document's own encoding
@@ -179,11 +917,14 @@ struct MonolithApp {
     browser: bool,
     isolate: bool,
     unwrap_noscript: bool,
+    simplify: bool,
     ignore_errors: bool,
     insecure: bool,
-    timeout: u64,                     // In seconds
-    job: Option<Receiver<JobResult>>, // Some while a page is being saved
-    progress: Arc<PrefetchProgress>,  // Of the page being saved
+    timeout: u64,                         // In seconds
+    job: Option<Receiver<JobEvent>>,      // Some while pages are being saved
+    progress: Arc<JobProgress>,           // Of the pages being saved
+    job_targets: Vec<u64>,                // Tags of what's being saved, or has been, in order
+    outcomes: HashMap<u64, TargetResult>, // Of the targets that are done
     saved_file: Option<SavedFile>,
     status: String,
 }
@@ -191,7 +932,9 @@ struct MonolithApp {
 impl Default for MonolithApp {
     fn default() -> Self {
         Self {
-            target: String::new(),
+            targets: TagField::default(),
+            archives: TagField::default(),
+            dialog: None,
             output_path: default_output_path(),
             output_format: OutputFormat::Html,
             output_encoding: None,
@@ -205,11 +948,14 @@ impl Default for MonolithApp {
             browser: false,
             isolate: true,
             unwrap_noscript: false,
+            simplify: false,
             ignore_errors: false,
             insecure: false,
             timeout: TIMEOUT_DEFAULT,
             job: None,
             progress: Arc::default(),
+            job_targets: vec![],
+            outcomes: HashMap::new(),
             saved_file: None,
             status: String::new(),
         }
@@ -349,18 +1095,45 @@ fn black_visuals() -> egui::Visuals {
     visuals
 }
 
+/// Where pages get saved unless said otherwise: the downloads directory (where the system says
+/// it is, or where it usually is), the home directory if there's no such thing
 fn default_output_path() -> String {
-    let user_dirs = UserDirs::new();
-    match user_dirs.as_ref().and_then(|dirs| dirs.download_dir()) {
-        Some(dir) => dir.join(DEFAULT_OUTPUT_FILE_NAME).display().to_string(),
+    match default_output_directory() {
+        Some(directory) => directory
+            .join(DEFAULT_OUTPUT_FILE_NAME)
+            .display()
+            .to_string(),
         None => DEFAULT_OUTPUT_FILE_NAME.to_string(),
     }
+}
+
+fn default_output_directory() -> Option<PathBuf> {
+    let user_dirs = UserDirs::new();
+    let home = user_dirs.as_ref().map(|dirs| dirs.home_dir().to_path_buf());
+    user_dirs
+        .as_ref()
+        .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+        .or_else(|| {
+            home.as_ref()
+                .map(|home| home.join("Downloads"))
+                .filter(|dir| dir.is_dir())
+        })
+        .or(home)
+        .or_else(|| std::env::current_dir().ok())
 }
 
 /// Documents can declare their encoding in all kinds of ways, this gets rid of the variety
 fn encoding_name(label: &str) -> String {
     Encoding::for_label(label.as_bytes())
         .map_or_else(|| label.to_string(), |encoding| encoding.name().to_string())
+}
+
+/// What a file gets named after: the document's title, or its URL if it has none
+fn name_of(title: Option<&str>, url: Option<&Url>) -> String {
+    match title.filter(|title| !title.trim().is_empty()) {
+        Some(title) => title.to_string(),
+        None => url.map_or("Untitled".to_string(), untitled_name),
+    }
 }
 
 /// What goes before the path of a saved file
@@ -371,13 +1144,14 @@ fn saved_message(encoding: Option<&str>) -> String {
     }
 }
 
-fn saved_file(path: &str, encoding: Option<String>) -> Option<SavedFile> {
+fn saved_file(path: &str, message: String) -> Option<SavedFile> {
     let path = std::path::absolute(path).ok()?;
     let url = Url::from_file_path(&path).ok()?.to_string();
     let display_path = path.display().to_string().replace(MAIN_SEPARATOR, "/");
     let text = format!("file:///{}", display_path.trim_start_matches('/'));
     Some(SavedFile {
-        encoding,
+        message,
+        path: path.display().to_string(),
         text,
         url,
     })
@@ -439,35 +1213,73 @@ fn save_document(
     target: String,
     output_path: &str,
     format: OutputFormat,
+    file: SharedFile,
 ) -> Result<(String, Option<String>), String> {
-    // Where it's ended up, once the file has been created
-    let saved_path: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // Directories get files named the default way
     let output_path = output_file_pattern(output_path, DEFAULT_OUTPUT_FILE_NAME);
-    let path_holder = Arc::clone(&saved_path);
     let url = parse_target(&target).ok();
+    let shared = file.clone();
+    let opened = Arc::new(AtomicBool::new(false));
+    let opened_flag = Arc::clone(&opened);
     session.set_destination(Box::new(move |title| {
-        let path = format_output_path(
-            &output_path,
-            title.unwrap_or_default(),
-            url.as_ref(),
-            format.to_monolith(),
-        );
+        // It gets named after the first document that makes it in, others get added to it
+        let mut writer = shared.writer.lock().unwrap();
+        if writer.is_none() {
+            let name = name_of(title, url.as_ref());
+            let path = format_output_path(&output_path, &name, url.as_ref(), format.to_monolith());
 
-        // Directories that aren't there get created too
-        let (file, path) = create_output_file(&path)?;
-        *path_holder.lock().unwrap() = Some(path);
-        Ok(Box::new(BufWriter::new(file)) as Box<dyn Write + Send>)
+            // Directories that aren't there get created too
+            let (file, path) = create_output_file(&path)?;
+            *shared.path.lock().unwrap() = Some(path);
+            *writer = Some(Box::new(BufWriter::new(file)));
+        }
+        opened_flag.store(true, Ordering::Relaxed);
+        Ok(Box::new(shared.clone()) as Box<dyn Write + Send>)
     }));
 
     let result = create_monolithic_document(session, target);
-    let path = saved_path.lock().unwrap().take();
+    // Where it's ended up, once the file has been created
+    let path = file.path.lock().unwrap().clone();
     match (result, path) {
         (Ok(doc), Some(path)) => Ok((path, doc.encoding)),
         (Ok(_), None) => Err("nothing has been saved".to_string()),
         // The file stays, whatever made it into it may still be of use
-        (Err(error), Some(path)) => Err(format!("{error} ({path} is incomplete)")),
-        (Err(error), None) => Err(error.to_string()),
+        (Err(error), Some(path)) if opened.load(Ordering::Relaxed) => {
+            Err(format!("{error} ({path} is incomplete)"))
+        }
+        (Err(error), _) => Err(error.to_string()),
+    }
+}
+
+/// Writes a multi-target document into the file it already claimed during probing
+fn save_claimed_document(
+    mut session: Session,
+    target: String,
+    path: &str,
+) -> Result<(String, Option<String>), String> {
+    let opened = Arc::new(AtomicBool::new(false));
+    let opened_flag = Arc::clone(&opened);
+    let output_path = path.to_string();
+    session.set_destination(Box::new(move |_| {
+        let file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&output_path)?;
+        opened_flag.store(true, Ordering::Relaxed);
+        Ok(Box::new(BufWriter::new(file)) as Box<dyn Write + Send>)
+    }));
+
+    match create_monolithic_document(session, target) {
+        Ok(doc) => Ok((path.to_string(), doc.encoding)),
+        // The file stays, whatever made it into it may still be of use
+        Err(error) if opened.load(Ordering::Relaxed) => {
+            Err(format!("{error} ({path} is incomplete)"))
+        }
+        Err(error) => {
+            // Nothing was written yet, don't leave an empty placeholder behind
+            let _ = fs::remove_file(path);
+            Err(error.to_string())
+        }
     }
 }
 
@@ -482,6 +1294,7 @@ fn path_row_widths(ui: &egui::Ui) -> (f32, f32) {
             .ceil()
     };
     let label_width = measure(TARGET_LABEL, egui::TextStyle::Body)
+        .max(measure(ARCHIVES_LABEL, egui::TextStyle::Body))
         .max(measure(SAVE_TO_LABEL, egui::TextStyle::Body));
     let button_width = measure(TARGET_BUTTON, egui::TextStyle::Button)
         .max(measure(SAVE_TO_BUTTON, egui::TextStyle::Button))
@@ -726,30 +1539,28 @@ fn row_label(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(text).extend());
 }
 
-/// Full-width row made of a label, a text field and a button;
-/// returns whether the button got clicked, and whether Enter got pressed inside the text field
+/// Full-width row made of a label, a text field and a button; returns whether the button got
+/// clicked, whether Enter got pressed inside the text field, and the text field itself
 fn path_row(
     ui: &mut egui::Ui,
     (label, hint, button): (&str, &str, &str),
     (label_width, button_width): (f32, f32),
     value: &mut String,
-) -> (bool, bool) {
+    id: egui::Id,
+) -> (bool, bool, egui::Response) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GRID_SPACING;
 
-        ui.allocate_ui_with_layout(
-            egui::vec2(label_width, ROW_HEIGHT),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_min_width(label_width);
-                row_label(ui, label);
-            },
-        );
+        // Rows can do without a label (it's elsewhere)
+        if label_width > 0.0 {
+            label_column(ui, label, label_width);
+        }
 
         let field_width = (ui.available_width() - button_width - GRID_SPACING).max(MIN_FIELD_WIDTH);
         let field = ui.add_sized(
             [field_width, ROW_HEIGHT],
             egui::TextEdit::singleline(value)
+                .id(id)
                 .hint_text(hint)
                 .text_color(egui::Color32::WHITE)
                 .margin(INPUT_MARGIN)
@@ -765,17 +1576,42 @@ fn path_row(
             )
             .size()
             .x;
-        if text_width > field_width - INPUT_MARGIN.sum().x {
-            field.on_hover_text(value.as_str());
-        }
+        let field = match text_width > field_width - INPUT_MARGIN.sum().x {
+            true => field.on_hover_text(value.as_str()),
+            false => field,
+        };
 
         let clicked = ui
             .add_sized([button_width, ROW_HEIGHT], egui::Button::new(button))
             .clicked();
 
-        (clicked, submitted)
+        (clicked, submitted, field)
     })
     .inner
+}
+
+/// Room for a label, to the left of what it's for
+fn label_column(ui: &mut egui::Ui, label: &str, label_width: f32) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(label_width, ROW_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(label_width);
+            row_label(ui, label);
+        },
+    );
+}
+
+/// Puts the cursor at the end of the text field, the field gets typed into from there
+fn focus_at_end(ui: &egui::Ui, field: &egui::Response, text: &str) {
+    let mut state = egui::TextEdit::load_state(ui.ctx(), field.id).unwrap_or_default();
+    let end = egui::text::CCursor::new(text.chars().count());
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(end)));
+    egui::TextEdit::store_state(ui.ctx(), field.id, state);
+    field.request_focus();
+    field.scroll_to_me(None);
 }
 
 impl MonolithApp {
@@ -797,23 +1633,41 @@ impl MonolithApp {
         options.remove_images = !self.keep_images;
         options.remove_styles = !self.keep_styles;
         options.remove_js = !self.keep_scripts;
+        // What's typed or being edited counts too
+        self.clear_results();
+        self.targets.finish_editing();
+        self.targets.commit_entry();
+        self.archives.finish_editing();
+        self.archives.commit_entry();
+        let targets: Vec<(u64, String)> = self
+            .targets
+            .tags
+            .iter()
+            .map(|tag| (tag.id, tag.value.clone()))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let archive_paths = self.archives.values();
         #[cfg(feature = "browser")]
         {
-            options.browser = self.browser;
+            // Browsers would go online, archives are all there is with them
+            options.browser = self.browser && archive_paths.is_empty();
         }
         options.isolate = self.isolate;
         options.threads = 30;
         options.unwrap_noscript = self.unwrap_noscript;
+        options.simplify = self.simplify;
         options.output_format = self.output_format.to_monolith();
         options.encoding = self.output_encoding.map(str::to_string);
         let chosen_encoding = self.output_encoding;
 
-        let target = self.target.clone();
+        self.job_targets = targets.iter().map(|(id, _)| *id).collect();
         let output_path = self.output_path.clone();
         let format = self.output_format;
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
-        let progress = Arc::new(PrefetchProgress::default());
+        let progress = Arc::new(JobProgress::new(targets.len()));
         self.progress = Arc::clone(&progress);
 
         thread::spawn(move || {
@@ -829,53 +1683,321 @@ impl MonolithApp {
                     .as_ref()
                     .map(|file| file.path().display().to_string()),
             );
-            let result = Session::new(Some(cache), None, options)
-                .map_err(|error| error.to_string())
-                .and_then(|mut session| {
-                    session.prefetch_progress = Some(progress);
 
-                    save_document(session, target, &output_path, format).map(|(path, detected)| {
-                        let detected_encoding = detected.as_deref().map(encoding_name);
-                        let encoding = chosen_encoding.map(str::to_string).or(detected_encoding);
-                        (path, encoding)
-                    })
-                });
+            // Pages get taken from archives, if there are any (same as -a)
+            let mut raw_archives: Vec<Vec<u8>> = vec![];
+            let mut archive_error: Option<String> = None;
+            for path in &archive_paths {
+                match fs::read(path) {
+                    Ok(data) => raw_archives.push(data),
+                    Err(error) => archive_error = Some(format!("could not read {path}: {error}")),
+                }
+            }
+            let archives = match archive_error {
+                Some(error) => Err(error),
+                None => read_archives(raw_archives).map_err(|error| error.to_string()),
+            };
 
-            // The session (and its cache database) is gone by now,
+            let new_session = |archives: &[Arc<Vec<u8>>]| -> Result<Session, MonolithError> {
+                let mut session = Session::new(Some(cache.clone()), None, options.clone())?;
+                if !archives.is_empty() {
+                    session.use_archives(archives);
+                }
+                Ok(session)
+            };
+
+            let is_warc = matches!(format, OutputFormat::Warc | OutputFormat::WarcGz);
+            match archives {
+                Err(error) => {
+                    for (id, _) in targets {
+                        let _ = tx.send(JobEvent::Saved(id, Err(error.clone())));
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(archives) if is_warc || targets.len() == 1 => {
+                    // One file for everything: WARC holds every page with shared record
+                    // deduplication; single targets go straight to their file
+                    let archive = SharedFile::default();
+                    let records = Records::default();
+                    for (index, (id, target)) in targets.into_iter().enumerate() {
+                        let prefetch = Arc::new(PrefetchProgress::default());
+                        *progress.prefetch.lock().unwrap() = Arc::clone(&prefetch);
+                        progress.target.store(index + 1, Ordering::Relaxed);
+                        progress.current_id.store(id, Ordering::Relaxed);
+                        ctx.request_repaint();
+
+                        let result = new_session(&archives)
+                            .map_err(|error| error.to_string())
+                            .and_then(|mut session| {
+                                session.prefetch_progress = Some(prefetch);
+                                let file = match is_warc {
+                                    true => {
+                                        session.share_records(&records);
+                                        archive.clone()
+                                    }
+                                    false => SharedFile::default(),
+                                };
+                                save_document(session, target, &output_path, format, file).map(
+                                    |(path, detected)| {
+                                        let detected_encoding =
+                                            detected.as_deref().map(encoding_name);
+                                        let encoding = chosen_encoding
+                                            .map(str::to_string)
+                                            .or(detected_encoding);
+                                        (path, encoding)
+                                    },
+                                )
+                            });
+                        let _ = tx.send(JobEvent::Saved(id, result));
+                        ctx.request_repaint();
+                    }
+                    // Everything that's been written gets to be in the file
+                    drop(archive);
+                }
+                Ok(archives) => {
+                    // Files get claimed before anything gets saved, so documents know what files
+                    // they link to are called and can rewrite links between them
+                    let destination = output_file_pattern(&output_path, DEFAULT_OUTPUT_FILE_NAME);
+                    let mut claims: Vec<Claim> = vec![];
+                    for (index, (id, target)) in targets.into_iter().enumerate() {
+                        *progress.prefetch.lock().unwrap() = Arc::new(PrefetchProgress::default());
+                        progress.target.store(index + 1, Ordering::Relaxed);
+                        progress.current_id.store(id, Ordering::Relaxed);
+                        ctx.request_repaint();
+
+                        let probed = match new_session(&archives)
+                            .and_then(|session| probe_target(session, &target))
+                        {
+                            Ok(probed) => probed,
+                            Err(error) => {
+                                let _ = tx.send(JobEvent::Saved(id, Err(error.to_string())));
+                                ctx.request_repaint();
+                                continue;
+                            }
+                        };
+                        let given_url = parse_target(&target).ok();
+                        let original_url = given_url.clone().filter(|url| *url != probed.url);
+                        let identity = probed.credentials.cache_key(&probed.url);
+
+                        // Same document given twice (or redirected to) gets saved once
+                        if let Some(existing) =
+                            claims.iter_mut().find(|claim| claim.identity == identity)
+                        {
+                            existing.tags.push(id);
+                            if let Some(url) = original_url {
+                                existing.original_urls.push(url);
+                            }
+                            continue;
+                        }
+
+                        let name = name_of(probed.title.as_deref(), Some(&probed.url));
+                        let formatted = format_output_path(
+                            &destination,
+                            &name,
+                            given_url.as_ref(),
+                            format.to_monolith(),
+                        );
+                        match create_output_file(&formatted) {
+                            Ok((_, path)) => claims.push(Claim {
+                                tags: vec![id],
+                                position: index + 1,
+                                url: probed.url,
+                                original_urls: original_url.into_iter().collect(),
+                                credentials: probed.credentials,
+                                identity,
+                                path,
+                            }),
+                            Err(error) => {
+                                let _ = tx.send(JobEvent::Saved(id, Err(error.to_string())));
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+
+                    let files: Vec<(Url, PathBuf)> = claims
+                        .iter()
+                        .flat_map(|claim| {
+                            std::iter::once(&claim.url)
+                                .chain(claim.original_urls.iter())
+                                .map(|url| (url.clone(), PathBuf::from(&claim.path)))
+                        })
+                        .collect();
+                    for claim in &claims {
+                        let prefetch = Arc::new(PrefetchProgress::default());
+                        *progress.prefetch.lock().unwrap() = Arc::clone(&prefetch);
+                        progress.target.store(claim.position, Ordering::Relaxed);
+                        if let Some(&id) = claim.tags.first() {
+                            progress.current_id.store(id, Ordering::Relaxed);
+                        }
+                        ctx.request_repaint();
+
+                        let result = new_session(&archives)
+                            .map_err(|error| error.to_string())
+                            .and_then(|mut session| {
+                                session.add_credentials(&claim.credentials);
+                                if let Some(original_url) = claim.original_urls.first() {
+                                    session.set_target_origin(original_url);
+                                }
+                                session.link_files(Path::new(&claim.path), &files);
+                                session.prefetch_progress = Some(prefetch);
+
+                                save_claimed_document(session, claim.url.to_string(), &claim.path)
+                                    .map(|(path, detected)| {
+                                        let detected_encoding =
+                                            detected.as_deref().map(encoding_name);
+                                        let encoding = chosen_encoding
+                                            .map(str::to_string)
+                                            .or(detected_encoding);
+                                        (path, encoding)
+                                    })
+                            });
+                        for &id in &claim.tags {
+                            let _ = tx.send(JobEvent::Saved(id, result.clone()));
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }
+
+            // The sessions (and the cache database) are gone by now,
             // so dropping the temp file removes the database from disk
+            drop(cache);
             drop(temp_cache_file);
 
-            let _ = tx.send(result);
-            ctx.request_repaint(); // Wake the UI up to pick up the result
+            // Wake the UI up to find out it's all done (there's no one to send anything to now)
+            drop(tx);
+            ctx.request_repaint();
         });
 
         self.job = Some(rx);
+    }
+
+    fn poll_job(&mut self) {
+        loop {
+            let Some(received) = self.job.as_ref().map(|rx| rx.try_recv()) else {
+                return;
+            };
+            match received {
+                Ok(JobEvent::Saved(id, result)) => {
+                    self.outcomes.insert(id, result);
+                }
+                Err(TryRecvError::Empty) => return, // Still working
+                // It's done, everything it had to say has been said
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        self.job = None;
+
+        for id in &self.job_targets {
+            self.outcomes
+                .entry(*id)
+                .or_insert_with(|| Err("worker thread stopped unexpectedly".to_string()));
+        }
+        let results: JobResult = self
+            .job_targets
+            .iter()
+            .map(|id| {
+                let target = self
+                    .targets
+                    .tags
+                    .iter()
+                    .find(|tag| tag.id == *id)
+                    .map(|tag| tag.value.clone())
+                    .unwrap_or_default();
+                let result = self.outcomes[id].clone();
+                (target, result)
+            })
+            .collect();
+        self.show_results(results);
+    }
+
+    /// Tags go back to being what's to be saved, rather than what's been saved
+    fn clear_results(&mut self) {
+        self.job_targets.clear();
+        self.outcomes.clear();
         self.saved_file = None;
         self.status.clear();
     }
 
-    fn poll_job(&mut self) {
-        let Some(received) = self.job.as_ref().map(|rx| rx.try_recv()) else {
-            return;
-        };
-
-        match received {
-            Err(TryRecvError::Empty) => return, // Still working
-            Ok(Ok((path, encoding))) => {
-                self.status = format!("{} {path}", saved_message(encoding.as_deref()));
-                self.saved_file = saved_file(&path, encoding);
-            }
-            Ok(Err(error)) => self.status = format!("Error: {error}"),
-            Err(TryRecvError::Disconnected) => {
-                self.status = "Error: worker thread stopped unexpectedly".to_string()
-            }
+    /// How tags of targets look: what's being saved, what's been saved, and what couldn't be
+    fn target_looks(&self) -> HashMap<u64, TagLook> {
+        let current_id = self.progress.current_id.load(Ordering::Relaxed);
+        let (done, total) = self.progress.prefetch().counts();
+        let mut looks = HashMap::new();
+        for id in &self.job_targets {
+            let look = match self.outcomes.get(id) {
+                Some(Ok((path, encoding))) => {
+                    match saved_file(path, saved_message(encoding.as_deref())) {
+                        Some(file) => TagLook::Saved(Rc::new(file)),
+                        None => TagLook::Plain,
+                    }
+                }
+                Some(Err(error)) => TagLook::Failed(error.clone()),
+                None if self.job.is_none() => TagLook::Plain,
+                None if *id == current_id && total > 0 => {
+                    TagLook::Saving(done as f32 / total as f32)
+                }
+                None if *id == current_id => TagLook::Saving(0.0),
+                None => TagLook::Waiting,
+            };
+            looks.insert(*id, look);
         }
-        self.job = None;
+        looks
     }
 
-    fn browse_target(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter(
+    /// What's been saved, and where
+    fn show_results(&mut self, results: JobResult) {
+        let count = results.len();
+        let mut saved: Vec<(String, Option<String>)> = vec![];
+        let mut saved_targets = 0;
+        for (_, result) in results {
+            // What went wrong is on the tags of what it went wrong with
+            if let Ok(file) = result {
+                saved_targets += 1;
+                if !saved.iter().any(|(path, _)| *path == file.0) {
+                    saved.push(file);
+                }
+            }
+        }
+        let all_saved = saved_targets == count;
+
+        match saved.as_slice() {
+            // One file, whether there was one target or an archive of all of them
+            [(path, encoding)] if all_saved => {
+                let message = saved_message(encoding.as_deref());
+                self.status = format!("{message} {path}");
+                self.saved_file = saved_file(path, message);
+            }
+            // One file, with some targets having failed
+            [(path, encoding)] => {
+                let message = match encoding.as_deref() {
+                    Some(encoding) => format!("Saved {saved_targets} of {count} in {encoding} to"),
+                    None => format!("Saved {saved_targets} of {count} to"),
+                };
+                self.status = format!("{message} {path}");
+                self.saved_file = saved_file(path, message);
+            }
+            // Several, they're where the first one is
+            [(path, _), ..] => {
+                let directory = Path::new(path)
+                    .parent()
+                    .map(|directory| directory.display().to_string())
+                    .unwrap_or_default();
+                let message = match all_saved {
+                    true => format!("Saved {} files to", saved.len()),
+                    false => format!("Saved {saved_targets} of {count} files to"),
+                };
+                self.status = format!("{message} {directory}");
+                self.saved_file = saved_file(&directory, message);
+            }
+            [] => {}
+        }
+    }
+
+    /// Picks a file for the given tag, or any number of them for new tags
+    fn browse_tags(&mut self, ctx: &egui::Context, field: Field, tag: Option<u64>) {
+        let dialog = match field {
+            Field::Targets => rfd::AsyncFileDialog::new().add_filter(
                 "Pages and archives",
                 &[
                     "html",
@@ -887,25 +2009,148 @@ impl MonolithApp {
                     "har",
                     "webarchive",
                 ],
-            )
-            .pick_file()
-        {
-            self.target = path.display().to_string();
+            ),
+            Field::Archives => {
+                rfd::AsyncFileDialog::new().add_filter("Archives", ARCHIVE_EXTENSIONS)
+            }
+        };
+        match tag {
+            Some(_) => self.open_dialog(ctx, Browsing::Tag(field, tag), async move {
+                dialog.pick_file().await.into_iter().collect()
+            }),
+            None => self.open_dialog(ctx, Browsing::Tag(field, None), async move {
+                dialog.pick_files().await.unwrap_or_default()
+            }),
         }
     }
 
-    fn browse_output_path(&mut self) {
-        let current = Path::new(&self.output_path);
-        let mut dialog = rfd::FileDialog::new();
-        if let Some(name) = current.file_name() {
-            dialog = dialog.set_file_name(name.to_string_lossy());
+    fn field_mut(&mut self, field: Field) -> &mut TagField {
+        match field {
+            Field::Targets => &mut self.targets,
+            Field::Archives => &mut self.archives,
         }
-        if let Some(dir) = current.parent().filter(|dir| dir.is_dir()) {
-            dialog = dialog.set_directory(dir);
+    }
+
+    /// Shows a file dialog without keeping the window from being drawn (it'd look like it's not
+    /// responding otherwise), it's done once the files it's for get picked
+    fn open_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        browsing: Browsing,
+        dialog: impl Future<Output = Vec<rfd::FileHandle>> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let paths: Vec<PathBuf> = block_on(dialog)
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect();
+            let _ = tx.send(paths);
+            ctx.request_repaint();
+        });
+        self.dialog = Some((browsing, rx));
+    }
+
+    /// What's been picked in the file dialog, once it's been closed
+    fn poll_dialog(&mut self) {
+        let Some(received) = self.dialog.as_ref().map(|(_, rx)| rx.try_recv()) else {
+            return;
+        };
+        let paths = match received {
+            Err(TryRecvError::Empty) => return,
+            Ok(paths) => paths,
+            Err(TryRecvError::Disconnected) => vec![],
+        };
+        let Some((browsing, _)) = self.dialog.take() else {
+            return;
+        };
+
+        match browsing {
+            Browsing::Tag(field, tag) => {
+                let tags = self.field_mut(field);
+                let mut changed = false;
+                match tag {
+                    Some(id) => {
+                        if let Some(path) = paths.first() {
+                            changed |= tags.set(id, &path.display().to_string());
+                        }
+                    }
+                    None => {
+                        for path in &paths {
+                            changed |= tags.add(&path.display().to_string());
+                        }
+                    }
+                }
+                tags.focus = Some(None);
+                if changed {
+                    self.clear_results();
+                }
+            }
+            Browsing::OutputPath => {
+                if let Some(path) = paths.first() {
+                    self.output_path = path.display().to_string();
+                }
+            }
         }
-        if let Some(path) = dialog.save_file() {
-            self.output_path = path.display().to_string();
+    }
+
+    /// Row with a label, and a field of tags
+    fn tag_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        field: Field,
+        label_width: f32,
+        locked: bool,
+    ) -> TagFieldOutput {
+        let (label, hint, lines) = match field {
+            Field::Targets => (TARGET_LABEL, TARGET_HINT, TARGET_LINES),
+            Field::Archives => (ARCHIVES_LABEL, ARCHIVES_HINT, ARCHIVES_LINES),
+        };
+        let looks = match field {
+            Field::Targets => self.target_looks(),
+            Field::Archives => HashMap::new(),
+        };
+
+        // The label is to the left of the first line, the field gets the rest of the width; the
+        // way it's put together keeps the field from growing the window
+        let area = egui::Rect::from_min_size(
+            ui.cursor().min,
+            egui::vec2(ui.available_width(), field_height(lines)),
+        );
+        let (label_area, field_area) = area.split_left_right_at_x(area.min.x + label_width);
+        let field_area = field_area.with_min_x(field_area.min.x + GRID_SPACING);
+        label_column(
+            &mut ui.new_child(egui::UiBuilder::new().max_rect(label_area)),
+            label,
+            label_width,
+        );
+        let output = self.field_mut(field).show(
+            &mut ui.new_child(egui::UiBuilder::new().max_rect(field_area)),
+            (label, hint, lines),
+            locked,
+            &looks,
+        );
+        ui.advance_cursor_after_rect(area);
+
+        if let Some(tag) = output.browse {
+            self.browse_tags(ui.ctx(), field, tag);
         }
+        if output.changed {
+            self.clear_results();
+        }
+        output
+    }
+
+    fn browse_output_path(&mut self, ctx: &egui::Context) {
+        let (directory, name) = output_dialog_location(&self.output_path);
+        let mut dialog = rfd::AsyncFileDialog::new().set_file_name(name);
+        if let Some(directory) = directory.filter(|directory| directory.is_dir()) {
+            dialog = dialog.set_directory(directory);
+        }
+        self.open_dialog(ctx, Browsing::OutputPath, async move {
+            dialog.save_file().await.into_iter().collect()
+        });
     }
 
     /// Row of options, split into three columns
@@ -925,10 +2170,16 @@ impl MonolithApp {
                 checkbox(assets, &mut self.keep_scripts, "Include scripts");
                 checkbox(assets, &mut self.keep_styles, "Include styles");
 
+                #[cfg(feature = "browser")]
+                behavior
+                    .add_enabled_ui(self.archives.tags.is_empty(), |ui| {
+                        checkbox(ui, &mut self.browser, "Render in browser")
+                    })
+                    .response
+                    .on_disabled_hover_text("Browsers would go online, pages come from archives");
                 checkbox(behavior, &mut self.isolate, "Isolate document");
                 checkbox(behavior, &mut self.unwrap_noscript, "Unwrap NOSCRIPT");
-                #[cfg(feature = "browser")]
-                checkbox(behavior, &mut self.browser, "Render in browser");
+                checkbox(behavior, &mut self.simplify, "Simplify page");
 
                 checkbox(network, &mut self.ignore_errors, "Ignore network errors");
                 checkbox(network, &mut self.insecure, "Accept invalid certificates");
@@ -938,7 +2189,10 @@ impl MonolithApp {
     }
 
     fn can_start(&self) -> bool {
-        self.job.is_none() && !self.target.is_empty() && !self.output_path.is_empty()
+        self.job.is_none()
+            && self.dialog.is_none()
+            && !(self.targets.tags.is_empty() && self.targets.entry.trim().is_empty())
+            && !self.output_path.is_empty()
     }
 
     /// Network request timeout, same as the -t flag of the CLI
@@ -999,7 +2253,7 @@ impl MonolithApp {
     }
 
     /// Row with the output format, and the button that starts saving the page
-    fn start_row(&mut self, ui: &mut egui::Ui, busy: bool) {
+    fn start_row(&mut self, ui: &mut egui::Ui, busy: bool, locked: bool) {
         // Stock rows center everything on a height that grows as they get filled, which
         // puts each of these lower than the previous one and pushes the next row down
         let row_size = egui::vec2(ui.available_width(), START_BUTTON_HEIGHT);
@@ -1007,16 +2261,21 @@ impl MonolithApp {
         ui.allocate_ui_with_layout(row_size, row_layout, |ui| {
             ui.spacing_mut().item_spacing.x = FORMAT_COLUMN_SPACING;
 
-            ui.add_enabled_ui(!busy, |ui| self.format_controls(ui));
+            ui.add_enabled_ui(!locked, |ui| self.format_controls(ui));
 
             let size = [ui.available_width(), START_BUTTON_HEIGHT];
-            let label = if busy { "Saving..." } else { "Save" };
-            let button = egui::Button::new(egui::RichText::new(label).heading());
+            let target = self.progress.target.load(Ordering::Relaxed);
+            let label = match (busy, self.progress.targets) {
+                (false, _) => "Save".to_string(),
+                (true, 0 | 1) => "Saving...".to_string(),
+                (true, targets) => format!("Saving {target} of {targets}..."),
+            };
+            let button = egui::Button::new(egui::RichText::new(&label).heading());
             let clicked = ui
                 .add_enabled_ui(self.can_start(), |ui| {
                     let response = ui.add_sized(size, button);
                     if busy {
-                        save_spinner(ui, response.rect, label);
+                        save_spinner(ui, response.rect, &label);
                     }
                     response.clicked()
                 })
@@ -1028,56 +2287,13 @@ impl MonolithApp {
         });
     }
 
-    /// Bar with the percentage inside of it, which turns black where the bar is filled
-    fn progress_bar(&self, ui: &mut egui::Ui) {
-        let size = egui::vec2(ui.available_width(), PROGRESS_BAR_HEIGHT);
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(rect, CORNER_RADIUS, egui::Color32::from_gray(INPUT_GRAY));
-        painter.rect_stroke(
-            rect,
-            CORNER_RADIUS,
-            egui::Stroke::new(1.0, egui::Color32::from_gray(BORDER_GRAY)),
-            egui::StrokeKind::Inside,
-        );
-
-        // There's nothing to count until assets get prefetched, which only happens for HTML output
-        let (done, total) = self.progress.counts();
-        if total == 0 {
-            return;
-        }
-        let percent = done * 100 / total;
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let text = format!("{percent}%");
-        let filled = egui::Rect::from_min_size(
-            rect.min,
-            egui::vec2(rect.width() * percent as f32 / 100.0, rect.height()),
-        );
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            &text,
-            font.clone(),
-            egui::Color32::WHITE,
-        );
-        let filled_painter = ui.painter_at(filled);
-        filled_painter.rect_filled(rect, CORNER_RADIUS, egui::Color32::WHITE);
-        filled_painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            &text,
-            font,
-            egui::Color32::BLACK,
-        );
-    }
-
     /// Link to the saved file; a tooltip with all of its text is there if it didn't fit
     fn saved_file_message(&self, ui: &mut egui::Ui, saved_file: &SavedFile) {
         ui.horizontal(|ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.spacing_mut().item_spacing.x = GRID_SPACING;
 
-            ui.label(saved_message(saved_file.encoding.as_deref()));
+            ui.label(&saved_file.message);
 
             let font = egui::TextStyle::Body.resolve(ui.style());
             let text = elide_middle(ui, &saved_file.text, &font, ui.available_width());
@@ -1092,11 +2308,13 @@ impl MonolithApp {
         });
     }
 
-    /// Row for the progress bar while saving, for messages otherwise
+    /// Row for messages, once saving is done
     fn status_row(&self, ui: &mut egui::Ui, busy: bool) {
+        // How saving goes shows on the tags
         if busy {
-            self.progress_bar(ui);
-        } else if let Some(saved_file) = &self.saved_file {
+            return;
+        }
+        if let Some(saved_file) = &self.saved_file {
             self.saved_file_message(ui, saved_file);
         } else if !self.status.is_empty() {
             ui.add(egui::Label::new(&self.status).truncate()); // Full text is shown on hover
@@ -1115,7 +2333,10 @@ impl eframe::App for MonolithApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_job();
+        self.poll_dialog();
         let busy = self.job.is_some();
+        // Nothing gets changed while a file dialog is open, what's picked in it goes in afterwards
+        let is_locked = busy || self.dialog.is_some();
         if busy {
             // Worker threads only wake the UI up once they're done
             ui.ctx().request_repaint_after(PROGRESS_REFRESH_INTERVAL);
@@ -1133,29 +2354,26 @@ impl eframe::App for MonolithApp {
 
                 let widths = path_row_widths(ui);
 
-                ui.add_enabled_ui(!busy, |ui| {
-                    let (browse, target_submitted) = path_row(
-                        ui,
-                        (TARGET_LABEL, "Paste URL or file path", TARGET_BUTTON),
-                        widths,
-                        &mut self.target,
-                    );
-                    if browse {
-                        self.browse_target();
-                    }
+                // Tags show how saving goes, they can't be dimmed while it's going on
+                let targets = self.tag_row(ui, Field::Targets, widths.0, is_locked);
+                ui.add_space(ROW_SPACING);
+                let archives = self.tag_row(ui, Field::Archives, widths.0, is_locked);
+                let target_submitted = targets.submitted || archives.submitted;
 
+                ui.add_enabled_ui(!is_locked, |ui| {
                     ui.add_space(ROW_SPACING);
                     self.options_row(ui);
 
                     ui.add_space(ROW_SPACING);
-                    let (browse, save_to_submitted) = path_row(
+                    let (browse, save_to_submitted, _) = path_row(
                         ui,
                         (SAVE_TO_LABEL, "Filesystem path", SAVE_TO_BUTTON),
                         widths,
                         &mut self.output_path,
+                        egui::Id::unique("output_path"),
                     );
                     if browse {
-                        self.browse_output_path();
+                        self.browse_output_path(ui.ctx());
                     }
                     if (target_submitted || save_to_submitted) && self.can_start() {
                         let ctx = ui.ctx().clone();
@@ -1164,7 +2382,7 @@ impl eframe::App for MonolithApp {
                 });
 
                 ui.add_space(ROW_SPACING);
-                self.start_row(ui, busy);
+                self.start_row(ui, busy, is_locked);
 
                 ui.add_space(ROW_SPACING);
                 self.status_row(ui, busy);
