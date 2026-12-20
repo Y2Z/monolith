@@ -1044,15 +1044,20 @@ fn running_browsers() -> std::sync::MutexGuard<'static, Vec<RunningBrowser>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Ends all browsers currently running and deletes their profiles without preventing future
+/// renders (used when cancelling an in-progress save interactively).
+pub fn cancel_running() {
+    for mut browser in running_browsers().drain(..) {
+        browser.terminate();
+    }
+}
+
 /// Ends all browsers started by this process and deletes their profiles, nothing can be rendered
 /// after that. Programs that can get interrupted should call it before they exit, destructors
 /// don't get to run in those situations.
 pub fn shut_down() {
     IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
-
-    for mut browser in running_browsers().drain(..) {
-        browser.terminate();
-    }
+    cancel_running();
 }
 
 struct Browser<'a> {
