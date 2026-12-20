@@ -96,7 +96,7 @@ const TARGET_BUTTON: &str = "Open file";
 const TARGET_LABEL: &str = "Target(s):";
 const TARGET_HINT: &str = "Paste URLs or file paths";
 const TARGET_LINES: usize = 2; // Tags wrap onto this many lines, then they scroll
-const ARCHIVES_LABEL: &str = "Archives:";
+const ARCHIVES_LABEL: &str = "Archive(s):";
 const ARCHIVES_HINT: &str = "WARC, HAR, MHTML or WebArchive files to take pages from";
 const ARCHIVES_LINES: usize = 1;
 const ARCHIVE_EXTENSIONS: &[&str] = &["mht", "mhtml", "warc", "gz", "har", "webarchive"];
@@ -335,6 +335,154 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
+/// Extracts an HTTP(S) URL from a dropped browser bookmark/shortcut file (.webloc, .url,
+/// .desktop), returning None for ordinary files or anything that doesn't hold a web URL
+fn extract_shortcut_url(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?;
+    let data = fs::read(path).ok()?;
+    let raw = if ext.eq_ignore_ascii_case("webloc") {
+        parse_webloc_url(&data)?
+    } else if ext.eq_ignore_ascii_case("url") || ext.eq_ignore_ascii_case("desktop") {
+        parse_ini_url(&data)?
+    } else {
+        return None;
+    };
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| trimmed.to_string())
+}
+
+/// Reads `URL=...` from a Windows `.url` or Freedesktop `.desktop` file
+fn parse_ini_url(data: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(data).ok()?;
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("url")
+        {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Reads the `URL` entry from a macOS `.webloc` file (binary `bplist00` or XML plist)
+fn parse_webloc_url(data: &[u8]) -> Option<String> {
+    if data.starts_with(b"bplist00") {
+        parse_bplist_url(data)
+    } else {
+        parse_xml_plist_url(data)
+    }
+}
+
+fn parse_xml_plist_url(data: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(data).ok()?;
+    let after_key = text.split_once("<key>URL</key>")?.1;
+    let after_open = after_key.split_once("<string>")?.1;
+    let raw = after_open.split_once("</string>")?.0.trim();
+    let unescaped = raw
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    (!unescaped.is_empty()).then_some(unescaped)
+}
+
+fn parse_bplist_url(data: &[u8]) -> Option<String> {
+    if data.len() < 40 {
+        return None;
+    }
+    let trailer = &data[data.len() - 32..];
+    let offset_size = trailer[6] as usize;
+    let ref_size = trailer[7] as usize;
+    if !matches!(offset_size, 1 | 2 | 4 | 8) || !matches!(ref_size, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let trailer_usize = |start: usize| -> Option<usize> {
+        let bytes: [u8; 8] = trailer[start..start + 8].try_into().ok()?;
+        usize::try_from(u64::from_be_bytes(bytes)).ok()
+    };
+    let num_objects = trailer_usize(8)?;
+    let top_object = trailer_usize(16)?;
+    let offset_table = trailer_usize(24)?;
+
+    let read_be_uint = |bytes: &[u8]| -> Option<usize> {
+        let mut value = 0u64;
+        for &byte in bytes {
+            value = (value << 8) | u64::from(byte);
+        }
+        usize::try_from(value).ok()
+    };
+
+    let object_offset = |index: usize| -> Option<usize> {
+        if index >= num_objects {
+            return None;
+        }
+        let pos = offset_table.checked_add(index.checked_mul(offset_size)?)?;
+        read_be_uint(data.get(pos..pos.checked_add(offset_size)?)?)
+    };
+
+    let read_length = |pos: usize, nibble: u8| -> Option<(usize, usize)> {
+        if nibble < 0x0F {
+            return Some((nibble as usize, pos));
+        }
+        let size_marker = *data.get(pos)?;
+        if (size_marker & 0xF0) != 0x10 {
+            return None;
+        }
+        let count_bytes = 1usize.checked_shl(u32::from(size_marker & 0x0F))?;
+        if count_bytes > 8 {
+            return None;
+        }
+        let len_start = pos.checked_add(1)?;
+        let len_end = len_start.checked_add(count_bytes)?;
+        let len = read_be_uint(data.get(len_start..len_end)?)?;
+        Some((len, len_end))
+    };
+
+    let read_string = |index: usize| -> Option<String> {
+        let off = object_offset(index)?;
+        let marker = *data.get(off)?;
+        let (len, start) = read_length(off.checked_add(1)?, marker & 0x0F)?;
+        match marker & 0xF0 {
+            0x50 => std::str::from_utf8(data.get(start..start.checked_add(len)?)?)
+                .ok()
+                .map(str::to_string),
+            0x60 => {
+                let byte_len = len.checked_mul(2)?;
+                let bytes = data.get(start..start.checked_add(byte_len)?)?;
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                    .collect();
+                String::from_utf16(&units).ok()
+            }
+            _ => None,
+        }
+    };
+
+    let top_off = object_offset(top_object)?;
+    let top_marker = *data.get(top_off)?;
+    if (top_marker & 0xF0) != 0xD0 {
+        return None;
+    }
+    let (count, keys_start) = read_length(top_off.checked_add(1)?, top_marker & 0x0F)?;
+    let vals_start = keys_start.checked_add(count.checked_mul(ref_size)?)?;
+    for i in 0..count {
+        let key_pos = keys_start.checked_add(i.checked_mul(ref_size)?)?;
+        let val_pos = vals_start.checked_add(i.checked_mul(ref_size)?)?;
+        let key_ref = read_be_uint(data.get(key_pos..key_pos.checked_add(ref_size)?)?)?;
+        let val_ref = read_be_uint(data.get(val_pos..val_pos.checked_add(ref_size)?)?)?;
+        if read_string(key_ref).as_deref() == Some("URL") {
+            return read_string(val_ref);
+        }
+    }
+    None
+}
+
 /// Which of the fields of tags it is
 #[derive(Clone, Copy, PartialEq)]
 enum Field {
@@ -457,6 +605,7 @@ impl TagField {
         ui: &mut egui::Ui,
         (id_salt, hint, lines): (&str, &str, usize),
         locked: bool,
+        drop_hovered: bool,
         looks: &HashMap<u64, TagLook>,
     ) -> TagFieldOutput {
         let mut output = TagFieldOutput::default();
@@ -466,7 +615,7 @@ impl TagField {
                 .editing
                 .as_ref()
                 .is_some_and(|(id, _)| focused == Some(Self::tag_id(id_salt, *id)));
-        let border = match has_focus {
+        let border = match has_focus || drop_hovered {
             true => FOCUS_GRAY,
             false => BORDER_GRAY,
         };
@@ -621,6 +770,9 @@ impl TagField {
             self.focus = None;
         }
 
+        if field.changed() {
+            output.changed = true;
+        }
         // Whitespace separates tags: everything before the last of it becomes tags
         if field.changed() && self.entry.contains(char::is_whitespace) {
             let rest = match self.entry.ends_with(char::is_whitespace) {
@@ -899,9 +1051,33 @@ struct SavedFile {
     url: String,
 }
 
+/// Snapshot of user-configurable settings other than tags, used to detect any change after a
+/// completed save so results clear and Save becomes available again
+#[derive(PartialEq)]
+struct SettingsSnapshot {
+    output_path: String,
+    output_format: OutputFormat,
+    output_encoding: Option<&'static str>,
+    keep_media: bool,
+    keep_fonts: bool,
+    keep_frames: bool,
+    keep_images: bool,
+    keep_scripts: bool,
+    keep_styles: bool,
+    #[cfg(feature = "browser")]
+    browser: bool,
+    isolate: bool,
+    unwrap_noscript: bool,
+    simplify: bool,
+    ignore_errors: bool,
+    insecure: bool,
+    timeout: u64,
+}
+
 struct MonolithApp {
     targets: TagField,
     archives: TagField, // Pages get taken from these, never from the network (-a)
+    archives_rect: egui::Rect,
     dialog: Option<(Browsing, Receiver<Vec<PathBuf>>)>, // Some while a file dialog is open
     output_path: String,
     output_format: OutputFormat,
@@ -921,6 +1097,7 @@ struct MonolithApp {
     insecure: bool,
     timeout: u64,                         // In seconds
     job: Option<Receiver<JobEvent>>,      // Some while pages are being saved
+    cancel: Arc<AtomicBool>,              // Set when the user clicks Stop
     progress: Arc<JobProgress>,           // Of the pages being saved
     job_targets: Vec<u64>,                // Tags of what's being saved, or has been, in order
     outcomes: HashMap<u64, TargetResult>, // Of the targets that are done
@@ -933,6 +1110,7 @@ impl Default for MonolithApp {
         Self {
             targets: TagField::default(),
             archives: TagField::default(),
+            archives_rect: egui::Rect::NOTHING,
             dialog: None,
             output_path: default_output_path(),
             output_format: OutputFormat::Html,
@@ -952,6 +1130,7 @@ impl Default for MonolithApp {
             insecure: false,
             timeout: TIMEOUT_DEFAULT,
             job: None,
+            cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::default(),
             job_targets: vec![],
             outcomes: HashMap::new(),
@@ -991,6 +1170,7 @@ pub(crate) fn run() -> eframe::Result {
         .with_inner_size(WINDOW_SIZE)
         .with_resizable(false)
         .with_decorations(false)
+        .with_drag_and_drop(true)
         .with_transparent(true); // Needed for rounded window corners
     if let Ok(icon) = eframe::icon_data::from_png_bytes(WINDOW_ICON) {
         viewport = viewport.with_icon(icon);
@@ -1471,13 +1651,13 @@ fn dropdown_item_visuals(visuals: &mut egui::Visuals) {
 }
 
 /// Spinner to the left of the label of a button; drawn on top, the label stays centered
-fn save_spinner(ui: &mut egui::Ui, button_rect: egui::Rect, label: &str) {
+fn save_spinner(ui: &mut egui::Ui, button_rect: egui::Rect, label: &str, color: egui::Color32) {
     let label_width = ui
         .painter()
         .layout_no_wrap(
             label.to_string(),
             egui::TextStyle::Button.resolve(ui.style()),
-            egui::Color32::BLACK,
+            color,
         )
         .size()
         .x;
@@ -1487,9 +1667,7 @@ fn save_spinner(ui: &mut egui::Ui, button_rect: egui::Rect, label: &str) {
     );
     ui.place(
         egui::Rect::from_center_size(center, egui::Vec2::splat(SPINNER_SIZE)),
-        egui::Spinner::new()
-            .size(SPINNER_SIZE)
-            .color(egui::Color32::BLACK),
+        egui::Spinner::new().size(SPINNER_SIZE).color(color),
     );
 }
 
@@ -1662,6 +1840,8 @@ impl MonolithApp {
         let format = self.output_format;
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Arc::clone(&cancel);
         let progress = Arc::new(JobProgress::new(targets.len()));
         self.progress = Arc::clone(&progress);
 
@@ -1683,6 +1863,9 @@ impl MonolithApp {
             let mut raw_archives: Vec<Vec<u8>> = vec![];
             let mut archive_error: Option<String> = None;
             for path in &archive_paths {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 match fs::read(path) {
                     Ok(data) => raw_archives.push(data),
                     Err(error) => archive_error = Some(format!("could not read {path}: {error}")),
@@ -1690,11 +1873,13 @@ impl MonolithApp {
             }
             let archives = match archive_error {
                 Some(error) => Err(error),
+                None if cancel.load(Ordering::Relaxed) => Ok(vec![]),
                 None => read_archives(raw_archives).map_err(|error| error.to_string()),
             };
 
             let new_session = |archives: &[Arc<Vec<u8>>]| -> Result<Session, MonolithError> {
                 let mut session = Session::new(Some(cache.clone()), None, options.clone())?;
+                session.set_cancel(Arc::clone(&cancel));
                 if !archives.is_empty() {
                     session.use_archives(archives);
                 }
@@ -1702,154 +1887,193 @@ impl MonolithApp {
             };
 
             let is_warc = matches!(format, OutputFormat::Warc | OutputFormat::WarcGz);
-            match archives {
-                Err(error) => {
-                    for (id, _) in targets {
-                        let _ = tx.send(JobEvent::Saved(id, Err(error.clone())));
-                    }
-                    ctx.request_repaint();
-                }
-                Ok(archives) if is_warc || targets.len() == 1 => {
-                    // One file for everything: WARC holds every page with shared record
-                    // deduplication; single targets go straight to their file
-                    let archive = SharedFile::default();
-                    let records = Records::default();
-                    for (index, (id, target)) in targets.into_iter().enumerate() {
-                        let prefetch = Arc::new(PrefetchProgress::default());
-                        *progress.prefetch.lock().unwrap() = Arc::clone(&prefetch);
-                        progress.target.store(index + 1, Ordering::Relaxed);
-                        progress.current_id.store(id, Ordering::Relaxed);
-                        ctx.request_repaint();
-
-                        let result = new_session(&archives)
-                            .map_err(|error| error.to_string())
-                            .and_then(|mut session| {
-                                session.prefetch_progress = Some(prefetch);
-                                let file = match is_warc {
-                                    true => {
-                                        session.share_records(&records);
-                                        archive.clone()
-                                    }
-                                    false => SharedFile::default(),
-                                };
-                                save_document(session, target, &output_path, format, file).map(
-                                    |(path, detected)| {
-                                        let detected_encoding =
-                                            detected.as_deref().map(encoding_name);
-                                        let encoding = chosen_encoding
-                                            .map(str::to_string)
-                                            .or(detected_encoding);
-                                        (path, encoding)
-                                    },
-                                )
-                            });
-                        let _ = tx.send(JobEvent::Saved(id, result));
+            if !cancel.load(Ordering::Relaxed) {
+                match archives {
+                    Err(error) => {
+                        for (id, _) in targets {
+                            let _ = tx.send(JobEvent::Saved(id, Err(error.clone())));
+                        }
                         ctx.request_repaint();
                     }
-                    // Everything that's been written gets to be in the file
-                    drop(archive);
-                }
-                Ok(archives) => {
-                    // Files get claimed before anything gets saved, so documents know what files
-                    // they link to are called and can rewrite links between them
-                    let destination = output_file_pattern(&output_path, DEFAULT_OUTPUT_FILE_NAME);
-                    let mut claims: Vec<Claim> = vec![];
-                    for (index, (id, target)) in targets.into_iter().enumerate() {
-                        *progress.prefetch.lock().unwrap() = Arc::new(PrefetchProgress::default());
-                        progress.target.store(index + 1, Ordering::Relaxed);
-                        progress.current_id.store(id, Ordering::Relaxed);
-                        ctx.request_repaint();
+                    Ok(archives) if is_warc || targets.len() == 1 => {
+                        // One file for everything: WARC holds every page with shared record
+                        // deduplication; single targets go straight to their file
+                        let archive = SharedFile::default();
+                        let records = Records::default();
+                        for (index, (id, target)) in targets.into_iter().enumerate() {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let prefetch = Arc::new(PrefetchProgress::default());
+                            *progress.prefetch.lock().unwrap() = Arc::clone(&prefetch);
+                            progress.target.store(index + 1, Ordering::Relaxed);
+                            progress.current_id.store(id, Ordering::Relaxed);
+                            ctx.request_repaint();
 
-                        let probed = match new_session(&archives)
-                            .and_then(|session| probe_target(session, &target))
-                        {
-                            Ok(probed) => probed,
-                            Err(error) => {
-                                let _ = tx.send(JobEvent::Saved(id, Err(error.to_string())));
-                                ctx.request_repaint();
+                            let result = new_session(&archives)
+                                .map_err(|error| error.to_string())
+                                .and_then(|mut session| {
+                                    session.prefetch_progress = Some(prefetch);
+                                    let file = match is_warc {
+                                        true => {
+                                            session.share_records(&records);
+                                            archive.clone()
+                                        }
+                                        false => SharedFile::default(),
+                                    };
+                                    save_document(session, target, &output_path, format, file).map(
+                                        |(path, detected)| {
+                                            let detected_encoding =
+                                                detected.as_deref().map(encoding_name);
+                                            let encoding = chosen_encoding
+                                                .map(str::to_string)
+                                                .or(detected_encoding);
+                                            (path, encoding)
+                                        },
+                                    )
+                                });
+                            if cancel.load(Ordering::Relaxed) && result.is_err() {
+                                break;
+                            }
+                            let _ = tx.send(JobEvent::Saved(id, result));
+                            ctx.request_repaint();
+                        }
+                        // Everything that's been written gets to be in the file
+                        drop(archive);
+                    }
+                    Ok(archives) => {
+                        // Files get claimed before anything gets saved, so documents know what
+                        // files they link to are called and can rewrite links between them
+                        let destination =
+                            output_file_pattern(&output_path, DEFAULT_OUTPUT_FILE_NAME);
+                        let mut claims: Vec<Claim> = vec![];
+                        for (index, (id, target)) in targets.into_iter().enumerate() {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            *progress.prefetch.lock().unwrap() =
+                                Arc::new(PrefetchProgress::default());
+                            progress.target.store(index + 1, Ordering::Relaxed);
+                            progress.current_id.store(id, Ordering::Relaxed);
+                            ctx.request_repaint();
+
+                            let probed = match new_session(&archives)
+                                .and_then(|session| probe_target(session, &target))
+                            {
+                                Ok(probed) => probed,
+                                Err(_) if cancel.load(Ordering::Relaxed) => break,
+                                Err(error) => {
+                                    let _ = tx.send(JobEvent::Saved(id, Err(error.to_string())));
+                                    ctx.request_repaint();
+                                    continue;
+                                }
+                            };
+                            let given_url = parse_target(&target).ok();
+                            let original_url = given_url.clone().filter(|url| *url != probed.url);
+                            let identity = probed.credentials.cache_key(&probed.url);
+
+                            // Same document given twice (or redirected to) gets saved once
+                            if let Some(existing) =
+                                claims.iter_mut().find(|claim| claim.identity == identity)
+                            {
+                                existing.tags.push(id);
+                                if let Some(url) = original_url {
+                                    existing.original_urls.push(url);
+                                }
                                 continue;
                             }
-                        };
-                        let given_url = parse_target(&target).ok();
-                        let original_url = given_url.clone().filter(|url| *url != probed.url);
-                        let identity = probed.credentials.cache_key(&probed.url);
 
-                        // Same document given twice (or redirected to) gets saved once
-                        if let Some(existing) =
-                            claims.iter_mut().find(|claim| claim.identity == identity)
-                        {
-                            existing.tags.push(id);
-                            if let Some(url) = original_url {
-                                existing.original_urls.push(url);
+                            let name = name_of(probed.title.as_deref(), Some(&probed.url));
+                            let formatted = format_output_path(
+                                &destination,
+                                &name,
+                                given_url.as_ref(),
+                                format.to_monolith(),
+                            );
+                            match create_output_file(&formatted) {
+                                Ok((_, path)) => claims.push(Claim {
+                                    tags: vec![id],
+                                    position: index + 1,
+                                    url: probed.url,
+                                    original_urls: original_url.into_iter().collect(),
+                                    credentials: probed.credentials,
+                                    identity,
+                                    path,
+                                }),
+                                Err(error) => {
+                                    let _ = tx.send(JobEvent::Saved(id, Err(error.to_string())));
+                                    ctx.request_repaint();
+                                }
                             }
-                            continue;
                         }
 
-                        let name = name_of(probed.title.as_deref(), Some(&probed.url));
-                        let formatted = format_output_path(
-                            &destination,
-                            &name,
-                            given_url.as_ref(),
-                            format.to_monolith(),
-                        );
-                        match create_output_file(&formatted) {
-                            Ok((_, path)) => claims.push(Claim {
-                                tags: vec![id],
-                                position: index + 1,
-                                url: probed.url,
-                                original_urls: original_url.into_iter().collect(),
-                                credentials: probed.credentials,
-                                identity,
-                                path,
-                            }),
-                            Err(error) => {
-                                let _ = tx.send(JobEvent::Saved(id, Err(error.to_string())));
+                        if cancel.load(Ordering::Relaxed) {
+                            // Remove unused placeholder files claimed during probing
+                            for claim in &claims {
+                                let _ = fs::remove_file(&claim.path);
+                            }
+                        } else {
+                            let files: Vec<(Url, PathBuf)> = claims
+                                .iter()
+                                .flat_map(|claim| {
+                                    std::iter::once(&claim.url)
+                                        .chain(claim.original_urls.iter())
+                                        .map(|url| (url.clone(), PathBuf::from(&claim.path)))
+                                })
+                                .collect();
+                            for (claim_index, claim) in claims.iter().enumerate() {
+                                if cancel.load(Ordering::Relaxed) {
+                                    for unused in &claims[claim_index..] {
+                                        let _ = fs::remove_file(&unused.path);
+                                    }
+                                    break;
+                                }
+                                let prefetch = Arc::new(PrefetchProgress::default());
+                                *progress.prefetch.lock().unwrap() = Arc::clone(&prefetch);
+                                progress.target.store(claim.position, Ordering::Relaxed);
+                                if let Some(&id) = claim.tags.first() {
+                                    progress.current_id.store(id, Ordering::Relaxed);
+                                }
+                                ctx.request_repaint();
+
+                                let result = new_session(&archives)
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|mut session| {
+                                        session.add_credentials(&claim.credentials);
+                                        if let Some(original_url) = claim.original_urls.first() {
+                                            session.set_target_origin(original_url);
+                                        }
+                                        session.link_files(Path::new(&claim.path), &files);
+                                        session.prefetch_progress = Some(prefetch);
+
+                                        save_claimed_document(
+                                            session,
+                                            claim.url.to_string(),
+                                            &claim.path,
+                                        )
+                                        .map(
+                                            |(path, detected)| {
+                                                let detected_encoding =
+                                                    detected.as_deref().map(encoding_name);
+                                                let encoding = chosen_encoding
+                                                    .map(str::to_string)
+                                                    .or(detected_encoding);
+                                                (path, encoding)
+                                            },
+                                        )
+                                    });
+                                if cancel.load(Ordering::Relaxed) && result.is_err() {
+                                    for unused in &claims[claim_index + 1..] {
+                                        let _ = fs::remove_file(&unused.path);
+                                    }
+                                    break;
+                                }
+                                for &id in &claim.tags {
+                                    let _ = tx.send(JobEvent::Saved(id, result.clone()));
+                                }
                                 ctx.request_repaint();
                             }
                         }
-                    }
-
-                    let files: Vec<(Url, PathBuf)> = claims
-                        .iter()
-                        .flat_map(|claim| {
-                            std::iter::once(&claim.url)
-                                .chain(claim.original_urls.iter())
-                                .map(|url| (url.clone(), PathBuf::from(&claim.path)))
-                        })
-                        .collect();
-                    for claim in &claims {
-                        let prefetch = Arc::new(PrefetchProgress::default());
-                        *progress.prefetch.lock().unwrap() = Arc::clone(&prefetch);
-                        progress.target.store(claim.position, Ordering::Relaxed);
-                        if let Some(&id) = claim.tags.first() {
-                            progress.current_id.store(id, Ordering::Relaxed);
-                        }
-                        ctx.request_repaint();
-
-                        let result = new_session(&archives)
-                            .map_err(|error| error.to_string())
-                            .and_then(|mut session| {
-                                session.add_credentials(&claim.credentials);
-                                if let Some(original_url) = claim.original_urls.first() {
-                                    session.set_target_origin(original_url);
-                                }
-                                session.link_files(Path::new(&claim.path), &files);
-                                session.prefetch_progress = Some(prefetch);
-
-                                save_claimed_document(session, claim.url.to_string(), &claim.path)
-                                    .map(|(path, detected)| {
-                                        let detected_encoding =
-                                            detected.as_deref().map(encoding_name);
-                                        let encoding = chosen_encoding
-                                            .map(str::to_string)
-                                            .or(detected_encoding);
-                                        (path, encoding)
-                                    })
-                            });
-                        for &id in &claim.tags {
-                            let _ = tx.send(JobEvent::Saved(id, result.clone()));
-                        }
-                        ctx.request_repaint();
                     }
                 }
             }
@@ -1867,6 +2091,12 @@ impl MonolithApp {
         self.job = Some(rx);
     }
 
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        #[cfg(feature = "browser")]
+        thread::spawn(browser::cancel_running);
+    }
+
     fn poll_job(&mut self) {
         loop {
             let Some(received) = self.job.as_ref().map(|rx| rx.try_recv()) else {
@@ -1882,6 +2112,11 @@ impl MonolithApp {
             }
         }
         self.job = None;
+
+        if self.cancel.load(Ordering::Relaxed) {
+            self.show_stopped_results();
+            return;
+        }
 
         for id in &self.job_targets {
             self.outcomes
@@ -1904,6 +2139,34 @@ impl MonolithApp {
             })
             .collect();
         self.show_results(results);
+    }
+
+    /// Snapshot of settings other than tags, to detect edits after a completed save
+    fn settings_snapshot(&self) -> SettingsSnapshot {
+        SettingsSnapshot {
+            output_path: self.output_path.clone(),
+            output_format: self.output_format,
+            output_encoding: self.output_encoding,
+            keep_media: self.keep_media,
+            keep_fonts: self.keep_fonts,
+            keep_frames: self.keep_frames,
+            keep_images: self.keep_images,
+            keep_scripts: self.keep_scripts,
+            keep_styles: self.keep_styles,
+            #[cfg(feature = "browser")]
+            browser: self.browser,
+            isolate: self.isolate,
+            unwrap_noscript: self.unwrap_noscript,
+            simplify: self.simplify,
+            ignore_errors: self.ignore_errors,
+            insecure: self.insecure,
+            timeout: self.timeout,
+        }
+    }
+
+    /// Whether the last run produced at least one saved file (Save stays disabled until changed)
+    fn has_saved_results(&self) -> bool {
+        self.outcomes.values().any(Result::is_ok)
     }
 
     /// Tags go back to being what's to be saved, rather than what's been saved
@@ -1986,6 +2249,46 @@ impl MonolithApp {
                 self.saved_file = saved_file(&directory, message);
             }
             [] => {}
+        }
+    }
+
+    /// Summary after the user stopped an in-progress save
+    fn show_stopped_results(&mut self) {
+        let count = self.job_targets.len();
+        let mut saved: Vec<(String, Option<String>)> = vec![];
+        let mut saved_targets = 0;
+        for id in &self.job_targets {
+            if let Some(Ok(file)) = self.outcomes.get(id) {
+                saved_targets += 1;
+                if !saved.iter().any(|(path, _)| *path == file.0) {
+                    saved.push(file.clone());
+                }
+            }
+        }
+        match saved.as_slice() {
+            [(path, encoding)] => {
+                let message = match encoding.as_deref() {
+                    Some(encoding) => {
+                        format!("Stopped, saved {saved_targets} of {count} in {encoding} to")
+                    }
+                    None => format!("Stopped, saved {saved_targets} of {count} to"),
+                };
+                self.status = format!("{message} {path}");
+                self.saved_file = saved_file(path, message);
+            }
+            [(path, _), ..] => {
+                let directory = Path::new(path)
+                    .parent()
+                    .map(|directory| directory.display().to_string())
+                    .unwrap_or_default();
+                let message = format!("Stopped, saved {saved_targets} of {count} files to");
+                self.status = format!("{message} {directory}");
+                self.saved_file = saved_file(&directory, message);
+            }
+            [] => {
+                self.saved_file = None;
+                self.status = "Stopped".to_string();
+            }
         }
     }
 
@@ -2084,9 +2387,48 @@ impl MonolithApp {
             }
             Browsing::OutputPath => {
                 if let Some(path) = paths.first() {
-                    self.output_path = path.display().to_string();
+                    let next = path.display().to_string();
+                    if self.output_path != next {
+                        self.output_path = next;
+                        self.clear_results();
+                    }
                 }
             }
+        }
+    }
+
+    /// Handles files dragged and dropped onto the window: drops over Archive(s) go into archives,
+    /// everything else goes into Target(s) (extracting URLs from .webloc/.url/.desktop files)
+    fn handle_dropped_files(&mut self, ctx: &egui::Context, locked: bool) {
+        if locked {
+            return;
+        }
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let pointer = ctx.input(|input| input.pointer.hover_pos().or(input.pointer.latest_pos()));
+        let field = match pointer.is_some_and(|pos| self.archives_rect.contains(pos)) {
+            true => Field::Archives,
+            false => Field::Targets,
+        };
+        let mut changed = false;
+        for file in dropped {
+            let path = file.path();
+            if !path.is_file() {
+                continue;
+            }
+            let value = match field {
+                Field::Targets => {
+                    extract_shortcut_url(path).unwrap_or_else(|| path.display().to_string())
+                }
+                Field::Archives => path.display().to_string(),
+            };
+            changed |= self.field_mut(field).add(&value);
+        }
+        if changed {
+            self.clear_results();
+            ctx.request_repaint();
         }
     }
 
@@ -2097,6 +2439,7 @@ impl MonolithApp {
         field: Field,
         label_width: f32,
         locked: bool,
+        drop_hovered: bool,
     ) -> TagFieldOutput {
         let (label, hint, lines) = match field {
             Field::Targets => (TARGET_LABEL, TARGET_HINT, TARGET_LINES),
@@ -2113,6 +2456,9 @@ impl MonolithApp {
             ui.cursor().min,
             egui::vec2(ui.available_width(), field_height(lines)),
         );
+        if field == Field::Archives {
+            self.archives_rect = area;
+        }
         let (label_area, field_area) = area.split_left_right_at_x(area.min.x + label_width);
         let field_area = field_area.with_min_x(field_area.min.x + GRID_SPACING);
         label_column(
@@ -2124,6 +2470,7 @@ impl MonolithApp {
             &mut ui.new_child(egui::UiBuilder::new().max_rect(field_area)),
             (label, hint, lines),
             locked,
+            drop_hovered,
             &looks,
         );
         ui.advance_cursor_after_rect(area);
@@ -2186,6 +2533,7 @@ impl MonolithApp {
     fn can_start(&self) -> bool {
         self.job.is_none()
             && self.dialog.is_none()
+            && !self.has_saved_results()
             && !(self.targets.tags.is_empty() && self.targets.entry.trim().is_empty())
             && !self.output_path.is_empty()
     }
@@ -2247,7 +2595,7 @@ impl MonolithApp {
             .on_hover_cursor(POINTER_CURSOR);
     }
 
-    /// Row with the output format, and the button that starts saving the page
+    /// Row with the output format, and the button that starts or stops saving
     fn start_row(&mut self, ui: &mut egui::Ui, busy: bool, locked: bool) {
         // Stock rows center everything on a height that grows as they get filled, which
         // puts each of these lower than the previous one and pushes the next row down
@@ -2256,28 +2604,48 @@ impl MonolithApp {
         ui.allocate_ui_with_layout(row_size, row_layout, |ui| {
             ui.spacing_mut().item_spacing.x = FORMAT_COLUMN_SPACING;
 
+            let prev_format = self.output_format;
+            let prev_encoding = self.output_encoding;
             ui.add_enabled_ui(!locked, |ui| self.format_controls(ui));
+            if self.output_format != prev_format || self.output_encoding != prev_encoding {
+                self.clear_results();
+                ui.ctx().request_repaint();
+            }
 
             let size = [ui.available_width(), START_BUTTON_HEIGHT];
+            let stopping = busy && self.cancel.load(Ordering::Relaxed);
             let target = self.progress.target.load(Ordering::Relaxed);
-            let label = match (busy, self.progress.targets) {
-                (false, _) => "Save".to_string(),
-                (true, 0 | 1) => "Saving...".to_string(),
-                (true, targets) => format!("Saving {target} of {targets}..."),
+            let label = match (busy, stopping, self.progress.targets) {
+                (false, _, _) => "Save".to_string(),
+                (true, true, _) => "Stopping...".to_string(),
+                (true, false, 0 | 1) => "Stop (saving...)".to_string(),
+                (true, false, targets) => format!("Stop (saving {target} of {targets}...)"),
+            };
+            let enabled = match busy {
+                true => !stopping,
+                false => self.can_start(),
             };
             let button = egui::Button::new(&label);
             let clicked = ui
-                .add_enabled_ui(self.can_start(), |ui| {
+                .add_enabled_ui(enabled, |ui| {
                     let response = ui.add_sized(size, button);
                     if busy {
-                        save_spinner(ui, response.rect, &label);
+                        let spinner_color = match stopping {
+                            true => egui::Color32::WHITE,
+                            false => egui::Color32::BLACK,
+                        };
+                        save_spinner(ui, response.rect, &label, spinner_color);
                     }
                     response.clicked()
                 })
                 .inner;
             if clicked {
-                let ctx = ui.ctx().clone();
-                self.start(&ctx);
+                if busy {
+                    self.stop();
+                } else {
+                    let ctx = ui.ctx().clone();
+                    self.start(&ctx);
+                }
             }
         });
     }
@@ -2337,6 +2705,18 @@ impl eframe::App for MonolithApp {
             ui.ctx().request_repaint_after(PROGRESS_REFRESH_INTERVAL);
         }
 
+        let drop_target = (!is_locked
+            && ui.ctx().input(|input| !input.raw.hovered_files.is_empty()))
+        .then(|| {
+            let pointer = ui
+                .ctx()
+                .input(|input| input.pointer.hover_pos().or(input.pointer.latest_pos()));
+            match pointer.is_some_and(|pos| self.archives_rect.contains(pos)) {
+                true => Field::Archives,
+                false => Field::Targets,
+            }
+        });
+
         let window_frame = egui::Frame::NONE
             .fill(egui::Color32::BLACK)
             .corner_radius(WINDOW_CORNER_RADIUS)
@@ -2350,10 +2730,27 @@ impl eframe::App for MonolithApp {
                 let widths = path_row_widths(ui);
 
                 // Tags show how saving goes, they can't be dimmed while it's going on
-                let targets = self.tag_row(ui, Field::Targets, widths.0, is_locked);
+                let targets = self.tag_row(
+                    ui,
+                    Field::Targets,
+                    widths.0,
+                    is_locked,
+                    drop_target == Some(Field::Targets),
+                );
                 ui.add_space(ROW_SPACING);
-                let archives = self.tag_row(ui, Field::Archives, widths.0, is_locked);
+                let archives = self.tag_row(
+                    ui,
+                    Field::Archives,
+                    widths.0,
+                    is_locked,
+                    drop_target == Some(Field::Archives),
+                );
                 let target_submitted = targets.submitted || archives.submitted;
+
+                self.handle_dropped_files(ui.ctx(), is_locked);
+
+                let settings_before =
+                    (!is_locked && !self.job_targets.is_empty()).then(|| self.settings_snapshot());
 
                 ui.add_enabled_ui(!is_locked, |ui| {
                     ui.add_space(ROW_SPACING);
@@ -2369,6 +2766,12 @@ impl eframe::App for MonolithApp {
                     );
                     if browse {
                         self.browse_output_path(ui.ctx());
+                    }
+                    if let Some(before) = settings_before
+                        && self.settings_snapshot() != before
+                    {
+                        self.clear_results();
+                        ui.ctx().request_repaint();
                     }
                     if (target_submitted || save_to_submitted) && self.can_start() {
                         let ctx = ui.ctx().clone();
