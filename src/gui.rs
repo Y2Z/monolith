@@ -78,7 +78,6 @@ const FOCUS_GRAY: u8 = 0xCC; // Border of the text field that's being typed into
 const FORMAT_BUTTON_WIDTH: f32 = 72.0;
 const FORMAT_COLUMN_SPACING: f32 = 6.0;
 const GRID_SPACING: f32 = 6.0;
-const HEADING_FONT_SIZE: f32 = 20.0;
 const HIGHLIGHT_GRAY: u8 = 80; // Fill of selected text
 const INPUT_GRAY: u8 = 0x11;
 const INPUT_MARGIN: egui::Margin = egui::Margin::symmetric(6, 2);
@@ -94,7 +93,7 @@ const SPINNER_GAP: f32 = 8.0; // Distance between the spinner and the label of t
 const SPINNER_SIZE: f32 = 16.0;
 const START_BUTTON_HEIGHT: f32 = 44.0;
 const TARGET_BUTTON: &str = "Open file";
-const TARGET_LABEL: &str = "Target:";
+const TARGET_LABEL: &str = "Target(s):";
 const TARGET_HINT: &str = "Paste URLs or file paths";
 const TARGET_LINES: usize = 2; // Tags wrap onto this many lines, then they scroll
 const ARCHIVES_LABEL: &str = "Archives:";
@@ -1021,14 +1020,10 @@ pub(crate) fn run() -> eframe::Result {
 /// Stock fonts it is, in sizes of our own
 fn set_font_sizes(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
-        for (text_style, size) in [
-            (egui::TextStyle::Body, FONT_SIZE),
-            (egui::TextStyle::Button, FONT_SIZE),
-            (egui::TextStyle::Heading, HEADING_FONT_SIZE),
-        ] {
+        for text_style in [egui::TextStyle::Body, egui::TextStyle::Button] {
             style
                 .text_styles
-                .insert(text_style, egui::FontId::proportional(size));
+                .insert(text_style, egui::FontId::proportional(FONT_SIZE));
         }
     });
 }
@@ -1481,7 +1476,7 @@ fn save_spinner(ui: &mut egui::Ui, button_rect: egui::Rect, label: &str) {
         .painter()
         .layout_no_wrap(
             label.to_string(),
-            egui::TextStyle::Heading.resolve(ui.style()),
+            egui::TextStyle::Button.resolve(ui.style()),
             egui::Color32::BLACK,
         )
         .size()
@@ -2179,7 +2174,7 @@ impl MonolithApp {
                     .on_disabled_hover_text("Browsers would go online, pages come from archives");
                 checkbox(behavior, &mut self.isolate, "Isolate document");
                 checkbox(behavior, &mut self.unwrap_noscript, "Unwrap NOSCRIPT");
-                checkbox(behavior, &mut self.simplify, "Simplify page");
+                checkbox(behavior, &mut self.simplify, "Simplify");
 
                 checkbox(network, &mut self.ignore_errors, "Ignore network errors");
                 checkbox(network, &mut self.insecure, "Accept invalid certificates");
@@ -2270,7 +2265,7 @@ impl MonolithApp {
                 (true, 0 | 1) => "Saving...".to_string(),
                 (true, targets) => format!("Saving {target} of {targets}..."),
             };
-            let button = egui::Button::new(egui::RichText::new(&label).heading());
+            let button = egui::Button::new(&label);
             let clicked = ui
                 .add_enabled_ui(self.can_start(), |ui| {
                     let response = ui.add_sized(size, button);
