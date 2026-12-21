@@ -382,4 +382,131 @@ mod passing {
 
         assert!(result.contains("<frame"));
     }
+
+    #[test]
+    fn keeps_table_wrapper_around_table_based_listings() {
+        let mut rows = String::new();
+        for i in 1..=10 {
+            rows.push_str(&format!(
+                "<tr class=\"athing\" id=\"{i}\">\
+                 <td class=\"title\"><span class=\"rank\">{i}.</span></td>\
+                 <td class=\"votelinks\"><center><a id=\"up_{i}\" href=\"https://news.example/vote?id={i}\"><div class=\"votearrow\"></div></a></center></td>\
+                 <td class=\"title\"><a href=\"https://example.com/{i}\">Story number {i} with a descriptive title</a> (<a href=\"https://news.example/from?site=example.com\">example.com</a>)</td>\
+                 </tr>\
+                 <tr><td colspan=\"2\"></td><td class=\"subtext\">100 points by <a href=\"https://news.example/user\">alice</a> | <a href=\"https://news.example/item?id={i}\">20 comments</a></td></tr>\
+                 <tr class=\"spacer\"></tr>"
+            ));
+        }
+        let html = format!(
+            "<html><head><title>Hacker News</title></head><body>\
+             <center><table id=\"hnmain\"><tbody>\
+             <tr><td><a href=\"/\">Hacker News</a> | <a href=\"/newest\">new</a> | <a href=\"/login\">login</a></td></tr>\
+             <tr id=\"bigbox\"><td><table><tbody>{rows}</tbody></table></td></tr>\
+             <tr><td><a href=\"/guidelines\">Guidelines</a> | <a href=\"/faq\">FAQ</a></td></tr>\
+             </tbody></table></center></body></html>"
+        );
+
+        let result = simplify(&html, true);
+
+        assert!(result.contains("<h1>Hacker News</h1><hr><table><tbody>"));
+        assert!(!result.contains("<hr><tbody>"));
+        assert!(!result.contains("Guidelines"));
+        assert!(!result.contains("login"));
+        assert!(!result.contains("<center"));
+        assert!(!result.contains("up_1"));
+        assert!(result.contains("Story number 1 with a descriptive title"));
+        assert!(result.contains("Story number 10 with a descriptive title"));
+        assert!(result.contains("20 comments"));
+        // Empty upvote TD stays as a cell so the subtext row's colspan="2" stays aligned
+        assert!(result.contains("<td></td><td><a href=\"https://example.com/1\">"));
+    }
+
+    #[test]
+    fn keeps_link_heavy_lists_without_stealing_item_byline() {
+        let mut items = String::new();
+        for i in 1..=10 {
+            items.push_str(&format!(
+                "<li id=\"story_{i}\" class=\"story\"><div class=\"story_liner\">\
+                 <div class=\"voters\"><a class=\"upvoter\" href=\"/login\">{i}0</a></div>\
+                 <div class=\"details\">\
+                 <h2 class=\"link\"><a href=\"https://example.com/{i}\">Interesting Link {i}</a></h2>\
+                 <ul class=\"tags\"><li><a class=\"tag\" href=\"/t/rust\">rust</a></li></ul>\
+                 <a class=\"domain\" href=\"/domains/example.com\">example.com</a>\
+                 <div class=\"byline\"><span> via </span><a class=\"u-author\" href=\"/~alice\">alice</a> \
+                 <time datetime=\"2026-12-20\">2026-12-20</time>\
+                 <span class=\"comments_label\"><span aria-hidden=\"true\"> | </span><a href=\"/s/{i}\">{i} comments</a></span>\
+                 </div></div></div>\
+                 <a href=\"/s/{i}\" class=\"mobile_comments\"><span>{i}</span></a></li>"
+            ));
+        }
+        let html = format!(
+            "<html><head><title>Lobsters</title></head><body>\
+             <header id=\"header\"><h1 id=\"logo\"><a href=\"/\">Lobsters</a></h1>\
+             <nav><a href=\"/active\">Active</a></nav></header>\
+             <main id=\"inside\"><ol class=\"stories list\">{items}</ol></main>\
+             <footer><a href=\"/about\">About</a></footer>\
+             <span id=\"iab-pcm-sdk\"></span></body></html>"
+        );
+
+        let result = simplify(&html, true);
+
+        assert!(result.contains("<h1>Lobsters</h1><hr>"));
+        assert!(!result.contains("By via alice"));
+        assert!(!result.contains("Active"));
+        assert!(!result.contains("About"));
+        assert!(!result.contains("iab-pcm-sdk"));
+        assert!(!result.contains("upvoter"));
+        assert!(!result.contains("/t/rust"));
+        assert!(result.contains("Interesting Link 1"));
+        assert!(result.contains("Interesting Link 10"));
+        assert!(result.contains("10 comments"));
+    }
+
+    #[test]
+    fn unwraps_single_column_layout_tables() {
+        let html = format!(
+            "<html><head><title>Essay</title></head><body>\
+             <table><tbody><tr><td><p>{0}</p><p>{0}</p></td></tr></tbody></table>\
+             </body></html>",
+            PARAGRAPH
+        );
+
+        let result = simplify(&html, false);
+
+        assert_eq!(result.matches("This paragraph").count(), 2);
+        assert!(!result.contains("<table"));
+        assert!(!result.contains("<td"));
+    }
+
+    #[test]
+    fn keeps_reader_styles_despite_strict_site_csp() {
+        use monolith::core::create_monolithic_document_from_data;
+        use monolith::session::Session;
+
+        let html = format!(
+            "<html><head>\
+             <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; style-src 'self'\">\
+             <title>CSP Page</title></head><body>\
+             <article><p>{0}</p><p>{0}</p></article></body></html>",
+            PARAGRAPH
+        );
+        let options = MonolithOptions {
+            simplify: true,
+            silent: true,
+            ..Default::default()
+        };
+        let mut session = Session::new(None, None, options).unwrap();
+        session.go_offline();
+        let saved = create_monolithic_document_from_data(
+            session,
+            html.into_bytes(),
+            None,
+            Some("https://example.com/post".to_string()),
+        )
+        .unwrap();
+        let result = String::from_utf8(saved.data).unwrap();
+
+        assert!(result.contains("color-scheme: light dark"));
+        assert!(!result.contains("<style></style>"));
+    }
 }
