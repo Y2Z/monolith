@@ -719,9 +719,9 @@ impl TagField {
             let look = looks.get(&tag.id).cloned().unwrap_or(TagLook::Plain);
             let (clicked, closed) = pill(ui, id, &tag.value, &look, locked, dialog_open);
             if closed {
-                if matches!(look, TagLook::Waiting | TagLook::Saving(_)) {
+                if locked {
                     output.cancelled = Some(tag.id);
-                } else if !locked {
+                } else {
                     removed = Some(tag.id);
                 }
             } else if clicked {
@@ -914,7 +914,7 @@ fn pill(
     let tooltip = (shown != value).then(|| value.to_string());
     let is_busy = matches!(look, TagLook::Waiting | TagLook::Saving(_));
     let can_cancel = is_busy && !dialog_open;
-    let has_close = !locked || can_cancel;
+    let has_close = !dialog_open && (!locked || !matches!(look, TagLook::Plain));
     let is_clickable = !dialog_open && (!locked || matches!(look, TagLook::Saved(_)));
 
     // Always reserve room for the close button so pills stay the exact same width in every state
@@ -1870,7 +1870,7 @@ impl MonolithApp {
             // Browsers would go online, archives are all there is with them
             options.browser = self.browser && archive_paths.is_empty();
         }
-        let concurrency = targets.len().min(DEFAULT_TARGET_CONCURRENCY).max(1);
+        let concurrency = targets.len().clamp(1, DEFAULT_TARGET_CONCURRENCY);
         options.isolate = self.isolate;
         options.threads = scaled_session_threads(30, concurrency);
         options.unwrap_noscript = self.unwrap_noscript;
@@ -2008,8 +2008,8 @@ impl MonolithApp {
                     }
                     Ok(archives) if is_warc => {
                         // One WARC archive for everything: targets fetch and build complete
-                        // records in parallel (one per hostname), then append atomically
-                        let archive = SharedFile::default();
+                        // records in parallel (one per hostname), then write in original order so
+                        // the archive is named after the first target that succeeds
                         let records = Records::default();
                         let destination =
                             output_file_pattern(&output_path, DEFAULT_OUTPUT_FILE_NAME);
@@ -2017,69 +2017,41 @@ impl MonolithApp {
                             .into_iter()
                             .map(|(id, target)| (target_host_key(&target), (id, target)))
                             .collect();
-                        run_parallel_by_host(scheduled, concurrency, |_, (id, target)| {
-                            if is_target_cancelled(id) {
-                                return;
-                            }
-                            let prefetch = Arc::new(PrefetchProgress::default());
-                            progress.set_prefetch(id, Arc::clone(&prefetch));
-                            ctx.request_repaint();
+                        let built =
+                            run_parallel_by_host(scheduled, concurrency, |_, (id, target)| {
+                                if is_target_cancelled(id) {
+                                    return None;
+                                }
+                                let prefetch = Arc::new(PrefetchProgress::default());
+                                progress.set_prefetch(id, Arc::clone(&prefetch));
+                                ctx.request_repaint();
 
-                            let buffer = MemoryBuffer::default();
-                            let writer = buffer.clone();
-                            let captured_title: Arc<Mutex<Option<String>>> =
-                                Arc::new(Mutex::new(None));
-                            let title_slot = Arc::clone(&captured_title);
-                            let url = parse_target(&target).ok();
-                            let result = new_session(&archives, cancel_flag_for(id))
-                                .map_err(|error| error.to_string())
-                                .and_then(|mut session| {
-                                    session.prefetch_progress = Some(prefetch);
-                                    session.share_records(&records);
-                                    session.set_destination(Box::new(move |title| {
-                                        *title_slot.lock().unwrap() = title.map(str::to_string);
-                                        Ok(Box::new(writer.clone()) as Box<dyn Write + Send>)
-                                    }));
-                                    create_monolithic_document(session, target)
-                                        .map_err(|error| error.to_string())
-                                });
-                            progress.clear_prefetch(id);
-                            if is_target_cancelled(id) {
-                                return;
-                            }
-                            let outcome: TargetResult = match result {
-                                Ok(doc) => {
-                                    let bytes = std::mem::take(&mut *buffer.0.lock().unwrap());
-                                    let dest_title = captured_title.lock().unwrap().take();
-                                    let mut guard = archive.writer.lock().unwrap();
-                                    let write_res: Result<String, String> = (|| {
-                                        if guard.is_none() {
-                                            let name = name_of(dest_title.as_deref(), url.as_ref());
-                                            let formatted = format_output_path(
-                                                &destination,
-                                                &name,
-                                                url.as_ref(),
-                                                format.to_monolith(),
-                                            );
-                                            let (file, path) = create_output_file(&formatted)
-                                                .map_err(|error| error.to_string())?;
-                                            *archive.path.lock().unwrap() = Some(path);
-                                            *guard = Some(Box::new(BufWriter::new(file)));
-                                        }
-                                        if let Some(out) = guard.as_mut() {
-                                            out.write_all(&bytes)
-                                                .and_then(|_| out.flush())
-                                                .map_err(|error| error.to_string())?;
-                                        }
-                                        archive
-                                            .path
-                                            .lock()
-                                            .unwrap()
-                                            .clone()
-                                            .ok_or_else(|| "nothing has been saved".to_string())
-                                    })(
-                                    );
-                                    write_res.map(|path| {
+                                let buffer = MemoryBuffer::default();
+                                let writer = buffer.clone();
+                                let captured_title: Arc<Mutex<Option<String>>> =
+                                    Arc::new(Mutex::new(None));
+                                let title_slot = Arc::clone(&captured_title);
+                                let url = parse_target(&target).ok();
+                                let result = new_session(&archives, cancel_flag_for(id))
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|mut session| {
+                                        session.prefetch_progress = Some(prefetch);
+                                        session.share_records(&records);
+                                        session.set_destination(Box::new(move |title| {
+                                            *title_slot.lock().unwrap() = title.map(str::to_string);
+                                            Ok(Box::new(writer.clone()) as Box<dyn Write + Send>)
+                                        }));
+                                        create_monolithic_document(session, target)
+                                            .map_err(|error| error.to_string())
+                                    });
+                                progress.clear_prefetch(id);
+                                if is_target_cancelled(id) {
+                                    return None;
+                                }
+                                match result {
+                                    Ok(doc) => {
+                                        let bytes = std::mem::take(&mut *buffer.0.lock().unwrap());
+                                        let dest_title = captured_title.lock().unwrap().take();
                                         let title =
                                             doc.title.filter(|title| !title.trim().is_empty());
                                         let detected_encoding =
@@ -2087,14 +2059,47 @@ impl MonolithApp {
                                         let encoding = chosen_encoding
                                             .map(str::to_string)
                                             .or(detected_encoding);
-                                        (path, title, encoding)
-                                    })
+                                        Some((id, bytes, dest_title, url, title, encoding))
+                                    }
+                                    Err(error) => {
+                                        send_event(JobEvent::Saved(id, Err(error)));
+                                        ctx.request_repaint();
+                                        None
+                                    }
                                 }
-                                Err(error) => Err(error),
-                            };
+                            });
+
+                        let mut archive: Option<(BufWriter<fs::File>, String)> = None;
+                        for (id, bytes, dest_title, url, title, encoding) in
+                            built.into_iter().flatten()
+                        {
+                            if is_target_cancelled(id) {
+                                continue;
+                            }
+                            let write_res: Result<String, String> = (|| {
+                                if archive.is_none() {
+                                    let name = name_of(dest_title.as_deref(), url.as_ref());
+                                    let formatted = format_output_path(
+                                        &destination,
+                                        &name,
+                                        url.as_ref(),
+                                        format.to_monolith(),
+                                    );
+                                    let (file, path) = create_output_file(&formatted)
+                                        .map_err(|error| error.to_string())?;
+                                    archive = Some((BufWriter::new(file), path));
+                                }
+                                let (out, path) = archive.as_mut().unwrap();
+                                out.write_all(&bytes)
+                                    .and_then(|_| out.flush())
+                                    .map_err(|error| error.to_string())?;
+                                Ok(path.clone())
+                            })(
+                            );
+                            let outcome = write_res.map(|path| (path, title, encoding));
                             send_event(JobEvent::Saved(id, outcome));
                             ctx.request_repaint();
-                        });
+                        }
                         // Everything that's been written gets to be in the file
                         drop(archive);
                     }
@@ -2298,6 +2303,9 @@ impl MonolithApp {
             #[cfg(feature = "browser")]
             thread::spawn(browser::cancel_cancelled);
         }
+        self.targets.remove(id);
+        self.job_targets.retain(|&tag_id| tag_id != id);
+        self.outcomes.remove(&id);
     }
 
     fn poll_job(&mut self) {
@@ -2592,6 +2600,7 @@ impl MonolithApp {
         }
         if let Some(id) = output.cancelled {
             self.cancel_target(id);
+            ui.ctx().request_repaint();
         }
         if output.changed {
             self.clear_results();
