@@ -336,6 +336,11 @@ impl Session {
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
+    #[cfg(feature = "browser")]
+    pub(crate) fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.cancel.clone()
+    }
+
     /// Installs a callback to receive progress and diagnostic events while saving.
     pub fn set_observer(&mut self, observer: EventObserver) {
         self.observer = Some(observer);

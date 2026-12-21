@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process::{self, Command};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
@@ -20,9 +20,10 @@ use tempfile::{Builder, NamedTempFile};
 use monolith::browser;
 use monolith::cache::Cache;
 use monolith::core::{
-    MonolithError, MonolithOptions, MonolithOutputFormat, create_monolithic_document,
-    create_output_file, format_output_path, output_file_pattern, parse_target, probe_target,
-    read_archives, untitled_name,
+    DEFAULT_TARGET_CONCURRENCY, MonolithError, MonolithOptions, MonolithOutputFormat,
+    create_monolithic_document, create_output_file, format_output_path, output_file_pattern,
+    parse_target, probe_target, read_archives, run_parallel_by_host, scaled_session_threads,
+    target_host_key, untitled_name,
 };
 use monolith::net::{Credentials, PrefetchProgress};
 use monolith::session::{Records, Session};
@@ -101,6 +102,7 @@ const ARCHIVES_HINT: &str = "WARC, HAR, MHTML or WebArchive files to take pages 
 const ARCHIVES_LINES: usize = 1;
 const ARCHIVE_EXTENSIONS: &[&str] = &["mht", "mhtml", "warc", "gz", "har", "webarchive"];
 const ERROR_RED: egui::Color32 = egui::Color32::from_rgb(0xD0, 0x55, 0x55);
+const SAVED_GREEN: egui::Color32 = egui::Color32::from_rgb(0x4C, 0xAF, 0x6A);
 const ENTRY_MIN_WIDTH: f32 = 180.0; // Less than that left on the line, and it goes onto the next one
 const FIELD_PADDING: f32 = 2.0; // Between the border of a field of tags and what's in it
 const PILL_CLOSE_SIZE: f32 = 14.0;
@@ -142,9 +144,9 @@ const WINDOW_SIZE: [f32; 2] = [
     289.0 + field_height(TARGET_LINES) - ROW_HEIGHT + field_height(ARCHIVES_LINES) + ROW_SPACING,
 ];
 
-/// What saving one of the targets has come to: path of the written file, along with
-/// the encoding used (not known for files that get saved as they are), or an error message
-type TargetResult = Result<(String, Option<String>), String>;
+/// What saving one of the targets has come to: path of the written file, along with its title and
+/// encoding (when known), or an error message
+type TargetResult = Result<(String, Option<String>, Option<String>), String>;
 
 /// What a background job lets know about, as it goes
 enum JobEvent {
@@ -152,40 +154,54 @@ enum JobEvent {
     Saved(u64, TargetResult),
 }
 
-/// How far a background job has gotten
+/// How far a parallel background job has gotten
+#[derive(Default)]
 struct JobProgress {
-    /// Number of the target being saved, from 1
-    target: AtomicUsize,
-    targets: usize,
-    /// Tag ID currently being worked on, or u64::MAX when idle
-    current_id: AtomicU64,
-    /// Of the target being saved
-    prefetch: Mutex<Arc<PrefetchProgress>>,
-}
-
-impl Default for JobProgress {
-    fn default() -> Self {
-        Self::new(0)
-    }
+    /// Number of targets that have finished (saved or failed)
+    completed: AtomicUsize,
+    /// Number of non-cancelled targets remaining in the job
+    active_targets: AtomicUsize,
+    /// Live prefetch progress per active target tag ID
+    prefetches: Mutex<HashMap<u64, Arc<PrefetchProgress>>>,
 }
 
 impl JobProgress {
     fn new(targets: usize) -> Self {
         Self {
-            target: AtomicUsize::new(0),
-            targets,
-            current_id: AtomicU64::new(u64::MAX),
-            prefetch: Mutex::new(Arc::default()),
+            completed: AtomicUsize::new(0),
+            active_targets: AtomicUsize::new(targets),
+            prefetches: Mutex::new(HashMap::new()),
         }
     }
 
-    fn prefetch(&self) -> Arc<PrefetchProgress> {
-        Arc::clone(
-            &self
-                .prefetch
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-        )
+    fn set_prefetch(&self, id: u64, prefetch: Arc<PrefetchProgress>) {
+        self.prefetches
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id, prefetch);
+    }
+
+    fn clear_prefetch(&self, id: u64) {
+        self.prefetches
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id);
+    }
+}
+
+/// In-memory buffer shared with a session's destination callback so parallel WARC targets can
+/// build complete records independently before appending atomically to the shared archive
+#[derive(Clone, Default)]
+struct MemoryBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for MemoryBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -225,8 +241,6 @@ impl Write for SharedFile {
 struct Claim {
     /// Tag IDs that resolved to this document (usually one, more if targets redirected here)
     tags: Vec<u64>,
-    /// 1-based position of the first tag in the job, for progress display
-    position: usize,
     /// Where it has turned out to be, after redirects
     url: Url,
     /// Where it was asked for (if redirected), including any duplicate tags that also led here
@@ -530,6 +544,7 @@ struct TagFieldOutput {
     changed: bool,               // Tags got added, removed, or changed
     submitted: bool,             // Enter got pressed with nothing to add
     browse: Option<Option<u64>>, // Open file got clicked: for the given tag, or for new ones
+    cancelled: Option<u64>,      // Close button got clicked on an in-progress or waiting tag
 }
 
 impl TagField {
@@ -603,8 +618,7 @@ impl TagField {
         &mut self,
         ui: &mut egui::Ui,
         (id_salt, hint, lines): (&str, &str, usize),
-        locked: bool,
-        drop_hovered: bool,
+        (locked, dialog_open, drop_hovered): (bool, bool, bool),
         looks: &HashMap<u64, TagLook>,
     ) -> TagFieldOutput {
         let mut output = TagFieldOutput::default();
@@ -652,7 +666,7 @@ impl TagField {
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(PILL_SPACING, PILL_SPACING);
-                        self.show_tags(ui, id_salt, locked, looks, &mut output);
+                        self.show_tags(ui, id_salt, (locked, dialog_open), looks, &mut output);
                         self.show_entry(ui, (id_salt, hint), locked, &mut output);
                     });
                 });
@@ -672,7 +686,7 @@ impl TagField {
         &mut self,
         ui: &mut egui::Ui,
         id_salt: &str,
-        locked: bool,
+        (locked, dialog_open): (bool, bool),
         looks: &HashMap<u64, TagLook>,
         output: &mut TagFieldOutput,
     ) {
@@ -715,16 +729,21 @@ impl TagField {
             }
 
             let look = looks.get(&tag.id).cloned().unwrap_or(TagLook::Plain);
-            let (clicked, closed) = pill(ui, id, &tag.value, &look, locked);
+            let (clicked, closed) = pill(ui, id, &tag.value, &look, locked, dialog_open);
             if closed {
-                removed = Some(tag.id);
+                if matches!(look, TagLook::Waiting | TagLook::Saving(_)) {
+                    output.cancelled = Some(tag.id);
+                } else if !locked {
+                    removed = Some(tag.id);
+                }
             } else if clicked {
                 match &look {
                     TagLook::Saved(file) => open_url(&file.url),
-                    _ => {
+                    _ if !locked => {
                         self.editing = Some((tag.id, tag.value.clone()));
                         self.focus = Some(Some(tag.id));
                     }
+                    _ => {}
                 }
             }
         }
@@ -892,35 +911,30 @@ fn button_width(ui: &egui::Ui) -> f32 {
 }
 
 /// Tag: what's in it (with an ellipsis in the middle if it's too long), and a button that takes it
-/// away; returns whether it got clicked, and whether it got taken away
+/// away or cancels it while saving; returns whether it got clicked, and whether close got clicked
 fn pill(
     ui: &mut egui::Ui,
     id: egui::Id,
     value: &str,
     look: &TagLook,
     locked: bool,
+    dialog_open: bool,
 ) -> (bool, bool) {
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let text = match look {
-        TagLook::Saved(file) => Path::new(&file.path)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| file.text.clone()),
-        _ => value.to_string(),
-    };
-    let shown = elide_middle(ui, &text, &font, PILL_MAX_TEXT_WIDTH);
-    let tooltip = (shown != text).then(|| text.clone());
+    // Always display the target value so pills never jump or resize when saved
+    let shown = elide_middle(ui, value, &font, PILL_MAX_TEXT_WIDTH);
+    let tooltip = (shown != value).then(|| value.to_string());
     let is_busy = matches!(look, TagLook::Waiting | TagLook::Saving(_));
-    let has_close = !locked && !is_busy;
+    let can_cancel = is_busy && !dialog_open;
+    let has_close = !locked || can_cancel;
+    let is_clickable = !dialog_open && (!locked || matches!(look, TagLook::Saved(_)));
 
-    let mut width = text_width(ui, &shown) + 2.0 * PILL_PADDING;
-    if has_close {
-        width += PILL_CLOSE_SIZE;
-    }
-    let width = width.min(ui.available_width());
-    let sense = match locked || is_busy {
-        true => egui::Sense::hover(),
-        false => egui::Sense::click(),
+    // Always reserve room for the close button so pills stay the exact same width in every state
+    let width =
+        (text_width(ui, &shown) + 2.0 * PILL_PADDING + PILL_CLOSE_SIZE).min(ui.available_width());
+    let sense = match is_clickable {
+        true => egui::Sense::click(),
+        false => egui::Sense::hover(),
     };
     let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width, PILL_HEIGHT), sense);
     let close_rect = egui::Rect::from_center_size(
@@ -930,11 +944,39 @@ fn pill(
         ),
         egui::vec2(PILL_CLOSE_SIZE, PILL_CLOSE_SIZE),
     );
-    let close = has_close.then(|| ui.interact(close_rect, id.with("close"), egui::Sense::click()));
+    let close = has_close.then(|| {
+        let mut close = ui
+            .interact(close_rect, id.with("close"), egui::Sense::click())
+            .on_hover_cursor(POINTER_CURSOR);
+        if can_cancel {
+            close = close.on_hover_text("Cancel");
+        }
+        close
+    });
     let is_hovered = response.hovered() && !close.as_ref().is_some_and(|close| close.hovered());
 
     let painter = ui.painter_at(rect);
     let text_pos = egui::pos2(rect.left() + PILL_PADDING, rect.center().y);
+    let draw_close = |target: &egui::Painter, color: egui::Color32| {
+        let stroke = egui::Stroke::new(1.5, color);
+        let center = close_rect.center();
+        let extent = 3.5;
+        target.line_segment(
+            [
+                center + egui::vec2(-extent, -extent),
+                center + egui::vec2(extent, extent),
+            ],
+            stroke,
+        );
+        target.line_segment(
+            [
+                center + egui::vec2(-extent, extent),
+                center + egui::vec2(extent, -extent),
+            ],
+            stroke,
+        );
+    };
+
     match look {
         TagLook::Waiting | TagLook::Saving(_) => {
             // A progress bar: filled with white as far as it's gotten, text turns black there
@@ -961,6 +1003,13 @@ fn pill(
                 font.clone(),
                 egui::Color32::from_gray(text_gray),
             );
+            if let Some(close) = &close {
+                let gray = match close.hovered() {
+                    true => 0xFF,
+                    false => MUTED_GRAY,
+                };
+                draw_close(&painter, egui::Color32::from_gray(gray));
+            }
             let filled = rect.with_max_x(rect.left() + rect.width() * done.clamp(0.0, 1.0));
             let filled_painter = ui.painter_at(filled);
             filled_painter.rect_filled(rect, CORNER_RADIUS, egui::Color32::WHITE);
@@ -971,18 +1020,30 @@ fn pill(
                 font,
                 egui::Color32::BLACK,
             );
+            if let Some(close) = &close {
+                let color = match close.hovered() {
+                    true => egui::Color32::BLACK,
+                    false => egui::Color32::from_gray(CHECKBOX_OUTLINE_GRAY),
+                };
+                draw_close(&filled_painter, color);
+            }
         }
         _ => {
-            let fill = match is_hovered {
+            let fill = match is_hovered && is_clickable {
                 true => PILL_HOVER_GRAY,
                 false => PILL_FILL_GRAY,
             };
             painter.rect_filled(rect, CORNER_RADIUS, egui::Color32::from_gray(fill));
-            if matches!(look, TagLook::Failed(_)) {
+            let stroke_color = match look {
+                TagLook::Saved(_) => Some(SAVED_GREEN),
+                TagLook::Failed(_) => Some(ERROR_RED),
+                _ => None,
+            };
+            if let Some(color) = stroke_color {
                 painter.rect_stroke(
                     rect,
                     CORNER_RADIUS,
-                    egui::Stroke::new(1.0, ERROR_RED),
+                    egui::Stroke::new(1.0, color),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -990,37 +1051,21 @@ fn pill(
             let text_rect = egui::Align2::LEFT_CENTER.anchor_size(text_pos, galley.size());
             painter.galley(text_rect.min, galley, egui::Color32::WHITE);
             // Saved files are links
-            if matches!(look, TagLook::Saved(_)) && is_hovered {
+            if matches!(look, TagLook::Saved(_)) && is_hovered && is_clickable {
                 painter.hline(
                     text_rect.x_range(),
                     text_rect.bottom(),
                     egui::Stroke::new(1.0, egui::Color32::WHITE),
                 );
             }
+            if let Some(close) = &close {
+                let gray = match close.hovered() {
+                    true => 0xFF,
+                    false => MUTED_GRAY,
+                };
+                draw_close(&painter, egui::Color32::from_gray(gray));
+            }
         }
-    }
-    if let Some(close) = &close {
-        let gray = match close.hovered() {
-            true => 0xFF,
-            false => MUTED_GRAY,
-        };
-        let stroke = egui::Stroke::new(1.5, egui::Color32::from_gray(gray));
-        let center = close_rect.center();
-        let extent = 3.5;
-        painter.line_segment(
-            [
-                center + egui::vec2(-extent, -extent),
-                center + egui::vec2(extent, extent),
-            ],
-            stroke,
-        );
-        painter.line_segment(
-            [
-                center + egui::vec2(-extent, extent),
-                center + egui::vec2(extent, -extent),
-            ],
-            stroke,
-        );
     }
 
     if let TagLook::Failed(error) = look {
@@ -1031,6 +1076,9 @@ fn pill(
         });
     } else if let TagLook::Saved(file) = look {
         response = response.on_hover_ui(|ui| {
+            if let Some(title) = &file.title {
+                ui.label(title);
+            }
             ui.label(&file.text);
             if let Some(encoding) = &file.encoding {
                 ui.label(
@@ -1042,7 +1090,7 @@ fn pill(
     } else if let Some(tooltip) = tooltip {
         response = response.on_hover_text(tooltip);
     }
-    if !locked && !is_busy {
+    if is_clickable {
         response = response.on_hover_cursor(POINTER_CURSOR);
     }
     let closed = close.is_some_and(|close| close.clicked());
@@ -1051,8 +1099,8 @@ fn pill(
 
 /// Page that got written to disk
 struct SavedFile {
+    title: Option<String>,
     encoding: Option<String>,
-    path: String,
     text: String, // For display: same as the URL, except it's not percent-encoded
     url: String,
 }
@@ -1101,12 +1149,14 @@ struct MonolithApp {
     simplify: bool,
     ignore_errors: bool,
     insecure: bool,
-    timeout: u64,                         // In seconds
-    job: Option<Receiver<JobEvent>>,      // Some while pages are being saved
-    cancel: Arc<AtomicBool>,              // Set when the user clicks Stop
-    progress: Arc<JobProgress>,           // Of the pages being saved
-    job_targets: Vec<u64>,                // Tags of what's being saved, or has been, in order
-    outcomes: HashMap<u64, TargetResult>, // Of the targets that are done
+    timeout: u64,                                  // In seconds
+    job: Option<Receiver<JobEvent>>,               // Some while pages are being saved
+    cancel: Arc<AtomicBool>,                       // Set when the user clicks Stop
+    target_cancels: HashMap<u64, Arc<AtomicBool>>, // Per-target cancellation flags
+    cancelled_targets: HashSet<u64>,               // Targets cancelled individually
+    progress: Arc<JobProgress>,                    // Of the pages being saved
+    job_targets: Vec<u64>,                         // Tags of what's being saved, in order
+    outcomes: HashMap<u64, TargetResult>,          // Of the targets that are done
 }
 
 impl Default for MonolithApp {
@@ -1135,6 +1185,8 @@ impl Default for MonolithApp {
             timeout: TIMEOUT_DEFAULT,
             job: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            target_cancels: HashMap::new(),
+            cancelled_targets: HashSet::new(),
             progress: Arc::default(),
             job_targets: vec![],
             outcomes: HashMap::new(),
@@ -1313,14 +1365,14 @@ fn name_of(title: Option<&str>, url: Option<&Url>) -> String {
     }
 }
 
-fn saved_file(path: &str, encoding: Option<String>) -> Option<SavedFile> {
+fn saved_file(path: &str, title: Option<String>, encoding: Option<String>) -> Option<SavedFile> {
     let path = std::path::absolute(path).ok()?;
     let url = Url::from_file_path(&path).ok()?.to_string();
     let display_path = path.display().to_string().replace(MAIN_SEPARATOR, "/");
     let text = format!("file:///{}", display_path.trim_start_matches('/'));
     Some(SavedFile {
+        title,
         encoding,
-        path: path.display().to_string(),
         text,
         url,
     })
@@ -1383,7 +1435,7 @@ fn save_document(
     output_path: &str,
     format: OutputFormat,
     file: SharedFile,
-) -> Result<(String, Option<String>), String> {
+) -> Result<(String, Option<String>, Option<String>), String> {
     // Directories get files named the default way
     let output_path = output_file_pattern(output_path, DEFAULT_OUTPUT_FILE_NAME);
     let url = parse_target(&target).ok();
@@ -1410,7 +1462,10 @@ fn save_document(
     // Where it's ended up, once the file has been created
     let path = file.path.lock().unwrap().clone();
     match (result, path) {
-        (Ok(doc), Some(path)) => Ok((path, doc.encoding)),
+        (Ok(doc), Some(path)) => {
+            let title = doc.title.filter(|title| !title.trim().is_empty());
+            Ok((path, title, doc.encoding))
+        }
         (Ok(_), None) => Err("nothing has been saved".to_string()),
         // The file stays, whatever made it into it may still be of use
         (Err(error), Some(path)) if opened.load(Ordering::Relaxed) => {
@@ -1425,7 +1480,7 @@ fn save_claimed_document(
     mut session: Session,
     target: String,
     path: &str,
-) -> Result<(String, Option<String>), String> {
+) -> Result<(String, Option<String>, Option<String>), String> {
     let opened = Arc::new(AtomicBool::new(false));
     let opened_flag = Arc::clone(&opened);
     let output_path = path.to_string();
@@ -1439,7 +1494,10 @@ fn save_claimed_document(
     }));
 
     match create_monolithic_document(session, target) {
-        Ok(doc) => Ok((path.to_string(), doc.encoding)),
+        Ok(doc) => {
+            let title = doc.title.filter(|title| !title.trim().is_empty());
+            Ok((path.to_string(), title, doc.encoding))
+        }
         // The file stays, whatever made it into it may still be of use
         Err(error) if opened.load(Ordering::Relaxed) => {
             Err(format!("{error} ({path} is incomplete)"))
@@ -1821,8 +1879,9 @@ impl MonolithApp {
             // Browsers would go online, archives are all there is with them
             options.browser = self.browser && archive_paths.is_empty();
         }
+        let concurrency = targets.len().min(DEFAULT_TARGET_CONCURRENCY).max(1);
         options.isolate = self.isolate;
-        options.threads = 30;
+        options.threads = scaled_session_threads(30, concurrency);
         options.unwrap_noscript = self.unwrap_noscript;
         options.simplify = self.simplify;
         options.output_format = self.output_format.to_monolith();
@@ -1836,10 +1895,33 @@ impl MonolithApp {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Arc::clone(&cancel);
+        let target_cancels: HashMap<u64, Arc<AtomicBool>> = targets
+            .iter()
+            .map(|(id, _)| (*id, Arc::new(AtomicBool::new(false))))
+            .collect();
+        self.target_cancels = target_cancels.clone();
+        self.cancelled_targets.clear();
         let progress = Arc::new(JobProgress::new(targets.len()));
         self.progress = Arc::clone(&progress);
 
         thread::spawn(move || {
+            let tx = Mutex::new(tx);
+            let send_event = |event: JobEvent| {
+                let _ = tx.lock().unwrap().send(event);
+            };
+            let is_target_cancelled = |id: u64| -> bool {
+                cancel.load(Ordering::Relaxed)
+                    || target_cancels
+                        .get(&id)
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            };
+            let cancel_flag_for = |id: u64| -> Arc<AtomicBool> {
+                target_cancels
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::clone(&cancel))
+            };
+
             // Set up cache (attempt to create temporary file)
             let temp_cache_file: Option<NamedTempFile> =
                 Builder::new().prefix("monolith-").tempfile().ok();
@@ -1871,9 +1953,11 @@ impl MonolithApp {
                 None => read_archives(raw_archives).map_err(|error| error.to_string()),
             };
 
-            let new_session = |archives: &[Arc<Vec<u8>>]| -> Result<Session, MonolithError> {
+            let new_session = |archives: &[Arc<Vec<u8>>],
+                               target_cancel: Arc<AtomicBool>|
+             -> Result<Session, MonolithError> {
                 let mut session = Session::new(Some(cache.clone()), None, options.clone())?;
-                session.set_cancel(Arc::clone(&cancel));
+                session.set_cancel(target_cancel);
                 if !archives.is_empty() {
                     session.use_archives(archives);
                 }
@@ -1885,83 +1969,187 @@ impl MonolithApp {
                 match archives {
                     Err(error) => {
                         for (id, _) in targets {
-                            let _ = tx.send(JobEvent::Saved(id, Err(error.clone())));
+                            if !is_target_cancelled(id) {
+                                send_event(JobEvent::Saved(id, Err(error.clone())));
+                            }
                         }
                         ctx.request_repaint();
                     }
-                    Ok(archives) if is_warc || targets.len() == 1 => {
-                        // One file for everything: WARC holds every page with shared record
-                        // deduplication; single targets go straight to their file
-                        let archive = SharedFile::default();
-                        let records = Records::default();
-                        for (index, (id, target)) in targets.into_iter().enumerate() {
-                            if cancel.load(Ordering::Relaxed) {
-                                break;
-                            }
+                    Ok(archives) if targets.len() == 1 => {
+                        let (id, target) = targets.into_iter().next().unwrap();
+                        if !is_target_cancelled(id) {
                             let prefetch = Arc::new(PrefetchProgress::default());
-                            *progress.prefetch.lock().unwrap() = Arc::clone(&prefetch);
-                            progress.target.store(index + 1, Ordering::Relaxed);
-                            progress.current_id.store(id, Ordering::Relaxed);
+                            progress.set_prefetch(id, Arc::clone(&prefetch));
                             ctx.request_repaint();
 
-                            let result = new_session(&archives)
+                            let records = Records::default();
+                            let result = new_session(&archives, cancel_flag_for(id))
                                 .map_err(|error| error.to_string())
                                 .and_then(|mut session| {
                                     session.prefetch_progress = Some(prefetch);
-                                    let file = match is_warc {
-                                        true => {
-                                            session.share_records(&records);
-                                            archive.clone()
-                                        }
-                                        false => SharedFile::default(),
-                                    };
-                                    save_document(session, target, &output_path, format, file).map(
-                                        |(path, detected)| {
+                                    if is_warc {
+                                        session.share_records(&records);
+                                    }
+                                    save_document(
+                                        session,
+                                        target,
+                                        &output_path,
+                                        format,
+                                        SharedFile::default(),
+                                    )
+                                    .map(
+                                        |(path, title, detected)| {
                                             let detected_encoding =
                                                 detected.as_deref().map(encoding_name);
                                             let encoding = chosen_encoding
                                                 .map(str::to_string)
                                                 .or(detected_encoding);
-                                            (path, encoding)
+                                            (path, title, encoding)
                                         },
                                     )
                                 });
-                            if cancel.load(Ordering::Relaxed) && result.is_err() {
-                                break;
+                            progress.clear_prefetch(id);
+                            if !(is_target_cancelled(id) && result.is_err()) {
+                                send_event(JobEvent::Saved(id, result));
+                                progress.completed.fetch_add(1, Ordering::Relaxed);
                             }
-                            let _ = tx.send(JobEvent::Saved(id, result));
                             ctx.request_repaint();
                         }
+                    }
+                    Ok(archives) if is_warc => {
+                        // One WARC archive for everything: targets fetch and build complete
+                        // records in parallel (one per hostname), then append atomically
+                        let archive = SharedFile::default();
+                        let records = Records::default();
+                        let destination =
+                            output_file_pattern(&output_path, DEFAULT_OUTPUT_FILE_NAME);
+                        let scheduled: Vec<(Option<String>, (u64, String))> = targets
+                            .into_iter()
+                            .map(|(id, target)| (target_host_key(&target), (id, target)))
+                            .collect();
+                        run_parallel_by_host(scheduled, concurrency, |_, (id, target)| {
+                            if is_target_cancelled(id) {
+                                return;
+                            }
+                            let prefetch = Arc::new(PrefetchProgress::default());
+                            progress.set_prefetch(id, Arc::clone(&prefetch));
+                            ctx.request_repaint();
+
+                            let buffer = MemoryBuffer::default();
+                            let writer = buffer.clone();
+                            let captured_title: Arc<Mutex<Option<String>>> =
+                                Arc::new(Mutex::new(None));
+                            let title_slot = Arc::clone(&captured_title);
+                            let url = parse_target(&target).ok();
+                            let result = new_session(&archives, cancel_flag_for(id))
+                                .map_err(|error| error.to_string())
+                                .and_then(|mut session| {
+                                    session.prefetch_progress = Some(prefetch);
+                                    session.share_records(&records);
+                                    session.set_destination(Box::new(move |title| {
+                                        *title_slot.lock().unwrap() = title.map(str::to_string);
+                                        Ok(Box::new(writer.clone()) as Box<dyn Write + Send>)
+                                    }));
+                                    create_monolithic_document(session, target)
+                                        .map_err(|error| error.to_string())
+                                });
+                            progress.clear_prefetch(id);
+                            if is_target_cancelled(id) {
+                                return;
+                            }
+                            let outcome: TargetResult = match result {
+                                Ok(doc) => {
+                                    let bytes = std::mem::take(&mut *buffer.0.lock().unwrap());
+                                    let dest_title = captured_title.lock().unwrap().take();
+                                    let mut guard = archive.writer.lock().unwrap();
+                                    let write_res: Result<String, String> = (|| {
+                                        if guard.is_none() {
+                                            let name = name_of(dest_title.as_deref(), url.as_ref());
+                                            let formatted = format_output_path(
+                                                &destination,
+                                                &name,
+                                                url.as_ref(),
+                                                format.to_monolith(),
+                                            );
+                                            let (file, path) = create_output_file(&formatted)
+                                                .map_err(|error| error.to_string())?;
+                                            *archive.path.lock().unwrap() = Some(path);
+                                            *guard = Some(Box::new(BufWriter::new(file)));
+                                        }
+                                        if let Some(out) = guard.as_mut() {
+                                            out.write_all(&bytes)
+                                                .and_then(|_| out.flush())
+                                                .map_err(|error| error.to_string())?;
+                                        }
+                                        archive
+                                            .path
+                                            .lock()
+                                            .unwrap()
+                                            .clone()
+                                            .ok_or_else(|| "nothing has been saved".to_string())
+                                    })(
+                                    );
+                                    write_res.map(|path| {
+                                        let title =
+                                            doc.title.filter(|title| !title.trim().is_empty());
+                                        let detected_encoding =
+                                            doc.encoding.as_deref().map(encoding_name);
+                                        let encoding = chosen_encoding
+                                            .map(str::to_string)
+                                            .or(detected_encoding);
+                                        (path, title, encoding)
+                                    })
+                                }
+                                Err(error) => Err(error),
+                            };
+                            send_event(JobEvent::Saved(id, outcome));
+                            progress.completed.fetch_add(1, Ordering::Relaxed);
+                            ctx.request_repaint();
+                        });
                         // Everything that's been written gets to be in the file
                         drop(archive);
                     }
                     Ok(archives) => {
-                        // Files get claimed before anything gets saved, so documents know what
-                        // files they link to are called and can rewrite links between them
+                        // Pass 1: probe all targets in parallel (one per hostname), then claim
+                        // output files sequentially so documents can rewrite links between them
                         let destination =
                             output_file_pattern(&output_path, DEFAULT_OUTPUT_FILE_NAME);
-                        let mut claims: Vec<Claim> = vec![];
-                        for (index, (id, target)) in targets.into_iter().enumerate() {
-                            if cancel.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            *progress.prefetch.lock().unwrap() =
-                                Arc::new(PrefetchProgress::default());
-                            progress.target.store(index + 1, Ordering::Relaxed);
-                            progress.current_id.store(id, Ordering::Relaxed);
-                            ctx.request_repaint();
-
-                            let probed = match new_session(&archives)
-                                .and_then(|session| probe_target(session, &target))
-                            {
-                                Ok(probed) => probed,
-                                Err(_) if cancel.load(Ordering::Relaxed) => break,
-                                Err(error) => {
-                                    let _ = tx.send(JobEvent::Saved(id, Err(error.to_string())));
-                                    ctx.request_repaint();
-                                    continue;
+                        let probe_items: Vec<(Option<String>, (u64, String))> = targets
+                            .into_iter()
+                            .map(|(id, target)| (target_host_key(&target), (id, target)))
+                            .collect();
+                        let probed_results =
+                            run_parallel_by_host(probe_items, concurrency, |_, (id, target)| {
+                                if is_target_cancelled(id) {
+                                    return None;
                                 }
-                            };
+                                progress.set_prefetch(id, Arc::new(PrefetchProgress::default()));
+                                ctx.request_repaint();
+
+                                let probed = new_session(&archives, cancel_flag_for(id))
+                                    .and_then(|session| probe_target(session, &target));
+                                progress.clear_prefetch(id);
+
+                                match probed {
+                                    Ok(probed) if !is_target_cancelled(id) => {
+                                        Some((id, target, probed))
+                                    }
+                                    Ok(_) => None,
+                                    Err(_) if is_target_cancelled(id) => None,
+                                    Err(error) => {
+                                        send_event(JobEvent::Saved(id, Err(error.to_string())));
+                                        progress.completed.fetch_add(1, Ordering::Relaxed);
+                                        ctx.request_repaint();
+                                        None
+                                    }
+                                }
+                            });
+
+                        let mut claims: Vec<Claim> = vec![];
+                        for (id, target, probed) in probed_results.into_iter().flatten() {
+                            if is_target_cancelled(id) {
+                                continue;
+                            }
                             let given_url = parse_target(&target).ok();
                             let original_url = given_url.clone().filter(|url| *url != probed.url);
                             let identity = probed.credentials.cache_key(&probed.url);
@@ -1987,7 +2175,6 @@ impl MonolithApp {
                             match create_output_file(&formatted) {
                                 Ok((_, path)) => claims.push(Claim {
                                     tags: vec![id],
-                                    position: index + 1,
                                     url: probed.url,
                                     original_urls: original_url.into_iter().collect(),
                                     credentials: probed.credentials,
@@ -1995,7 +2182,8 @@ impl MonolithApp {
                                     path,
                                 }),
                                 Err(error) => {
-                                    let _ = tx.send(JobEvent::Saved(id, Err(error.to_string())));
+                                    send_event(JobEvent::Saved(id, Err(error.to_string())));
+                                    progress.completed.fetch_add(1, Ordering::Relaxed);
                                     ctx.request_repaint();
                                 }
                             }
@@ -2007,6 +2195,7 @@ impl MonolithApp {
                                 let _ = fs::remove_file(&claim.path);
                             }
                         } else {
+                            // Pass 2: save all claimed documents in parallel (one per hostname)
                             let files: Vec<(Url, PathBuf)> = claims
                                 .iter()
                                 .flat_map(|claim| {
@@ -2015,22 +2204,37 @@ impl MonolithApp {
                                         .map(|url| (url.clone(), PathBuf::from(&claim.path)))
                                 })
                                 .collect();
-                            for (claim_index, claim) in claims.iter().enumerate() {
-                                if cancel.load(Ordering::Relaxed) {
-                                    for unused in &claims[claim_index..] {
-                                        let _ = fs::remove_file(&unused.path);
-                                    }
-                                    break;
+                            let save_items: Vec<(Option<String>, &Claim)> = claims
+                                .iter()
+                                .map(|claim| {
+                                    let host = matches!(claim.url.scheme(), "http" | "https")
+                                        .then(|| claim.url.host_str())
+                                        .flatten()
+                                        .map(|host| host.to_ascii_lowercase());
+                                    (host, claim)
+                                })
+                                .collect();
+                            run_parallel_by_host(save_items, concurrency, |_, claim| {
+                                if claim.tags.iter().all(|&id| is_target_cancelled(id)) {
+                                    let _ = fs::remove_file(&claim.path);
+                                    return;
                                 }
                                 let prefetch = Arc::new(PrefetchProgress::default());
-                                *progress.prefetch.lock().unwrap() = Arc::clone(&prefetch);
-                                progress.target.store(claim.position, Ordering::Relaxed);
-                                if let Some(&id) = claim.tags.first() {
-                                    progress.current_id.store(id, Ordering::Relaxed);
+                                for &id in &claim.tags {
+                                    if !is_target_cancelled(id) {
+                                        progress.set_prefetch(id, Arc::clone(&prefetch));
+                                    }
                                 }
                                 ctx.request_repaint();
 
-                                let result = new_session(&archives)
+                                let claim_cancel = claim
+                                    .tags
+                                    .iter()
+                                    .copied()
+                                    .find(|&id| !is_target_cancelled(id))
+                                    .map(&cancel_flag_for)
+                                    .unwrap_or_else(|| Arc::clone(&cancel));
+                                let result = new_session(&archives, claim_cancel)
                                     .map_err(|error| error.to_string())
                                     .and_then(|mut session| {
                                         session.add_credentials(&claim.credentials);
@@ -2046,27 +2250,32 @@ impl MonolithApp {
                                             &claim.path,
                                         )
                                         .map(
-                                            |(path, detected)| {
+                                            |(path, title, detected)| {
                                                 let detected_encoding =
                                                     detected.as_deref().map(encoding_name);
                                                 let encoding = chosen_encoding
                                                     .map(str::to_string)
                                                     .or(detected_encoding);
-                                                (path, encoding)
+                                                (path, title, encoding)
                                             },
                                         )
                                     });
-                                if cancel.load(Ordering::Relaxed) && result.is_err() {
-                                    for unused in &claims[claim_index + 1..] {
-                                        let _ = fs::remove_file(&unused.path);
-                                    }
-                                    break;
+                                for &id in &claim.tags {
+                                    progress.clear_prefetch(id);
+                                }
+                                if result.is_err()
+                                    && claim.tags.iter().all(|&id| is_target_cancelled(id))
+                                {
+                                    return;
                                 }
                                 for &id in &claim.tags {
-                                    let _ = tx.send(JobEvent::Saved(id, result.clone()));
+                                    if !is_target_cancelled(id) {
+                                        send_event(JobEvent::Saved(id, result.clone()));
+                                        progress.completed.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                                 ctx.request_repaint();
-                            }
+                            });
                         }
                     }
                 }
@@ -2087,8 +2296,27 @@ impl MonolithApp {
 
     fn stop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
+        for flag in self.target_cancels.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
         #[cfg(feature = "browser")]
         thread::spawn(browser::cancel_running);
+    }
+
+    fn cancel_target(&mut self, id: u64) {
+        if let Some(flag) = self.target_cancels.get(&id)
+            && !flag.swap(true, Ordering::SeqCst)
+        {
+            self.cancelled_targets.insert(id);
+            self.progress.clear_prefetch(id);
+            let _ = self.progress.active_targets.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |count| count.checked_sub(1),
+            );
+            #[cfg(feature = "browser")]
+            thread::spawn(browser::cancel_cancelled);
+        }
     }
 
     fn poll_job(&mut self) {
@@ -2098,7 +2326,9 @@ impl MonolithApp {
             };
             match received {
                 Ok(JobEvent::Saved(id, result)) => {
-                    self.outcomes.insert(id, result);
+                    if !self.cancelled_targets.contains(&id) {
+                        self.outcomes.insert(id, result);
+                    }
                 }
                 Err(TryRecvError::Empty) => return, // Still working
                 // It's done, everything it had to say has been said
@@ -2112,6 +2342,9 @@ impl MonolithApp {
         }
 
         for id in &self.job_targets {
+            if self.cancelled_targets.contains(id) {
+                continue;
+            }
             self.outcomes
                 .entry(*id)
                 .or_insert_with(|| Err("worker thread stopped unexpectedly".to_string()));
@@ -2150,26 +2383,42 @@ impl MonolithApp {
     fn clear_results(&mut self) {
         self.job_targets.clear();
         self.outcomes.clear();
+        self.target_cancels.clear();
+        self.cancelled_targets.clear();
     }
 
     /// How tags of targets look: what's being saved, what's been saved, and what couldn't be
     fn target_looks(&self) -> HashMap<u64, TagLook> {
-        let current_id = self.progress.current_id.load(Ordering::Relaxed);
-        let (done, total) = self.progress.prefetch().counts();
+        let prefetches = self
+            .progress
+            .prefetches
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut looks = HashMap::new();
         for id in &self.job_targets {
+            if self.cancelled_targets.contains(id) {
+                looks.insert(*id, TagLook::Plain);
+                continue;
+            }
             let look = match self.outcomes.get(id) {
-                Some(Ok((path, encoding))) => match saved_file(path, encoding.clone()) {
-                    Some(file) => TagLook::Saved(Rc::new(file)),
-                    None => TagLook::Plain,
-                },
+                Some(Ok((path, title, encoding))) => {
+                    match saved_file(path, title.clone(), encoding.clone()) {
+                        Some(file) => TagLook::Saved(Rc::new(file)),
+                        None => TagLook::Plain,
+                    }
+                }
                 Some(Err(error)) => TagLook::Failed(error.clone()),
                 None if self.job.is_none() => TagLook::Plain,
-                None if *id == current_id && total > 0 => {
-                    TagLook::Saving(done as f32 / total as f32)
-                }
-                None if *id == current_id => TagLook::Saving(0.0),
-                None => TagLook::Waiting,
+                None => match prefetches.get(id) {
+                    Some(prefetch) => {
+                        let (done, total) = prefetch.counts();
+                        match total > 0 {
+                            true => TagLook::Saving(done as f32 / total as f32),
+                            false => TagLook::Saving(0.0),
+                        }
+                    }
+                    None => TagLook::Waiting,
+                },
             };
             looks.insert(*id, look);
         }
@@ -2322,8 +2571,7 @@ impl MonolithApp {
         ui: &mut egui::Ui,
         field: Field,
         label_width: f32,
-        locked: bool,
-        drop_hovered: bool,
+        (locked, dialog_open, drop_hovered): (bool, bool, bool),
     ) -> TagFieldOutput {
         let (label, hint, lines) = match field {
             Field::Targets => (TARGET_LABEL, TARGET_HINT, TARGET_LINES),
@@ -2353,14 +2601,16 @@ impl MonolithApp {
         let output = self.field_mut(field).show(
             &mut ui.new_child(egui::UiBuilder::new().max_rect(field_area)),
             (label, hint, lines),
-            locked,
-            drop_hovered,
+            (locked, dialog_open, drop_hovered),
             &looks,
         );
         ui.advance_cursor_after_rect(area);
 
         if let Some(tag) = output.browse {
             self.browse_tags(ui.ctx(), field, tag);
+        }
+        if let Some(id) = output.cancelled {
+            self.cancel_target(id);
         }
         if output.changed {
             self.clear_results();
@@ -2498,12 +2748,14 @@ impl MonolithApp {
 
             let size = [ui.available_width(), START_BUTTON_HEIGHT];
             let stopping = busy && self.cancel.load(Ordering::Relaxed);
-            let target = self.progress.target.load(Ordering::Relaxed);
-            let label = match (busy, stopping, self.progress.targets) {
+            let active_targets = self.progress.active_targets.load(Ordering::Relaxed);
+            let completed = self.progress.completed.load(Ordering::Relaxed);
+            let current = (completed + 1).min(active_targets);
+            let label = match (busy, stopping, active_targets) {
                 (false, _, _) => "Save".to_string(),
                 (true, true, _) => "Stopping...".to_string(),
                 (true, false, 0 | 1) => "Stop (saving...)".to_string(),
-                (true, false, targets) => format!("Stop (saving {target} of {targets}...)"),
+                (true, false, targets) => format!("Stop (saving {current} of {targets}...)"),
             };
             let enabled = match busy {
                 true => !stopping,
@@ -2548,8 +2800,9 @@ impl eframe::App for MonolithApp {
         self.poll_job();
         self.poll_dialog();
         let busy = self.job.is_some();
+        let dialog_open = self.dialog.is_some();
         // Nothing gets changed while a file dialog is open, what's picked in it goes in afterwards
-        let is_locked = busy || self.dialog.is_some();
+        let is_locked = busy || dialog_open;
         if busy {
             // Worker threads only wake the UI up once they're done
             ui.ctx().request_repaint_after(PROGRESS_REFRESH_INTERVAL);
@@ -2584,16 +2837,14 @@ impl eframe::App for MonolithApp {
                     ui,
                     Field::Targets,
                     widths.0,
-                    is_locked,
-                    drop_target == Some(Field::Targets),
+                    (is_locked, dialog_open, drop_target == Some(Field::Targets)),
                 );
                 ui.add_space(ROW_SPACING);
                 let archives = self.tag_row(
                     ui,
                     Field::Archives,
                     widths.0,
-                    is_locked,
-                    drop_target == Some(Field::Archives),
+                    (is_locked, dialog_open, drop_target == Some(Field::Archives)),
                 );
                 let target_submitted = targets.submitted || archives.submitted;
 

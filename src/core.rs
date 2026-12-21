@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -6,7 +7,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::path::{MAIN_SEPARATOR, Path};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 use chrono::{SecondsFormat, Utc};
 use encoding_rs::{Encoding, UTF_8};
@@ -1797,4 +1799,140 @@ pub fn print_info_message(text: &str) {
     let mut handle = stderr.lock();
 
     if handle.write_all(format!("{}\n", text).as_bytes()).is_ok() {}
+}
+
+/// Default maximum number of targets processed concurrently across distinct hostnames.
+pub const DEFAULT_TARGET_CONCURRENCY: usize = 4;
+
+/// Normalized hostname key used to serialize targets hitting the same host (returns `None` for
+/// local files, data URLs, or unparseable targets so they are not serialized against each other).
+pub fn target_host_key(target: &str) -> Option<String> {
+    let url = parse_target(target).ok()?;
+    if matches!(url.scheme(), "http" | "https") {
+        url.host_str().map(|host| host.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Scales per-session asset prefetch threads so concurrent targets stay within the overall
+/// thread budget without spawning `targets * threads` OS threads.
+pub fn scaled_session_threads(base_threads: usize, concurrent_targets: usize) -> usize {
+    if base_threads == 0 || concurrent_targets <= 1 {
+        return base_threads;
+    }
+    (base_threads / concurrent_targets).max(4).min(base_threads)
+}
+
+/// Runs `work` over `items` in parallel, capping global concurrency at `max_concurrency` while
+/// ensuring at most one item with the same `Some(host)` runs at a time.
+///
+/// Results are returned in the exact same order as `items`.
+pub fn run_parallel_by_host<T, R, F>(
+    items: Vec<(Option<String>, T)>,
+    max_concurrency: usize,
+    work: F,
+) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+    F: Fn(usize, T) -> R + Sync,
+{
+    struct SchedulerState<T> {
+        pending: Vec<(usize, Option<String>, T)>,
+        active_hosts: HashSet<String>,
+    }
+
+    struct HostGuard<'a, T> {
+        shared: &'a (Mutex<SchedulerState<T>>, Condvar),
+        host: Option<String>,
+    }
+
+    impl<T> Drop for HostGuard<'_, T> {
+        fn drop(&mut self) {
+            let (lock, condvar) = self.shared;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(host) = self.host.as_deref() {
+                state.active_hosts.remove(host);
+            }
+            condvar.notify_all();
+        }
+    }
+
+    let count = items.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    if count == 1 || max_concurrency <= 1 {
+        return items
+            .into_iter()
+            .enumerate()
+            .map(|(index, (_, item))| work(index, item))
+            .collect();
+    }
+
+    let pending: Vec<(usize, Option<String>, T)> = items
+        .into_iter()
+        .enumerate()
+        .map(|(index, (host, item))| (index, host, item))
+        .collect();
+    let shared = (
+        Mutex::new(SchedulerState {
+            pending,
+            active_hosts: HashSet::new(),
+        }),
+        Condvar::new(),
+    );
+    let results: Vec<Mutex<Option<R>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    let workers = count.min(max_concurrency);
+
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let shared = &shared;
+            let results = &results;
+            let work = &work;
+            scope.spawn(move || {
+                let (lock, condvar) = shared;
+                loop {
+                    let (index, host, item) = {
+                        let mut state =
+                            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        loop {
+                            let runnable = state.pending.iter().position(|(_, host, _)| {
+                                host.as_deref()
+                                    .is_none_or(|host| !state.active_hosts.contains(host))
+                            });
+                            if let Some(position) = runnable {
+                                let (index, host, item) = state.pending.remove(position);
+                                if let Some(host_key) = &host {
+                                    state.active_hosts.insert(host_key.clone());
+                                }
+                                break (index, host, item);
+                            }
+                            if state.pending.is_empty() {
+                                return;
+                            }
+                            state = condvar
+                                .wait(state)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                    };
+                    let _guard = HostGuard { shared, host };
+                    let outcome = work(index, item);
+                    *results[index]
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+                }
+            });
+        }
+    });
+
+    results
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .expect("every scheduled item produces a result")
+        })
+        .collect()
 }
