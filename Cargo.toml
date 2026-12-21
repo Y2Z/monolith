@@ -41,6 +41,7 @@ cssparser = "=0.38.0" # Used for dealing with CSS
 dataurl = "=0.3.1" # Used for creating and parsing data URLs, and detecting media types
 directories = { version = "=6.0.0", optional = true } # Used for GUI
 eframe = { version = "=0.38.0", default-features = false, features = [
+    "clipboard",
     "default_fonts",
     "glow",
     "wayland",
