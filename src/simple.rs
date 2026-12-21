@@ -19,6 +19,8 @@ const SIBLING_MIN_SCORE: f64 = 10.0;
 const SIBLING_SCORE_RATIO: f64 = 0.2;
 const SIBLING_MIN_PARAGRAPH_LENGTH: usize = 80;
 const SIBLING_MAX_LINK_DENSITY: f64 = 0.25;
+/// Pages whose overall link density reaches this are listings/feeds, not prose articles
+const PROSE_MAX_LINK_DENSITY: f64 = 0.45;
 /// Short blocks made up mostly of links are lists of related articles and such
 const CLUTTER_MAX_LENGTH: usize = 500;
 const CLUTTER_MIN_LINK_DENSITY: f64 = 0.5;
@@ -40,7 +42,7 @@ const REMOVED_ROLES: [&str; 8] = [
     "navigation",
 ];
 /// Words in class names and IDs that suggest the element isn't a part of the article
-const UNLIKELY_WORDS: [&str; 33] = [
+const UNLIKELY_WORDS: [&str; 37] = [
     "ad",
     "advert",
     "advertisement",
@@ -50,6 +52,8 @@ const UNLIKELY_WORDS: [&str; 33] = [
     "comment",
     "cookie",
     "disqus",
+    "downvote",
+    "downvoter",
     "footer",
     "header",
     "masthead",
@@ -73,12 +77,16 @@ const UNLIKELY_WORDS: [&str; 33] = [
     "subscription",
     "tag",
     "toolbar",
+    "upvote",
+    "upvoter",
     "widget",
 ];
 /// Words in class names and IDs that suggest the element is (a part of) the article
 const LIKELY_WORDS: [&str; 10] = [
     "article", "blog", "body", "content", "entry", "main", "markdown", "post", "prose", "story",
 ];
+/// Words in class names and IDs of site-branding headings that aren't the page's real title
+const BRANDING_WORDS: [&str; 3] = ["brand", "logo", "masthead"];
 /// Characters that give away utility classes, like the ones of Tailwind, e.g. "md:p-4", "w-1/2",
 /// or "[--top:var(--header-h)]": those describe looks, and say nothing about what the element is
 const UTILITY_CLASS_CHARS: [char; 8] = ['!', '(', '.', '/', ':', '=', '@', '['];
@@ -99,9 +107,42 @@ const BLOCK_ELEMENTS: [&str; 12] = [
     "h1",
     "h2",
 ];
+/// Elements that cannot validly appear directly inside BODY without their enclosing container
+const STRUCTURAL_CHILDREN: [&str; 12] = [
+    "caption", "col", "colgroup", "dd", "dt", "li", "tbody", "td", "tfoot", "th", "thead", "tr",
+];
 const MEDIA_ELEMENTS: [&str; 6] = ["audio", "img", "picture", "pre", "svg", "video"];
 /// Elements that are of no use once they end up with nothing in them
-const REMOVED_IF_EMPTY: [&str; 9] = ["div", "h1", "h2", "h3", "li", "ol", "p", "section", "ul"];
+const REMOVED_IF_EMPTY: [&str; 28] = [
+    "a",
+    "b",
+    "blockquote",
+    "center",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "figcaption",
+    "figure",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "i",
+    "li",
+    "main",
+    "ol",
+    "p",
+    "section",
+    "small",
+    "span",
+    "strong",
+    "ul",
+];
 const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
 const CLUTTER_CANDIDATES: [&str; 5] = ["div", "ol", "section", "table", "ul"];
 /// What's left of widgets that were supposed to get brought to life by JavaScript
@@ -145,18 +186,32 @@ const MIN_MEASURED_COLUMNS: usize = 60;
 
 const STYLES: &str = "\
 :root { color-scheme: light dark; }
-body { font: 1.125rem/1.6 system-ui, sans-serif; margin: 2rem auto; max-width: 40rem; padding: 0 1rem 10rem; }
+body { font: 1.0625rem/1.65 system-ui, -apple-system, sans-serif; margin: 2rem auto; max-width: 44rem; padding: 0 1.25rem 8rem; }
 h1, h2, h3, h4 { line-height: 1.25; }
+li h2, li h3, li h4 { font-size: 1.05em; margin: 0 0 0.15rem; }
+hr { border: 0; border-top: 1px solid color-mix(in srgb, currentcolor 20%, transparent); margin: 1.5rem 0; }
+a { text-underline-offset: 0.15em; }
+ol, ul { padding-left: 1.5rem; }
+li + li { margin-top: 0.65rem; }
+details ul li + li, details ol li + li { margin-top: 0.2rem; }
+details { margin: 0.25rem 0; }
+summary { cursor: pointer; }
 img, video { height: auto; max-width: 100%; }
 video, figure img { display: block; width: 100%; }
 figure { margin: 1rem 0; }
-pre { overflow-x: auto; }
+pre { background: color-mix(in srgb, currentcolor 6%, transparent); border-radius: 0.35rem; overflow-x: auto; padding: 0.85rem 1rem; }
 pre, code { font-size: 0.9em; }
-blockquote { border-left: 0.25rem solid currentcolor; margin-left: 0; opacity: 0.8; padding-left: 1rem; }
-table { border-collapse: collapse; display: block; overflow-x: auto; }
-td, th { border: 1px solid currentcolor; padding: 0.25rem 0.5rem; }
+blockquote { border-left: 0.25rem solid color-mix(in srgb, currentcolor 30%, transparent); margin-left: 0; opacity: 0.85; padding-left: 1rem; }
+table { border-collapse: collapse; margin: 1rem 0; }
+table:has(th) { display: block; overflow-x: auto; }
+table:has(th) th, table:has(th) td { border: 1px solid color-mix(in srgb, currentcolor 20%, transparent); padding: 0.35rem 0.6rem; text-align: left; vertical-align: top; }
+table:has(th) th { background: color-mix(in srgb, currentcolor 6%, transparent); }
+table:not(:has(th)) { width: 100%; }
+table:not(:has(th)) td { padding: 0.15rem 0.5rem 0.15rem 0; vertical-align: top; }
+table:not(:has(th)) td:empty { padding: 0; }
+table:not(:has(th)) tr:has(+ tr:empty) td { padding-bottom: 0.9rem; }
 @media print {
-  pre { font-size: min(0.9em, calc(min(100vw - 2rem, 40rem) / (var(--columns, 1) * 0.62))); overflow: visible; }
+  pre { font-size: min(0.9em, calc(min(100vw - 2.5rem, 44rem) / (var(--columns, 1) * 0.62))); overflow: visible; }
   pre code { font-size: inherit; }
   details::details-content { content-visibility: visible; display: block; height: auto; }
 }
@@ -190,7 +245,12 @@ pub fn simplify_document(dom: &RcDom, add_styles: bool) -> bool {
         retain_node_attrs(root, &KEPT_ATTRIBUTES);
     }
     retain_node_attrs(body, &KEPT_ATTRIBUTES);
-    tidy_children(body);
+
+    // Link-density clutter removal only applies to prose articles; on link-heavy listings,
+    // directories, and news aggregators, link blocks are the primary content
+    let is_prose =
+        text_length(body) >= MIN_ARTICLE_LENGTH && link_density(body) < PROSE_MAX_LINK_DENSITY;
+    tidy_children(dom, body, is_prose);
     let has_text: bool = text_length(body) >= MIN_ARTICLE_LENGTH;
 
     let mut has_new_title = false;
@@ -204,7 +264,12 @@ pub fn simplify_document(dom: &RcDom, add_styles: bool) -> bool {
         set_children(body, children);
         has_new_title = true;
     }
-    add_below_title(dom, body, [subtitle, byline], has_new_title);
+    let details = if is_prose {
+        [subtitle, byline]
+    } else {
+        [None, None]
+    };
+    add_below_title(dom, body, details, has_new_title);
 
     if add_styles {
         measure_code(body);
@@ -230,6 +295,10 @@ fn has_descendant(node: &Handle, names: &[&str]) -> bool {
         .borrow()
         .iter()
         .any(|child| is_element(child, names) || has_descendant(child, names))
+}
+
+fn has_media(node: &Handle) -> bool {
+    is_element(node, &MEDIA_ELEMENTS) || has_descendant(node, &MEDIA_ELEMENTS)
 }
 
 fn collect_text(node: &Handle, text: &mut String) {
@@ -309,6 +378,26 @@ fn first_h1(node: &Handle) -> Option<Handle> {
     })
 }
 
+/// First H1 that belongs to the page content rather than site chrome or a logo
+fn first_content_h1(node: &Handle) -> Option<Handle> {
+    node.children.borrow().iter().find_map(|child| {
+        if get_node_name(child).is_none()
+            || is_hidden(child)
+            || is_element(child, &["aside", "footer", "header", "nav"])
+        {
+            return None;
+        }
+        if is_element(child, &["h1"]) {
+            let words = name_words(child);
+            if !has_any_word(&words, &BRANDING_WORDS) && !inner_text(child).is_empty() {
+                return Some(child.clone());
+            }
+            return None;
+        }
+        first_content_h1(child)
+    })
+}
+
 fn without_site_name(title: &str, site_name: &str) -> String {
     let mut title = title.to_string();
     for separator in TITLE_SEPARATORS {
@@ -323,42 +412,63 @@ fn without_site_name(title: &str, site_name: &str) -> String {
 }
 
 fn page_title(head: &Handle, body: &Handle) -> Option<String> {
-    // Unlike TITLE elements, these don't tend to have the name of the website in them
-    if let Some(heading) = first_h1(body) {
+    // Unlike TITLE elements, content H1s don't tend to have the name of the website in them
+    if let Some(heading) = first_content_h1(body) {
         let title = inner_text(&heading);
-        return (!title.is_empty()).then_some(title);
+        if !title.is_empty() {
+            return Some(title);
+        }
     }
 
-    let children = head.children.borrow();
-    let title = inner_text(children.iter().find(|n| is_element(n, &["title"]))?);
-    let site_name: Option<String> = children
-        .iter()
-        .find(|node| get_node_attr(node, "property").as_deref() == Some("og:site_name"))
-        .and_then(|node| get_node_attr(node, "content"));
-
-    let title = match site_name {
-        Some(site_name) => without_site_name(&title, &site_name),
-        None => title,
+    let head_title = {
+        let children = head.children.borrow();
+        children
+            .iter()
+            .find(|n| is_element(n, &["title"]))
+            .map(inner_text)
+            .map(|title| {
+                let site_name: Option<String> = children
+                    .iter()
+                    .find(|node| get_node_attr(node, "property").as_deref() == Some("og:site_name"))
+                    .and_then(|node| get_node_attr(node, "content"));
+                match site_name {
+                    Some(site_name) => without_site_name(&title, &site_name),
+                    None => title,
+                }
+            })
+            .filter(|title| !title.is_empty())
     };
-    (!title.is_empty()).then_some(title)
+    if head_title.is_some() {
+        return head_title;
+    }
+
+    first_h1(body)
+        .map(|heading| inner_text(&heading))
+        .filter(|title| !title.is_empty())
 }
 
-/// First element whose class names or ID contain any of the given words, and that has fitting text
-fn find_text_by_words(node: &Handle, words: &[&str], max_length: usize) -> Option<String> {
-    node.children.borrow().iter().find_map(|child| {
-        get_node_name(child)?;
-        let names = name_words(child);
-        let text = inner_text(child);
-        if has_any_word(&names, words)
-            && !has_any_word(&names, &["comment"])
-            && !text.is_empty()
-            && text.chars().count() <= max_length
-        {
-            Some(text)
-        } else {
-            find_text_by_words(child, words, max_length)
+/// Top-level elements whose class names or ID contain any of the given words, with fitting text
+fn collect_byline_candidates(node: &Handle, in_item: bool, out: &mut Vec<(String, bool)>) {
+    for child in node.children.borrow().iter() {
+        if get_node_name(child).is_none() || is_hidden(child) {
+            continue;
         }
-    })
+        let child_in_item = in_item || is_element(child, &["li", "tr"]);
+        let names = name_words(child);
+        if has_any_word(&names, &BYLINE_WORDS) && !has_any_word(&names, &["comment"]) {
+            let text = inner_text(child);
+            if !text.is_empty()
+                && text.chars().count() <= MAX_BYLINE_LENGTH
+                && !has_descendant(child, &["details"])
+                && !text.contains(" | ")
+            {
+                out.push((text, child_in_item));
+            }
+            // Don't double-count nested author spans inside a single byline container
+            continue;
+        }
+        collect_byline_candidates(child, child_in_item, out);
+    }
 }
 
 /// Has to come right after the title, there's no telling what it is otherwise
@@ -378,7 +488,20 @@ fn find_subtitle(body: &Handle) -> Option<String> {
 
 /// What's on the page goes first, META tags tend to have the name of the company in them
 fn find_byline(head: &Handle, body: &Handle) -> Option<String> {
-    find_text_by_words(body, &BYLINE_WORDS, MAX_BYLINE_LENGTH)
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    collect_byline_candidates(body, false, &mut candidates);
+
+    // Feeds and link aggregators repeat a byline on every item; none of them is the page author
+    let dom_byline = if candidates.len() <= 2 {
+        candidates
+            .into_iter()
+            .find(|(_, in_item)| !in_item)
+            .map(|(text, _)| text)
+    } else {
+        None
+    };
+
+    dom_byline
         .or_else(|| {
             head.children
                 .borrow()
@@ -390,9 +513,12 @@ fn find_byline(head: &Handle, body: &Handle) -> Option<String> {
                 .and_then(|node| get_node_attr(node, "content"))
                 .filter(|author| !author.trim().is_empty())
         })
-        .map(|byline| match byline.to_lowercase().starts_with("by ") {
-            true => byline,
-            false => format!("By {byline}"),
+        .map(|byline| {
+            let lower = byline.to_lowercase();
+            match lower.starts_with("by ") || lower.starts_with("via ") {
+                true => byline,
+                false => format!("By {byline}"),
+            }
         })
 }
 
@@ -455,10 +581,27 @@ fn is_distraction(node: &Handle) -> bool {
         return true;
     }
 
+    // Never drop individual table cells by class name: it shifts colspan alignment in other rows
+    if is_element(node, &["article", "body", "main", "td", "th"]) {
+        return false;
+    }
+
     let words = name_words(node);
-    !is_element(node, &["article", "body", "main"])
-        && has_any_word(&words, &UNLIKELY_WORDS)
-        && !has_any_word(&words, &LIKELY_WORDS)
+    if !has_any_word(&words, &UNLIKELY_WORDS) || has_any_word(&words, &LIKELY_WORDS) {
+        return false;
+    }
+
+    // Inline SPANs labelled "comments" are links like "15 comments", not comment sections
+    if is_element(node, &["span"]) {
+        let non_comment = words.iter().any(|word| {
+            let singular = word.strip_suffix('s').unwrap_or(word);
+            singular != "comment"
+                && (UNLIKELY_WORDS.contains(&word.as_str()) || UNLIKELY_WORDS.contains(&singular))
+        });
+        return non_comment;
+    }
+
+    true
 }
 
 fn remove_distractions(node: &Handle) {
@@ -595,24 +738,64 @@ fn place_streamed_contents(body: &Handle) {
     }
 }
 
-/// Pages that have a single ARTICLE holding most of the text have done all the work for us
-fn marked_up_article(body: &Handle) -> Option<Handle> {
-    let mut articles: Vec<Handle> = Vec::new();
-    collect_elements(body, "article", &mut articles);
+/// Pages that have a single ARTICLE or MAIN holding most of the text have done the work for us
+fn marked_up_container(body: &Handle, tag: &str) -> Option<Handle> {
+    let mut containers: Vec<Handle> = Vec::new();
+    collect_elements(body, tag, &mut containers);
 
-    match articles.as_slice() {
-        [article]
-            if text_length(article) >= MIN_ARTICLE_LENGTH
-                && text_length(article) * 2 >= text_length(body) =>
+    match containers.as_slice() {
+        [container]
+            if text_length(container) >= MIN_ARTICLE_LENGTH
+                && text_length(container) * 2 >= text_length(body) =>
         {
-            Some(article.clone())
+            Some(container.clone())
         }
         _ => None,
     }
 }
 
+/// Walks upward from `node` to the nearest ancestor matching any tag in `targets` (before `body`).
+fn enclosing_element(node: &Handle, body: &Handle, targets: &[&str]) -> Option<Handle> {
+    let mut current = node.clone();
+    while !Rc::ptr_eq(&current, body) {
+        if is_element(&current, targets) {
+            return Some(current);
+        }
+        current = get_parent_node(&current);
+    }
+    None
+}
+
+/// If `node` sits inside a single item of a multi-item list (like one story in a feed), returns
+/// the enclosing list so we don't discard all the other items.
+fn enclosing_multi_item_list(node: &Handle, body: &Handle) -> Option<Handle> {
+    let mut current = node.clone();
+    for _ in 0..=3 {
+        if Rc::ptr_eq(&current, body) {
+            return None;
+        }
+        if is_element(&current, &["li"]) {
+            let list = get_parent_node(&current);
+            if !Rc::ptr_eq(&list, body) && is_element(&list, &["ol", "ul"]) {
+                let item_count = list
+                    .children
+                    .borrow()
+                    .iter()
+                    .filter(|child| is_element(child, &["li"]) && text_length(child) > 0)
+                    .count();
+                if item_count >= 3 && text_length(node) * 3 < text_length(&list) {
+                    return Some(list);
+                }
+            }
+            return None;
+        }
+        current = get_parent_node(&current);
+    }
+    None
+}
+
 fn find_article(body: &Handle) -> Option<Vec<Handle>> {
-    if let Some(article) = marked_up_article(body) {
+    if let Some(article) = marked_up_container(body, "article") {
         detach(&article);
         return Some(vec![article]);
     }
@@ -627,13 +810,23 @@ fn find_article(body: &Handle) -> Option<Vec<Handle>> {
         final_scores.insert(*key, final_score(node, *score));
     }
 
-    let (mut best, mut best_score) = scores
+    let fallback_main = || {
+        marked_up_container(body, "main").map(|main| {
+            detach(&main);
+            vec![main]
+        })
+    };
+
+    let Some((mut best, mut best_score)) = scores
         .iter()
         .map(|(key, (node, _))| (node.clone(), final_scores[key]))
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+    else {
+        return fallback_main();
+    };
 
     if Rc::ptr_eq(&best, body) || text_length(&best) < MIN_ARTICLE_LENGTH {
-        return None;
+        return fallback_main();
     }
 
     // Articles can get split into multiple containers, which have to be taken as a whole
@@ -651,6 +844,54 @@ fn find_article(body: &Handle) -> Option<Vec<Handle>> {
         }
     }
 
+    // Don't isolate a single card out of a repeating list/feed
+    if let Some(list) = enclosing_multi_item_list(&best, body) {
+        best = list;
+        best_score = final_scores
+            .get(&Rc::as_ptr(&best))
+            .copied()
+            .unwrap_or(best_score);
+    }
+
+    // Never place interior table/list elements directly inside BODY
+    if is_element(&best, &["td", "th"]) {
+        // A single cell holding the article (classic layout table): lift its contents directly
+        return Some(best.children.take());
+    }
+    if is_element(&best, &["tbody", "thead", "tfoot", "tr"])
+        && let Some(table) = enclosing_element(&best, body, &["table"])
+    {
+        best = table;
+        best_score = final_scores
+            .get(&Rc::as_ptr(&best))
+            .copied()
+            .unwrap_or(best_score);
+    }
+    if is_element(&best, &["dt", "dd"])
+        && let Some(dl) = enclosing_element(&best, body, &["dl"])
+    {
+        best = dl;
+        best_score = final_scores
+            .get(&Rc::as_ptr(&best))
+            .copied()
+            .unwrap_or(best_score);
+    }
+    if is_element(&best, &["li"]) {
+        let parent = get_parent_node(&best);
+        let threshold = SIBLING_MIN_SCORE.max(best_score * SIBLING_SCORE_RATIO);
+        let has_scored_sibling = parent.children.borrow().iter().any(|sibling| {
+            !Rc::ptr_eq(sibling, &best)
+                && final_scores
+                    .get(&Rc::as_ptr(sibling))
+                    .is_some_and(|score| *score >= threshold)
+        });
+        if has_scored_sibling && is_element(&parent, &["ol", "ul"]) && !Rc::ptr_eq(&parent, body) {
+            best = parent;
+        } else {
+            return Some(best.children.take());
+        }
+    }
+
     // Parts of the article may be sitting right next to it
     let threshold = SIBLING_MIN_SCORE.max(best_score * SIBLING_SCORE_RATIO);
     let parent = get_parent_node(&best);
@@ -660,12 +901,13 @@ fn find_article(body: &Handle) -> Option<Vec<Handle>> {
         .iter()
         .filter(|sibling| {
             Rc::ptr_eq(sibling, &best)
-                || final_scores
-                    .get(&Rc::as_ptr(sibling))
-                    .is_some_and(|score| *score >= threshold)
-                || (is_element(sibling, &["blockquote", "figure", "p", "pre"])
-                    && text_length(sibling) >= SIBLING_MIN_PARAGRAPH_LENGTH
-                    && link_density(sibling) < SIBLING_MAX_LINK_DENSITY)
+                || (!is_element(sibling, &STRUCTURAL_CHILDREN)
+                    && (final_scores
+                        .get(&Rc::as_ptr(sibling))
+                        .is_some_and(|score| *score >= threshold)
+                        || (is_element(sibling, &["blockquote", "figure", "p", "pre"])
+                            && text_length(sibling) >= SIBLING_MIN_PARAGRAPH_LENGTH
+                            && link_density(sibling) < SIBLING_MAX_LINK_DENSITY)))
         })
         .cloned()
         .collect();
@@ -708,17 +950,25 @@ fn is_heading_with_links(node: &Handle) -> bool {
     heading_length > 0 && link_length > 0 && text_length(node) <= heading_length + link_length
 }
 
-fn is_clutter(node: &Handle) -> bool {
-    let has_media = is_element(node, &MEDIA_ELEMENTS) || has_descendant(node, &MEDIA_ELEMENTS);
+fn is_clutter(node: &Handle, strip_link_clutter: bool) -> bool {
+    let media = has_media(node);
 
-    (is_element(node, &REMOVED_IF_EMPTY) && !has_media && text_length(node) == 0)
+    if (is_element(node, &REMOVED_IF_EMPTY) && !media && text_length(node) == 0)
         || (is_element(node, &["audio", "video"]) && has_no_source(node))
         || (is_element(node, &["div", "h2", "h3", "h4", "p", "span"])
-            && !has_media
+            && !media
             && is_placeholder(node))
-        || (is_element(node, &CLUTTER_CANDIDATES)
-            && !is_just_a_heading(node)
-            && is_heading_with_links(node))
+    {
+        return true;
+    }
+
+    if !strip_link_clutter {
+        return false;
+    }
+
+    (is_element(node, &CLUTTER_CANDIDATES)
+        && !is_just_a_heading(node)
+        && is_heading_with_links(node))
         // Images don't save these: blocks of links to other articles tend to come with thumbnails
         || (is_element(node, &CLUTTER_CANDIDATES)
             && !has_descendant(node, &["pre"])
@@ -727,8 +977,129 @@ fn is_clutter(node: &Handle) -> bool {
             && link_density(node) > CLUTTER_MIN_LINK_DENSITY)
 }
 
+/// Whether `table` has real data-table markers (headers or a caption) of its own.
+fn has_table_headers(node: &Handle) -> bool {
+    node.children.borrow().iter().any(|child| {
+        if is_element(child, &["caption", "th", "thead"]) {
+            return true;
+        }
+        if is_element(child, &["table"]) {
+            return false;
+        }
+        has_table_headers(child)
+    })
+}
+
+/// Collects direct TR rows belonging to `table` (not descending into nested tables).
+fn collect_table_rows(node: &Handle, rows: &mut Vec<Handle>) {
+    for child in node.children.borrow().iter() {
+        if is_element(child, &["tr"]) {
+            rows.push(child.clone());
+        } else if is_element(child, &["tbody", "tfoot", "thead"]) {
+            collect_table_rows(child, rows);
+        }
+    }
+}
+
+/// Whether a table is purely a 1-column layout wrapper (no headers/caption, and no row has more
+/// than one non-empty cell).
+fn is_single_column_layout_table(table: &Handle) -> bool {
+    if has_table_headers(table) {
+        return false;
+    }
+    let mut rows: Vec<Handle> = Vec::new();
+    collect_table_rows(table, &mut rows);
+    let mut non_empty_rows = 0;
+    for row in &rows {
+        let non_empty_cells = row
+            .children
+            .borrow()
+            .iter()
+            .filter(|cell| {
+                is_element(cell, &["td", "th"]) && (text_length(cell) > 0 || has_media(cell))
+            })
+            .count();
+        if non_empty_cells > 1 {
+            return false;
+        }
+        if non_empty_cells == 1 {
+            non_empty_rows += 1;
+        }
+    }
+    non_empty_rows > 0
+}
+
+fn unwrap_single_column_table(dom: &RcDom, table: &Handle) -> Vec<Handle> {
+    let mut rows: Vec<Handle> = Vec::new();
+    collect_table_rows(table, &mut rows);
+    let mut non_empty_cells: Vec<Handle> = Vec::new();
+    for row in &rows {
+        for cell in row.children.borrow().iter() {
+            if is_element(cell, &["td", "th"]) && (text_length(cell) > 0 || has_media(cell)) {
+                non_empty_cells.push(cell.clone());
+            }
+        }
+    }
+
+    let multiple = non_empty_cells.len() > 1;
+    let mut lifted: Vec<Handle> = Vec::new();
+    for cell in non_empty_cells {
+        let cell_children = cell.children.take();
+        let has_block = cell_children
+            .iter()
+            .any(|child| is_element(child, &BLOCK_ELEMENTS) || is_element(child, &HEADINGS));
+        if multiple && !has_block {
+            let wrapper = create_html_element(dom, "div");
+            set_children(&wrapper, cell_children);
+            lifted.push(wrapper);
+        } else {
+            lifted.extend(cell_children);
+        }
+    }
+    lifted
+}
+
+/// Drops empty rows from data tables, and collapses leading/trailing/consecutive spacer rows in
+/// layout tables to at most one empty TR between content rows.
+fn clean_table_rows(node: &Handle, is_data_table: bool) {
+    let mut kept: Vec<Handle> = Vec::new();
+    let mut prev_empty = true;
+
+    for child in node.children.take() {
+        if is_element(&child, &["tbody", "tfoot", "thead"]) {
+            clean_table_rows(&child, is_data_table);
+            if !child.children.borrow().is_empty() {
+                kept.push(child);
+            }
+        } else if is_element(&child, &["tr"]) {
+            let empty = text_length(&child) == 0 && !has_media(&child);
+            if empty {
+                if !is_data_table && !prev_empty {
+                    child.children.borrow_mut().clear();
+                    kept.push(child);
+                    prev_empty = true;
+                }
+            } else {
+                kept.push(child);
+                prev_empty = false;
+            }
+        } else {
+            kept.push(child);
+        }
+    }
+
+    while kept
+        .last()
+        .is_some_and(|row| is_element(row, &["tr"]) && text_length(row) == 0 && !has_media(row))
+    {
+        kept.pop();
+    }
+
+    set_children(node, kept);
+}
+
 /// Cleans up what's left of the document, innermost elements go first
-fn tidy_children(parent: &Handle) {
+fn tidy_children(dom: &RcDom, parent: &Handle, strip_link_clutter: bool) {
     let mut children: Vec<Handle> = Vec::new();
 
     for child in parent.children.take() {
@@ -737,15 +1108,30 @@ fn tidy_children(parent: &Handle) {
         }
         if get_node_name(&child).is_some() {
             retain_node_attrs(&child, &KEPT_ATTRIBUTES);
-            tidy_children(&child);
-            if is_clutter(&child) {
+            tidy_children(dom, &child, strip_link_clutter);
+
+            if is_element(&child, &["center"]) {
+                children.extend(child.children.take());
+                continue;
+            }
+            if is_element(&child, &["table"]) {
+                if is_single_column_layout_table(&child) {
+                    children.extend(unwrap_single_column_table(dom, &child));
+                    continue;
+                }
+                clean_table_rows(&child, has_table_headers(&child));
+                if !has_media(&child) && text_length(&child) == 0 {
+                    continue;
+                }
+            }
+            if is_clutter(&child, strip_link_clutter) {
                 continue;
             }
         }
         children.push(child);
     }
 
-    *parent.children.borrow_mut() = children;
+    set_children(parent, children);
 }
 
 /// Printing can't scroll: this is what lets styles shrink code just enough to fit on paper

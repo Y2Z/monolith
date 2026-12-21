@@ -656,11 +656,14 @@ fn create_monolithic_document_from_bytes(
     }
 
     let had_favicon: bool = has_favicon(&dom.document);
-    if session.options.simplify
-        && !simplify_document(&dom, !session.options.remove_styles)
-        && !session.options.silent
-    {
-        print_error_message("found no article to simplify, the page may rely on JavaScript");
+    if session.options.simplify {
+        if !simplify_document(&dom, !session.options.remove_styles) && !session.options.silent {
+            print_error_message("found no article to simplify, the page may rely on JavaScript");
+        }
+        // Simplified documents replace the page's scripts and styles with Monolith's own, so
+        // the original site's CSP must not wipe the reader stylesheet or --columns attributes
+        session.content_security = Policies::default();
+        session.names_elements = false;
     }
     strip_elements(
         &dom.document,
