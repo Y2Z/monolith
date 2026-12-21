@@ -639,6 +639,9 @@ impl WarcStream {
 pub fn create_warc_document(session: &Session) -> Vec<u8> {
     let mut stream = WarcStream::new(session.options.output_format == MonolithOutputFormat::WARCGZ);
 
+    for exchange in session.pending_exchanges() {
+        stream.add(exchange);
+    }
     if let Some(cache) = session.cache() {
         for index in 0..cache.exchange_count() {
             if let Some(exchange) = cache.exchange(index) {

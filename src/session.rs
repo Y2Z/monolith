@@ -199,6 +199,9 @@ pub struct Session {
     size_tracker: SizeTracker,
     /// Title to name the result by, instead of what the document says
     pub(crate) title: Option<String>,
+    /// Exchanges recorded before the result has somewhere to go (kept per session so parallel
+    /// sessions sharing a cache never overwrite or drop each other's records)
+    pending_exchanges: Vec<Exchange>,
     /// Records exchanges as they come, once the result has somewhere to go
     warc: Option<WarcStream>,
 }
@@ -320,6 +323,7 @@ impl Session {
             received_policies: HashMap::new(),
             size_tracker: SizeTracker::default(),
             title: None,
+            pending_exchanges: vec![],
             warc: None,
         })
     }
@@ -757,23 +761,14 @@ impl Session {
         if self.is_recording() {
             let mut warc =
                 WarcStream::new(self.options.output_format == MonolithOutputFormat::WARCGZ);
-            let count = self
-                .cache
-                .as_ref()
-                .map_or(0, |cache| cache.exchange_count());
-            for index in 0..count {
-                if let Some(exchange) = self.cache.as_ref().and_then(|cache| cache.exchange(index))
-                {
-                    warc.add(&exchange);
-                }
+            let pending = std::mem::take(&mut self.pending_exchanges);
+            for exchange in pending {
+                warc.add(&exchange);
                 let data = warc.take();
                 self.write_output(&data);
             }
             let data = warc.take();
             self.write_output(&data);
-            if let Some(cache) = self.cache.as_mut() {
-                cache.clear_exchanges();
-            }
             self.flush_output();
             self.warc = Some(warc);
         }
@@ -846,10 +841,12 @@ impl Session {
             // Records are whole, and big enough to not be written any other way
             self.flush_output();
         } else {
-            self.cache
-                .get_or_insert_with(|| Cache::new(0, None))
-                .add_exchange(exchange);
+            self.pending_exchanges.push(exchange);
         }
+    }
+
+    pub(crate) fn pending_exchanges(&self) -> &[Exchange] {
+        &self.pending_exchanges
     }
 
     /// Records something that has been obtained without asking a server for it.

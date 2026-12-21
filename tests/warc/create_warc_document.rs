@@ -212,6 +212,69 @@ mod passing {
 
         assert!(warc.contains("\r\nHTTP/1.1 200 \r\n"));
     }
+
+    #[test]
+    fn parallel_sessions_sharing_cache_do_not_drop_exchanges() {
+        use std::thread;
+
+        use monolith::cache::Cache;
+        use monolith::core::{
+            MonolithOptions, MonolithOutputFormat, create_monolithic_document_from_data,
+        };
+        use monolith::session::{Records, Session};
+
+        let cache = Cache::new(0, None);
+        let records = Records::default();
+        let options = MonolithOptions {
+            output_format: MonolithOutputFormat::WARC,
+            silent: true,
+            ..Default::default()
+        };
+
+        let outputs: Vec<String> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let cache = cache.clone();
+                    let records = records.clone();
+                    let options = options.clone();
+                    scope.spawn(move || {
+                        let mut session = Session::new(Some(cache), None, options).unwrap();
+                        session.share_records(&records);
+                        let html = format!("<title>Page {i}</title><p>Body {i}</p>");
+                        let target = format!("file:///page-{i}.html");
+                        let saved = create_monolithic_document_from_data(
+                            session,
+                            html.into_bytes(),
+                            None,
+                            Some(target),
+                        )
+                        .unwrap();
+                        String::from_utf8(saved.data).unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+
+        for (i, warc) in outputs.iter().enumerate() {
+            assert_eq!(warc.matches("WARC-Type: warcinfo\r\n").count(), 1);
+            assert!(
+                warc.contains(&format!("<title>Page {i}</title>")),
+                "missing Page {i} in its own WARC part"
+            );
+            for other in 0..8 {
+                if other != i {
+                    assert!(
+                        !warc.contains(&format!("<title>Page {other}</title>")),
+                        "Page {other} leaked into Page {i}'s WARC part"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
