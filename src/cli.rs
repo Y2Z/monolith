@@ -455,7 +455,7 @@ pub(crate) fn run() {
         Some(destination) => destination,
         None => DEFAULT_OUTPUT.to_string(),
     };
-    let concurrency = targets.len().min(DEFAULT_TARGET_CONCURRENCY).max(1);
+    let concurrency = targets.len().clamp(1, DEFAULT_TARGET_CONCURRENCY);
     options.threads = scaled_session_threads(options.threads, concurrency);
     let stdin_data: Option<Vec<u8>> = (stdin_count > 0).then(read_stdin);
     let new_session = || -> Result<Session, monolith::core::MonolithError> {
