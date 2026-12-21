@@ -4,7 +4,7 @@ use std::io::{BufWriter, Write};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process::{self, Command};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
@@ -85,13 +85,13 @@ const INPUT_MARGIN: egui::Margin = egui::Margin::symmetric(6, 2);
 const MIN_FIELD_WIDTH: f32 = 120.0;
 const MUTED_GRAY: u8 = 0x8A; // Row labels and checkboxes that are turned off
 const POINTER_CURSOR: egui::CursorIcon = egui::CursorIcon::PointingHand;
-const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(33);
 const ROW_HEIGHT: f32 = 24.0;
 const ROW_SPACING: f32 = 7.0; // Vertical gap between the rows of the window
 const SAVE_TO_BUTTON: &str = "Browse";
 const SAVE_TO_LABEL: &str = "Save to:";
-const SPINNER_GAP: f32 = 8.0; // Distance between the spinner and the label of the Save button
-const SPINNER_SIZE: f32 = 16.0;
+const MARQUEE_SPEED: f32 = 28.0; // Pixels per second for active pill stripes
+const MARQUEE_STRIPE_WIDTH: f32 = 12.0;
 const START_BUTTON_HEIGHT: f32 = 44.0;
 const TARGET_BUTTON: &str = "Open file";
 const TARGET_LABEL: &str = "Target(s):";
@@ -157,23 +157,11 @@ enum JobEvent {
 /// How far a parallel background job has gotten
 #[derive(Default)]
 struct JobProgress {
-    /// Number of targets that have finished (saved or failed)
-    completed: AtomicUsize,
-    /// Number of non-cancelled targets remaining in the job
-    active_targets: AtomicUsize,
     /// Live prefetch progress per active target tag ID
     prefetches: Mutex<HashMap<u64, Arc<PrefetchProgress>>>,
 }
 
 impl JobProgress {
-    fn new(targets: usize) -> Self {
-        Self {
-            completed: AtomicUsize::new(0),
-            active_targets: AtomicUsize::new(targets),
-            prefetches: Mutex::new(HashMap::new()),
-        }
-    }
-
     fn set_prefetch(&self, id: u64, prefetch: Arc<PrefetchProgress>) {
         self.prefetches
             .lock()
@@ -979,12 +967,35 @@ fn pill(
 
     match look {
         TagLook::Waiting | TagLook::Saving(_) => {
-            // A progress bar: filled with white as far as it's gotten, text turns black there
+            // Active pills show an animated horizontal barber-pole marquee and fill white as
+            // assets finish; queued pills stay still with muted text
             let done = match look {
                 TagLook::Saving(done) => *done,
                 _ => 0.0,
             };
             painter.rect_filled(rect, CORNER_RADIUS, egui::Color32::from_gray(INPUT_GRAY));
+            if matches!(look, TagLook::Saving(_)) {
+                let time = ui.ctx().input(|input| input.time);
+                let period = 2.0 * MARQUEE_STRIPE_WIDTH;
+                let offset = ((time * f64::from(MARQUEE_SPEED)) % f64::from(period)) as f32;
+                let track = rect.shrink(1.5);
+                let slant = track.height() * 0.6;
+                let stripe_painter = ui.painter_at(track);
+                let mut x = track.left() - period - slant + offset;
+                while x < track.right() + slant {
+                    stripe_painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(x + slant, track.top()),
+                            egui::pos2(x + MARQUEE_STRIPE_WIDTH + slant, track.top()),
+                            egui::pos2(x + MARQUEE_STRIPE_WIDTH, track.bottom()),
+                            egui::pos2(x, track.bottom()),
+                        ],
+                        egui::Color32::from_gray(PILL_FILL_GRAY),
+                        egui::Stroke::NONE,
+                    ));
+                    x += period;
+                }
+            }
             painter.rect_stroke(
                 rect,
                 CORNER_RADIUS,
@@ -1034,12 +1045,12 @@ fn pill(
                 false => PILL_FILL_GRAY,
             };
             painter.rect_filled(rect, CORNER_RADIUS, egui::Color32::from_gray(fill));
-            let stroke_color = match look {
+            let accent = match look {
                 TagLook::Saved(_) => Some(SAVED_GREEN),
                 TagLook::Failed(_) => Some(ERROR_RED),
                 _ => None,
             };
-            if let Some(color) = stroke_color {
+            if let Some(color) = accent {
                 painter.rect_stroke(
                     rect,
                     CORNER_RADIUS,
@@ -1047,15 +1058,16 @@ fn pill(
                     egui::StrokeKind::Inside,
                 );
             }
-            let galley = painter.layout_no_wrap(shown.clone(), font, egui::Color32::WHITE);
+            let text_color = accent.unwrap_or(egui::Color32::WHITE);
+            let galley = painter.layout_no_wrap(shown.clone(), font, text_color);
             let text_rect = egui::Align2::LEFT_CENTER.anchor_size(text_pos, galley.size());
-            painter.galley(text_rect.min, galley, egui::Color32::WHITE);
+            painter.galley(text_rect.min, galley, text_color);
             // Saved files are links
             if matches!(look, TagLook::Saved(_)) && is_hovered && is_clickable {
                 painter.hline(
                     text_rect.x_range(),
                     text_rect.bottom(),
-                    egui::Stroke::new(1.0, egui::Color32::WHITE),
+                    egui::Stroke::new(1.0, text_color),
                 );
             }
             if let Some(close) = &close {
@@ -1702,27 +1714,6 @@ fn dropdown_item_visuals(visuals: &mut egui::Visuals) {
     }
 }
 
-/// Spinner to the left of the label of a button; drawn on top, the label stays centered
-fn save_spinner(ui: &mut egui::Ui, button_rect: egui::Rect, label: &str, color: egui::Color32) {
-    let label_width = ui
-        .painter()
-        .layout_no_wrap(
-            label.to_string(),
-            egui::TextStyle::Button.resolve(ui.style()),
-            color,
-        )
-        .size()
-        .x;
-    let center = egui::pos2(
-        button_rect.center().x - label_width / 2.0 - SPINNER_GAP - SPINNER_SIZE / 2.0,
-        button_rect.center().y,
-    );
-    ui.place(
-        egui::Rect::from_center_size(center, egui::Vec2::splat(SPINNER_SIZE)),
-        egui::Spinner::new().size(SPINNER_SIZE).color(color),
-    );
-}
-
 /// Understands plain seconds, as well as things like "90s", "2m" or "1m 30s"
 fn parse_timeout(text: &str) -> Option<f64> {
     let text = text.trim().to_lowercase();
@@ -1901,7 +1892,7 @@ impl MonolithApp {
             .collect();
         self.target_cancels = target_cancels.clone();
         self.cancelled_targets.clear();
-        let progress = Arc::new(JobProgress::new(targets.len()));
+        let progress = Arc::new(JobProgress::default());
         self.progress = Arc::clone(&progress);
 
         thread::spawn(move || {
@@ -2011,7 +2002,6 @@ impl MonolithApp {
                             progress.clear_prefetch(id);
                             if !(is_target_cancelled(id) && result.is_err()) {
                                 send_event(JobEvent::Saved(id, result));
-                                progress.completed.fetch_add(1, Ordering::Relaxed);
                             }
                             ctx.request_repaint();
                         }
@@ -2103,7 +2093,6 @@ impl MonolithApp {
                                 Err(error) => Err(error),
                             };
                             send_event(JobEvent::Saved(id, outcome));
-                            progress.completed.fetch_add(1, Ordering::Relaxed);
                             ctx.request_repaint();
                         });
                         // Everything that's been written gets to be in the file
@@ -2138,7 +2127,6 @@ impl MonolithApp {
                                     Err(_) if is_target_cancelled(id) => None,
                                     Err(error) => {
                                         send_event(JobEvent::Saved(id, Err(error.to_string())));
-                                        progress.completed.fetch_add(1, Ordering::Relaxed);
                                         ctx.request_repaint();
                                         None
                                     }
@@ -2183,7 +2171,6 @@ impl MonolithApp {
                                 }),
                                 Err(error) => {
                                     send_event(JobEvent::Saved(id, Err(error.to_string())));
-                                    progress.completed.fetch_add(1, Ordering::Relaxed);
                                     ctx.request_repaint();
                                 }
                             }
@@ -2271,7 +2258,6 @@ impl MonolithApp {
                                 for &id in &claim.tags {
                                     if !is_target_cancelled(id) {
                                         send_event(JobEvent::Saved(id, result.clone()));
-                                        progress.completed.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
                                 ctx.request_repaint();
@@ -2309,11 +2295,6 @@ impl MonolithApp {
         {
             self.cancelled_targets.insert(id);
             self.progress.clear_prefetch(id);
-            let _ = self.progress.active_targets.fetch_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |count| count.checked_sub(1),
-            );
             #[cfg(feature = "browser")]
             thread::spawn(browser::cancel_cancelled);
         }
@@ -2748,31 +2729,18 @@ impl MonolithApp {
 
             let size = [ui.available_width(), START_BUTTON_HEIGHT];
             let stopping = busy && self.cancel.load(Ordering::Relaxed);
-            let active_targets = self.progress.active_targets.load(Ordering::Relaxed);
-            let completed = self.progress.completed.load(Ordering::Relaxed);
-            let current = (completed + 1).min(active_targets);
-            let label = match (busy, stopping, active_targets) {
-                (false, _, _) => "Save".to_string(),
-                (true, true, _) => "Stopping...".to_string(),
-                (true, false, 0 | 1) => "Stop (saving...)".to_string(),
-                (true, false, targets) => format!("Stop (saving {current} of {targets}...)"),
+            let label = match (busy, stopping) {
+                (false, _) => "Save",
+                (true, true) => "Stopping...",
+                (true, false) => "Stop",
             };
             let enabled = match busy {
                 true => !stopping,
                 false => self.can_start(),
             };
-            let button = egui::Button::new(&label);
             let clicked = ui
                 .add_enabled_ui(enabled, |ui| {
-                    let response = ui.add_sized(size, button);
-                    if busy {
-                        let spinner_color = match stopping {
-                            true => egui::Color32::WHITE,
-                            false => egui::Color32::BLACK,
-                        };
-                        save_spinner(ui, response.rect, &label, spinner_color);
-                    }
-                    response.clicked()
+                    ui.add_sized(size, egui::Button::new(label)).clicked()
                 })
                 .inner;
             if clicked {
