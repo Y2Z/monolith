@@ -1807,6 +1807,9 @@ pub const DEFAULT_TARGET_CONCURRENCY: usize = 4;
 /// Normalized hostname key used to serialize targets hitting the same host (returns `None` for
 /// local files, data URLs, or unparseable targets so they are not serialized against each other).
 pub fn target_host_key(target: &str) -> Option<String> {
+    if target == "-" {
+        return None;
+    }
     let url = parse_target(target).ok()?;
     if matches!(url.scheme(), "http" | "https") {
         url.host_str().map(|host| host.to_ascii_lowercase())

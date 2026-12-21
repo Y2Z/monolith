@@ -514,19 +514,19 @@ pub(crate) fn run() {
         }
     } else if output_format.is_warc() {
         // One archive for everything: targets fetch and serialize records in parallel (one per
-        // hostname), then append their finished records atomically so WARC records never interleave
-        let output = SharedOutput::default();
+        // hostname), then write in original target order so the archive is named after the first
+        // document that makes it in and records never interleave
         let records = Records::default();
         let scheduled: Vec<(Option<String>, &String)> = targets
             .iter()
             .map(|target| (target_host_key(target), target))
             .collect();
-        let failed = run_parallel_by_host(scheduled, concurrency, |_, target| {
+        let built = run_parallel_by_host(scheduled, concurrency, |_, target| {
             let mut session = match new_session() {
                 Ok(session) => session,
                 Err(error) => {
                     report(target, &error);
-                    return true;
+                    return None;
                 }
             };
             session.share_records(&records);
@@ -541,17 +541,25 @@ pub(crate) fn run() {
 
             if let Err(error) = save(session, target) {
                 report(target, &error);
-                return true;
+                return None;
             }
 
             let bytes = std::mem::take(&mut *buffer.0.lock().unwrap());
-            if bytes.is_empty() {
-                return false;
-            }
             let title = captured_title.lock().unwrap().take();
-            let url = (target != "-").then(|| parse_target(target).ok()).flatten();
-            let mut guard = output.0.lock().unwrap();
-            if guard.is_none() {
+            Some((bytes, title))
+        });
+
+        let mut writer: Option<Box<dyn Write + Send>> = None;
+        for (target, item) in targets.iter().zip(built) {
+            let Some((bytes, title)) = item else {
+                exit_code = 1;
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            if writer.is_none() {
+                let url = (target != "-").then(|| parse_target(target).ok()).flatten();
                 let opened: Result<Box<dyn Write + Send>, IoError> = match is_stdout(&destination) {
                     true => Ok(Box::new(BufWriter::new(io::stdout())) as Box<dyn Write + Send>),
                     false => {
@@ -562,23 +570,20 @@ pub(crate) fn run() {
                     }
                 };
                 match opened {
-                    Ok(writer) => *guard = Some(writer),
+                    Ok(opened) => writer = Some(opened),
                     Err(error) => {
                         report(target, &error);
-                        return true;
+                        exit_code = 1;
+                        continue;
                     }
                 }
             }
-            if let Some(writer) = guard.as_mut()
-                && let Err(error) = writer.write_all(&bytes).and_then(|_| writer.flush())
+            if let Some(out) = writer.as_mut()
+                && let Err(error) = out.write_all(&bytes).and_then(|_| out.flush())
             {
                 report(target, &error);
-                return true;
+                exit_code = 1;
             }
-            false
-        });
-        if failed.contains(&true) {
-            exit_code = 1;
         }
     } else if is_stdout(&destination) {
         exit(
