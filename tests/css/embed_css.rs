@@ -197,6 +197,29 @@ mod passing {
     }
 
     #[test]
+    fn style_exclude_image_set_strings() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            remove_images: true,
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const STYLE: &str = "background-image: image-set(\"bg.png\" 1x, 'bg-2x.png' 2x); \
+            background: -webkit-image-set(\"bg.png\" 1x, url(bg-2x.png) 2x) no-repeat";
+
+        assert_eq!(
+            embed_css(&mut session, &document_url, STYLE),
+            format!(
+                "background-image: image-set(\"{empty_image}\" 1x, \"{empty_image}\" 2x); \
+                background: -webkit-image-set(\"{empty_image}\" 1x, url(\"{empty_image}\") 2x) no-repeat",
+                empty_image = EMPTY_IMAGE_DATA_URL
+            )
+        );
+    }
+
+    #[test]
     fn style_exclude_single_quoted_images() {
         let document_url: Url = Url::parse("data:,").unwrap();
         let options = MonolithOptions {

@@ -335,6 +335,12 @@ pub fn format_quoted_string(string: &str) -> String {
     res
 }
 
+/// image-set() takes URLs as plain strings too, e.g. image-set("a.png" 1x, "b.png" 2x)
+fn is_image_set_function(func_name: &str) -> bool {
+    func_name.eq_ignore_ascii_case("image-set")
+        || func_name.eq_ignore_ascii_case("-webkit-image-set")
+}
+
 pub fn is_image_url_prop(prop_name: &str) -> bool {
     CSS_PROPS_WITH_IMAGE_URLS
         .iter()
@@ -555,7 +561,8 @@ pub fn process_css(
                     }
 
                     result.push_str(&import_stylesheet(session, document_url, value));
-                } else if func_name == "url" {
+                } else if func_name == "url" || is_image_set_function(func_name) {
+                    // Strings in image-set() are URLs, same as the ones in url()
                     // Skip empty url()'s
                     if value.is_empty() {
                         continue;
