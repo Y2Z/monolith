@@ -9,4 +9,5 @@ mod numbered_path;
 mod options;
 mod output_file_pattern;
 mod output_format;
+mod parallel;
 mod probe_target;

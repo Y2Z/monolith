@@ -24,11 +24,11 @@ pub use crate::browser::ColorScheme;
 pub use crate::cache::{Cache, CacheError, Exchange};
 pub use crate::cookies::{Cookie, CookieFileContentsParseError, parse_cookie_file_contents};
 pub use crate::core::{
-    FailedAsset, HtmlInjection, HtmlInsertPosition, MonolithError, MonolithOptions,
-    MonolithOutputFormat, ProbedTarget, SavedDocument, create_monolithic_document,
+    DEFAULT_TARGET_CONCURRENCY, FailedAsset, HtmlInjection, HtmlInsertPosition, MonolithError,
+    MonolithOptions, MonolithOutputFormat, ProbedTarget, SavedDocument, create_monolithic_document,
     create_monolithic_document_from_capture, create_monolithic_document_from_data,
     create_output_file, format_output_path, output_file_pattern, parse_target, probe_target,
-    untitled_name,
+    run_parallel_by_host, scaled_session_threads, target_host_key, untitled_name,
 };
 pub use crate::net::{
     AssetKind, Credentials, DiscoveredAsset, FetchRequest, FetchResponse, Fetcher,

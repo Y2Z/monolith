@@ -15,7 +15,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -245,8 +245,17 @@ pub(crate) fn render_page_for_session(
     choose_unsafe_replay(&session.options)?;
     let executable = find_browser()?;
 
+    if session.is_cancelled() {
+        return Err("operation cancelled".to_string());
+    }
+    // Only one browser instance/window runs at a time; asset saving (stage 2) still runs in parallel
+    let _turn = acquire_browser_turn(session)?;
+
     if let Some(page) = visit_page(&executable, url, session, false)? {
         return Ok((page, false));
+    }
+    if session.is_cancelled() {
+        return Err("operation cancelled".to_string());
     }
 
     if no_window {
@@ -272,7 +281,7 @@ fn visit_page(
     is_visible: bool,
 ) -> Result<Option<CapturedPage>, String> {
     let options = &session.options;
-    let mut browser = Browser::launch(executable, options, is_visible)?;
+    let mut browser = Browser::launch(executable, options, is_visible, session.cancel_flag())?;
     let timeout = match options.timeout {
         0 => DEFAULT_TIMEOUT,
         seconds => Duration::from_secs(seconds),
@@ -998,6 +1007,7 @@ pub fn parse_endpoint(line: &str) -> Option<String> {
 struct RunningBrowser {
     child: Child,
     id: u64,
+    cancel: Option<Arc<AtomicBool>>,
     // Goes away after the process does, once it's done using it
     _profile: TempDir,
 }
@@ -1037,6 +1047,40 @@ impl RunningBrowser {
 static IS_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static LAST_BROWSER_ID: AtomicU64 = AtomicU64::new(0);
 static RUNNING_BROWSERS: Mutex<Vec<RunningBrowser>> = Mutex::new(Vec::new());
+static BROWSER_BUSY: Mutex<bool> = Mutex::new(false);
+static BROWSER_TURN: Condvar = Condvar::new();
+
+struct BrowserTurnGuard;
+
+impl Drop for BrowserTurnGuard {
+    fn drop(&mut self) {
+        let mut busy = BROWSER_BUSY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *busy = false;
+        BROWSER_TURN.notify_one();
+    }
+}
+
+fn acquire_browser_turn(session: &Session) -> Result<BrowserTurnGuard, String> {
+    let mut busy = BROWSER_BUSY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *busy {
+        if IS_SHUTTING_DOWN.load(Ordering::SeqCst) || session.is_cancelled() {
+            return Err("operation cancelled".to_string());
+        }
+        let (guard, _) = BROWSER_TURN
+            .wait_timeout(busy, NETWORK_POLL_INTERVAL)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        busy = guard;
+    }
+    if IS_SHUTTING_DOWN.load(Ordering::SeqCst) || session.is_cancelled() {
+        return Err("operation cancelled".to_string());
+    }
+    *busy = true;
+    Ok(BrowserTurnGuard)
+}
 
 fn running_browsers() -> std::sync::MutexGuard<'static, Vec<RunningBrowser>> {
     RUNNING_BROWSERS
@@ -1044,12 +1088,39 @@ fn running_browsers() -> std::sync::MutexGuard<'static, Vec<RunningBrowser>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Ends any running browsers whose session cancellation flag has been set, without disturbing
+/// other active browsers or preventing future renders.
+pub fn cancel_cancelled() {
+    let mut to_terminate = Vec::new();
+    {
+        let mut browsers = running_browsers();
+        let mut index = 0;
+        while index < browsers.len() {
+            if browsers[index]
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                to_terminate.push(browsers.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+    }
+    for mut browser in to_terminate {
+        browser.terminate();
+    }
+    BROWSER_TURN.notify_all();
+}
+
 /// Ends all browsers currently running and deletes their profiles without preventing future
 /// renders (used when cancelling an in-progress save interactively).
 pub fn cancel_running() {
-    for mut browser in running_browsers().drain(..) {
+    let browsers: Vec<RunningBrowser> = running_browsers().drain(..).collect();
+    for mut browser in browsers {
         browser.terminate();
     }
+    BROWSER_TURN.notify_all();
 }
 
 /// Ends all browsers started by this process and deletes their profiles, nothing can be rendered
@@ -1070,6 +1141,7 @@ impl<'a> Browser<'a> {
         executable: &Path,
         options: &'a MonolithOptions,
         is_visible: bool,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Browser<'a>, String> {
         let is_devtools = uses_devtools(executable);
         let is_snap = is_snap(executable);
@@ -1154,6 +1226,7 @@ impl<'a> Browser<'a> {
         running_browsers().push(RunningBrowser {
             child,
             id,
+            cancel: cancel.clone(),
             _profile: profile,
         });
         let mut browser = Browser {
@@ -1162,6 +1235,12 @@ impl<'a> Browser<'a> {
         };
         if IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
             return Err("browser is not available anymore".to_string());
+        }
+        if cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err("operation cancelled".to_string());
         }
         let endpoint = receiver
             .recv_timeout(BROWSER_STARTUP_TIMEOUT)

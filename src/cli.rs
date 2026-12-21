@@ -14,10 +14,10 @@ use monolith::browser;
 use monolith::cache::Cache;
 use monolith::cookies::{Cookie, parse_cookie_file_contents};
 use monolith::core::{
-    MonolithOptions, MonolithOutputFormat, create_monolithic_document,
+    DEFAULT_TARGET_CONCURRENCY, MonolithOptions, MonolithOutputFormat, create_monolithic_document,
     create_monolithic_document_from_data, create_output_file, format_output_path,
     output_file_pattern, parse_target, print_error_message, probe_target, read_archives,
-    untitled_name,
+    run_parallel_by_host, scaled_session_threads, target_host_key, untitled_name,
 };
 use monolith::net::{Credentials, parse_header};
 use monolith::session::{Records, Session};
@@ -221,6 +221,22 @@ impl Write for SharedOutput {
             Some(output) => output.flush(),
             None => Ok(()),
         }
+    }
+}
+
+/// In-memory buffer shared with a session's destination callback so parallel WARC targets can
+/// build complete records independently before appending atomically to the shared archive.
+#[derive(Clone, Default)]
+struct MemoryBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for MemoryBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -439,6 +455,9 @@ pub(crate) fn run() {
         Some(destination) => destination,
         None => DEFAULT_OUTPUT.to_string(),
     };
+    let concurrency = targets.len().min(DEFAULT_TARGET_CONCURRENCY).max(1);
+    options.threads = scaled_session_threads(options.threads, concurrency);
+    let stdin_data: Option<Vec<u8>> = (stdin_count > 0).then(read_stdin);
     let new_session = || -> Result<Session, monolith::core::MonolithError> {
         let mut session = Session::new(cache.clone(), cookies.clone(), options.clone())?;
         if !archives.is_empty() {
@@ -447,50 +466,119 @@ pub(crate) fn run() {
         Ok(session)
     };
     let save = |session: Session, target: &str| match target {
-        "-" => create_monolithic_document_from_data(session, read_stdin(), None, None),
+        "-" => create_monolithic_document_from_data(
+            session,
+            stdin_data.clone().unwrap_or_default(),
+            None,
+            None,
+        ),
         _ => create_monolithic_document(session, target.to_string()),
     };
 
-    if output_format.is_warc() || targets.len() == 1 {
-        // One file for everything: it gets named after the first document that makes it in,
-        // documents after it get added to it
+    if targets.len() == 1 {
+        let target = &targets[0];
         let output = SharedOutput::default();
-        // What one target has put into the archive, others don't put in again
         let records = Records::default();
-        for target in &targets {
+        match new_session() {
+            Ok(mut session) => {
+                session.share_records(&records);
+                let shared = output.clone();
+                let destination = destination.clone();
+                let output_format = output_format.clone();
+                let url = (target != "-").then(|| parse_target(target).ok()).flatten();
+                session.set_destination(Box::new(move |title| {
+                    if !shared.is_open() {
+                        let opened: Box<dyn Write + Send> = match is_stdout(&destination) {
+                            true => Box::new(BufWriter::new(io::stdout())),
+                            false => {
+                                let name = name_of(title, url.as_ref());
+                                let (file, _) =
+                                    create_file(&destination, &name, url.as_ref(), output_format)?;
+                                Box::new(BufWriter::new(file))
+                            }
+                        };
+                        *shared.0.lock().unwrap() = Some(opened);
+                    }
+                    Ok(Box::new(shared) as Box<dyn Write + Send>)
+                }));
+
+                if let Err(error) = save(session, target) {
+                    report(target, &error);
+                    exit_code = 1;
+                }
+            }
+            Err(error) => {
+                report(target, &error);
+                exit_code = 1;
+            }
+        }
+    } else if output_format.is_warc() {
+        // One archive for everything: targets fetch and serialize records in parallel (one per
+        // hostname), then append their finished records atomically so WARC records never interleave
+        let output = SharedOutput::default();
+        let records = Records::default();
+        let scheduled: Vec<(Option<String>, &String)> = targets
+            .iter()
+            .map(|target| (target_host_key(target), target))
+            .collect();
+        let failed = run_parallel_by_host(scheduled, concurrency, |_, target| {
             let mut session = match new_session() {
                 Ok(session) => session,
                 Err(error) => {
                     report(target, &error);
-                    exit_code = 1;
-                    continue;
+                    return true;
                 }
             };
             session.share_records(&records);
-            let shared = output.clone();
-            let destination = destination.clone();
-            let output_format = output_format.clone();
-            let url = (target != "-").then(|| parse_target(target).ok()).flatten();
+            let buffer = MemoryBuffer::default();
+            let writer = buffer.clone();
+            let captured_title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let title_slot = Arc::clone(&captured_title);
             session.set_destination(Box::new(move |title| {
-                if !shared.is_open() {
-                    let opened: Box<dyn Write + Send> = match is_stdout(&destination) {
-                        true => Box::new(BufWriter::new(io::stdout())),
-                        false => {
-                            let name = name_of(title, url.as_ref());
-                            let (file, _) =
-                                create_file(&destination, &name, url.as_ref(), output_format)?;
-                            Box::new(BufWriter::new(file))
-                        }
-                    };
-                    *shared.0.lock().unwrap() = Some(opened);
-                }
-                Ok(Box::new(shared) as Box<dyn Write + Send>)
+                *title_slot.lock().unwrap() = title.map(str::to_string);
+                Ok(Box::new(writer.clone()) as Box<dyn Write + Send>)
             }));
 
             if let Err(error) = save(session, target) {
                 report(target, &error);
-                exit_code = 1;
+                return true;
             }
+
+            let bytes = std::mem::take(&mut *buffer.0.lock().unwrap());
+            if bytes.is_empty() {
+                return false;
+            }
+            let title = captured_title.lock().unwrap().take();
+            let url = (target != "-").then(|| parse_target(target).ok()).flatten();
+            let mut guard = output.0.lock().unwrap();
+            if guard.is_none() {
+                let opened: Result<Box<dyn Write + Send>, IoError> = match is_stdout(&destination) {
+                    true => Ok(Box::new(BufWriter::new(io::stdout())) as Box<dyn Write + Send>),
+                    false => {
+                        let name = name_of(title.as_deref(), url.as_ref());
+                        create_file(&destination, &name, url.as_ref(), output_format.clone()).map(
+                            |(file, _)| Box::new(BufWriter::new(file)) as Box<dyn Write + Send>,
+                        )
+                    }
+                };
+                match opened {
+                    Ok(writer) => *guard = Some(writer),
+                    Err(error) => {
+                        report(target, &error);
+                        return true;
+                    }
+                }
+            }
+            if let Some(writer) = guard.as_mut()
+                && let Err(error) = writer.write_all(&bytes).and_then(|_| writer.flush())
+            {
+                report(target, &error);
+                return true;
+            }
+            false
+        });
+        if failed.contains(&true) {
+            exit_code = 1;
         }
     } else if is_stdout(&destination) {
         exit(
@@ -498,29 +586,40 @@ pub(crate) fn run() {
             temp_cache_file,
         );
     } else {
-        // Files get claimed before anything gets saved, documents have to know what files
-        // they link to are called
+        // Pass 1: probe all targets in parallel (one per hostname), then claim output files in
+        // deterministic order so documents know what files they link to are called
+        let probe_items: Vec<(Option<String>, &String)> = targets
+            .iter()
+            .map(|target| (target_host_key(target), target))
+            .collect();
+        let probed_results =
+            run_parallel_by_host(probe_items, concurrency, |_, target| {
+                match target.as_str() {
+                    "-" => Ok((None, None, None, Credentials::default())),
+                    _ => new_session()
+                        .and_then(|session| probe_target(session, target))
+                        .map(|probed| {
+                            let original_url =
+                                parse_target(target).ok().filter(|url| *url != probed.url);
+                            (
+                                probed.title,
+                                Some(probed.url),
+                                original_url,
+                                probed.credentials,
+                            )
+                        }),
+                }
+            });
+
         let mut claims: Vec<Claim> = vec![];
-        for target in &targets {
-            let (title, url, original_url, credentials) = match target.as_str() {
-                "-" => (None, None, None, Credentials::default()),
-                _ => match new_session().and_then(|session| probe_target(session, target)) {
-                    Ok(probed) => {
-                        let original_url =
-                            parse_target(target).ok().filter(|url| *url != probed.url);
-                        (
-                            probed.title,
-                            Some(probed.url),
-                            original_url,
-                            probed.credentials,
-                        )
-                    }
-                    Err(error) => {
-                        report(target, &error);
-                        exit_code = 1;
-                        continue;
-                    }
-                },
+        for (target, probed) in targets.iter().zip(probed_results) {
+            let (title, url, original_url, credentials) = match probed {
+                Ok(probed) => probed,
+                Err(error) => {
+                    report(target, &error);
+                    exit_code = 1;
+                    continue;
+                }
             };
             let mut identity = url.as_ref().map(|url| credentials.cache_key(url));
             if let (Some(id), Some(probed_url)) = (identity.as_mut(), url.as_ref()) {
@@ -575,13 +674,25 @@ pub(crate) fn run() {
                     .map(|url| (url.clone(), PathBuf::from(&claim.path)))
             })
             .collect();
-        for claim in &claims {
+        let save_items: Vec<(Option<String>, &Claim)> = claims
+            .iter()
+            .map(|claim| {
+                let host = claim
+                    .url
+                    .as_ref()
+                    .filter(|url| matches!(url.scheme(), "http" | "https"))
+                    .and_then(|url| url.host_str())
+                    .map(|host| host.to_ascii_lowercase())
+                    .or_else(|| target_host_key(&claim.target));
+                (host, claim)
+            })
+            .collect();
+        let failed = run_parallel_by_host(save_items, concurrency, |_, claim| {
             let mut session = match new_session() {
                 Ok(session) => session,
                 Err(error) => {
                     report(&claim.target, &error);
-                    exit_code = 1;
-                    continue;
+                    return true;
                 }
             };
             // It gets saved from where it has turned out to be, as whoever it was asked for as
@@ -603,8 +714,12 @@ pub(crate) fn run() {
                 .map_or(claim.target.clone(), |url| url.to_string());
             if let Err(error) = save(session, &target) {
                 report(&claim.target, &error);
-                exit_code = 1;
+                return true;
             }
+            false
+        });
+        if failed.contains(&true) {
+            exit_code = 1;
         }
     }
 
