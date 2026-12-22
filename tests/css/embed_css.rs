@@ -220,6 +220,25 @@ mod passing {
     }
 
     #[test]
+    fn style_image_set_keeps_candidates_that_cannot_be_embedded() {
+        let document_url: Url = Url::parse("file:///monolith-no-such-dir/style.css").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const STYLE: &str = "background-image: image-set(\"missing.avif\" type(\"image/avif\"), '' 2x); \
+            background: -webkit-image-set(\"missing.png\" 1x)";
+
+        assert_eq!(
+            embed_css(&mut session, &document_url, STYLE),
+            "background-image: image-set(\"\" type(\"image/avif\"), \"\" 2x); \
+            background: -webkit-image-set(\"\" 1x)"
+        );
+    }
+
+    #[test]
     fn style_exclude_single_quoted_images() {
         let document_url: Url = Url::parse("data:,").unwrap();
         let options = MonolithOptions {

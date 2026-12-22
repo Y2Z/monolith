@@ -33,7 +33,7 @@ use crate::core::{
 use crate::cors::{CorsRequest, PageOrigin, RequestMode};
 #[cfg(feature = "threads")]
 use crate::css::decode_css;
-use crate::css::is_image_url_prop;
+use crate::css::{is_image_set_function, is_image_url_prop};
 #[cfg(feature = "threads")]
 use crate::html::document_policies;
 use crate::html::{
@@ -2198,7 +2198,7 @@ fn collect_css(
                 if curr_rule == "import" {
                     curr_rule = "".to_string();
                     push_job(jobs, base_url, value, AssetKind::Css);
-                } else if func_name == "url"
+                } else if (func_name == "url" || is_image_set_function(func_name))
                     && !(options.remove_images && is_image_url_prop(&curr_prop))
                     && (include_cors || !is_requested_with_cors(rule_name))
                 {

@@ -14,6 +14,27 @@ mod passing {
     };
 
     #[test]
+    fn discovers_image_set_strings_but_not_their_types() {
+        let css = r#"a { background-image: image-set("a.avif" type("image/avif"), "a.png" 2x) }
+        b { background: -webkit-image-set("b.png" 1x, "" 2x) }"#;
+        let base = Url::parse("https://example.com/css/style.css").unwrap();
+
+        let urls: Vec<String> = discover_css_assets(css, &base, &MonolithOptions::default())
+            .iter()
+            .map(|asset| asset.url.to_string())
+            .collect();
+
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/css/a.avif",
+                "https://example.com/css/a.png",
+                "https://example.com/css/b.png",
+            ]
+        );
+    }
+
+    #[test]
     fn discovers_html_subresources_including_cors_and_base() {
         let html = br#"<!doctype html>
         <html>
