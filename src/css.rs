@@ -336,7 +336,7 @@ pub fn format_quoted_string(string: &str) -> String {
 }
 
 /// image-set() takes URLs as plain strings too, e.g. image-set("a.png" 1x, "b.png" 2x)
-fn is_image_set_function(func_name: &str) -> bool {
+pub(crate) fn is_image_set_function(func_name: &str) -> bool {
     func_name.eq_ignore_ascii_case("image-set")
         || func_name.eq_ignore_ascii_case("-webkit-image-set")
 }
@@ -563,8 +563,15 @@ pub fn process_css(
                     result.push_str(&import_stylesheet(session, document_url, value));
                 } else if func_name == "url" || is_image_set_function(func_name) {
                     // Strings in image-set() are URLs, same as the ones in url()
+                    // image-set() is invalid without something in the URL's place,
+                    // unlike url(), which can be left empty
+                    let is_image_set: bool = is_image_set_function(func_name);
+
                     // Skip empty url()'s
                     if value.is_empty() {
+                        if is_image_set {
+                            result.push_str(&format_quoted_string(""));
+                        }
                         continue;
                     }
 
@@ -601,6 +608,8 @@ pub fn process_css(
                                         result.push_str(
                                             format_quoted_string(resolved_url.as_ref()).as_str(),
                                         );
+                                    } else if is_image_set {
+                                        result.push_str(&format_quoted_string(""));
                                     }
                                 }
                             }
