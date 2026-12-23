@@ -23,6 +23,24 @@ mod passing {
     fn onclick_camelcase() {
         assert!(js::attr_is_event_handler("onClick"));
     }
+
+    #[test]
+    fn handlers_from_other_specs() {
+        for name in [
+            "onanimationend",
+            "onbeforeinput",
+            "onbeforetoggle",
+            "onbegin",
+            "onfocusin",
+            "onpointerdown",
+            "onscrollend",
+            "onselectstart",
+            "ontouchstart",
+            "ontransitionend",
+        ] {
+            assert!(js::attr_is_event_handler(name), "{name}");
+        }
+    }
 }
 
 //  ███████╗ █████╗ ██╗██╗     ██╗███╗   ██╗ ██████╗
