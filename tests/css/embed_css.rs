@@ -500,6 +500,33 @@ mod passing {
     }
 
     #[test]
+    fn uppercase_rules_and_functions() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            remove_fonts: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            @IMPORT \"data:text/css,html{color:%23fff}\";\n\
+            @Import URL(\"data:text/css,html{color:%23000}\");\n\
+            @Font-Face { src: url(\"a.woff2\"); }\n\
+            p { background: URL(\"data:image/gif;base64,R0lGOA==\") }\n\
+            ";
+
+        assert_eq!(
+            embed_css(&mut session, &document_url, CSS),
+            "\
+            @IMPORT \"data:text/css;charset=utf-8,html{color:%23fff}\";\n\
+            @Import URL(\"data:text/css;charset=utf-8,html{color:%23000}\");\n\u{20}\n\
+            p { background: URL(\"data:image/gif,GIF8\") }\n\
+            "
+        );
+    }
+
+    #[test]
     fn hash_urls() {
         let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
         let options = MonolithOptions {

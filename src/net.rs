@@ -2173,7 +2173,7 @@ fn collect_css(
                 });
             }
             Token::Function(ref name) => {
-                let name = name.to_string();
+                let name = name.to_ascii_lowercase();
                 let rule = match rule_name == "font-face" {
                     true => rule_name.to_string(),
                     false => curr_rule.clone(),
@@ -2192,7 +2192,7 @@ fn collect_css(
                 curr_rule = "".to_string();
             }
             Token::AtKeyword(ref value) => {
-                curr_rule = value.to_string();
+                curr_rule = value.to_ascii_lowercase();
             }
             Token::QuotedString(ref value) => {
                 if curr_rule == "import" {

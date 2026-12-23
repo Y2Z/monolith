@@ -531,7 +531,8 @@ pub fn process_css(
             }
             // @import, @font-face, @charset, @media...
             Token::AtKeyword(ref value) => {
-                curr_rule = value.to_string();
+                // Names of rules and functions are case-insensitive
+                curr_rule = value.to_ascii_lowercase();
                 is_property_rule = value.eq_ignore_ascii_case(PROPERTY_RULE);
                 if session.options.remove_fonts && curr_rule == "font-face" {
                     continue;
@@ -751,7 +752,7 @@ pub fn process_css(
                             parser,
                             function_rule,
                             curr_prop.as_str(),
-                            function_name,
+                            &function_name.to_ascii_lowercase(),
                             rewrites_selectors,
                         )
                     })
