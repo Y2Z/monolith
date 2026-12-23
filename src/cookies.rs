@@ -81,6 +81,20 @@ impl Cookie {
     }
 }
 
+/// Seconds since the epoch, zero for session cookies. Some of what exports cookies leaves the field
+/// empty or has -1 in it for those, or gives times with a fraction.
+fn parse_expiration_time(value: &str) -> Option<u64> {
+    if value.is_empty() {
+        return Some(0);
+    }
+    let seconds = value.split_once('.').map_or(value, |(seconds, _)| seconds);
+
+    seconds
+        .parse::<i64>()
+        .ok()
+        .map(|seconds| seconds.max(0) as u64)
+}
+
 pub fn parse_cookie_file_contents(
     cookie_file_contents: &str,
 ) -> Result<Vec<Cookie>, CookieFileContentsParseError> {
@@ -93,6 +107,9 @@ pub fn parse_cookie_file_contents(
                 return Err(CookieFileContentsParseError::InvalidHeader);
             }
         } else {
+            // Cookies that scripts can't get to are in lines that look like comments
+            let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+
             // Ignore comment lines
             if line.starts_with("#") {
                 continue;
@@ -103,12 +120,19 @@ pub fn parse_cookie_file_contents(
             if fields.clone().count() != 7 {
                 continue;
             }
+            let domain = fields.next().unwrap().to_string().to_lowercase();
+            let include_subdomains = fields.next().unwrap() == "TRUE";
+            let path = fields.next().unwrap().to_string();
+            let https_only = fields.next().unwrap() == "TRUE";
+            let Some(expires) = parse_expiration_time(fields.next().unwrap()) else {
+                continue;
+            };
             cookies.push(Cookie {
-                domain: fields.next().unwrap().to_string().to_lowercase(),
-                include_subdomains: fields.next().unwrap() == "TRUE",
-                path: fields.next().unwrap().to_string(),
-                https_only: fields.next().unwrap() == "TRUE",
-                expires: fields.next().unwrap().parse::<u64>().unwrap(),
+                domain,
+                include_subdomains,
+                path,
+                https_only,
+                expires,
                 name: fields.next().unwrap().to_string(),
                 value: fields.next().unwrap().to_string(),
             });
