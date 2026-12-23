@@ -343,6 +343,7 @@ pub fn is_image_url_prop(prop_name: &str) -> bool {
 
 const FONT_FACE_RULE: &str = "font-face";
 const PROPERTY_RULE: &str = "property";
+pub(crate) const NAMESPACE_RULE: &str = "namespace";
 
 /// How what url() points at gets requested: fonts in CORS mode, everything else not.
 /// What url()s are for, when it comes to policies (see csp.rs).
@@ -413,10 +414,14 @@ pub fn process_css(
 
     let mut curr_rule: String = rule_name.to_string();
     let mut curr_prop: String = prop_name.to_string();
+    // What comes after names of properties are their values, words in those aren't properties
+    let mut is_value: bool = !func_name.is_empty();
     // Values of custom properties can be anything, what looks like attribute selectors included,
     // and so can what's in @property rules (initial-value)
     let mut is_custom_property_value: bool = false;
     let mut is_property_rule: bool = false;
+    // Namespaces are named by URLs that aren't there to be requested
+    let mut is_namespace_rule: bool = rule_name == NAMESPACE_RULE;
     let mut token: &Token;
     let mut token_offset: SourcePosition;
 
@@ -442,9 +447,14 @@ pub fn process_css(
             Token::Semicolon => {
                 is_custom_property_value = false;
                 is_property_rule = false;
+                is_namespace_rule = false;
+                is_value = !func_name.is_empty();
                 result.push(';')
             }
-            Token::Colon => result.push(':'),
+            Token::Colon => {
+                is_value = true;
+                result.push(':')
+            }
             Token::Comma => result.push(','),
             Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
                 if session.options.remove_fonts && curr_rule == "font-face" {
@@ -504,6 +514,7 @@ pub fn process_css(
                 result.push_str(closure);
                 if closure == "}" {
                     is_property_rule = false;
+                    is_value = !func_name.is_empty();
                 }
             }
             Token::CloseParenthesis => result.push(')'),
@@ -522,17 +533,21 @@ pub fn process_css(
             // div...
             Token::Ident(ref value) => {
                 curr_rule = "".to_string();
-                curr_prop = value.to_string();
+                if !is_value {
+                    curr_prop = value.to_string();
+                }
                 result.push_str(&format_ident(value));
                 // Names of elements can't start with "-", this can only be a custom property
-                if curr_prop.starts_with("--") && is_followed_by_colon(parser) {
+                if value.starts_with("--") && is_followed_by_colon(parser) {
                     is_custom_property_value = true;
                 }
             }
             // @import, @font-face, @charset, @media...
             Token::AtKeyword(ref value) => {
-                curr_rule = value.to_string();
+                // Names of rules and functions are case-insensitive
+                curr_rule = value.to_ascii_lowercase();
                 is_property_rule = value.eq_ignore_ascii_case(PROPERTY_RULE);
+                is_namespace_rule = value.eq_ignore_ascii_case(NAMESPACE_RULE);
                 if session.options.remove_fonts && curr_rule == "font-face" {
                     continue;
                 }
@@ -555,6 +570,10 @@ pub fn process_css(
                     }
 
                     result.push_str(&import_stylesheet(session, document_url, value));
+                } else if is_namespace_rule || (func_name == "url" && value.starts_with('#')) {
+                    // Neither names of namespaces nor references to elements of the document (such
+                    // as SVG filters) are assets
+                    result.push_str(format_quoted_string(value).as_str());
                 } else if func_name == "url" {
                     // Skip empty url()'s
                     if value.is_empty() {
@@ -668,6 +687,9 @@ pub fn process_css(
                     result.push_str(value);
                     result.push(')');
                     continue;
+                } else if is_namespace_rule {
+                    result.push_str(parser.slice_from(token_offset));
+                    continue;
                 }
 
                 result.push_str("url(");
@@ -740,6 +762,8 @@ pub fn process_css(
 
                 let function_rule: &str = if rule_name == FONT_FACE_RULE {
                     FONT_FACE_RULE
+                } else if is_namespace_rule {
+                    NAMESPACE_RULE
                 } else {
                     curr_rule.as_str()
                 };
@@ -751,7 +775,7 @@ pub fn process_css(
                             parser,
                             function_rule,
                             curr_prop.as_str(),
-                            function_name,
+                            &function_name.to_ascii_lowercase(),
                             rewrites_selectors,
                         )
                     })
