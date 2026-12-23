@@ -343,6 +343,7 @@ pub fn is_image_url_prop(prop_name: &str) -> bool {
 
 const FONT_FACE_RULE: &str = "font-face";
 const PROPERTY_RULE: &str = "property";
+pub(crate) const NAMESPACE_RULE: &str = "namespace";
 
 /// How what url() points at gets requested: fonts in CORS mode, everything else not.
 /// What url()s are for, when it comes to policies (see csp.rs).
@@ -417,6 +418,8 @@ pub fn process_css(
     // and so can what's in @property rules (initial-value)
     let mut is_custom_property_value: bool = false;
     let mut is_property_rule: bool = false;
+    // Namespaces are named by URLs that aren't there to be requested
+    let mut is_namespace_rule: bool = rule_name == NAMESPACE_RULE;
     let mut token: &Token;
     let mut token_offset: SourcePosition;
 
@@ -442,6 +445,7 @@ pub fn process_css(
             Token::Semicolon => {
                 is_custom_property_value = false;
                 is_property_rule = false;
+                is_namespace_rule = false;
                 result.push(';')
             }
             Token::Colon => result.push(':'),
@@ -534,6 +538,7 @@ pub fn process_css(
                 // Names of rules and functions are case-insensitive
                 curr_rule = value.to_ascii_lowercase();
                 is_property_rule = value.eq_ignore_ascii_case(PROPERTY_RULE);
+                is_namespace_rule = value.eq_ignore_ascii_case(NAMESPACE_RULE);
                 if session.options.remove_fonts && curr_rule == "font-face" {
                     continue;
                 }
@@ -556,6 +561,10 @@ pub fn process_css(
                     }
 
                     result.push_str(&import_stylesheet(session, document_url, value));
+                } else if is_namespace_rule || (func_name == "url" && value.starts_with('#')) {
+                    // Neither names of namespaces nor references to elements of the document (such
+                    // as SVG filters) are assets
+                    result.push_str(format_quoted_string(value).as_str());
                 } else if func_name == "url" {
                     // Skip empty url()'s
                     if value.is_empty() {
@@ -669,6 +678,9 @@ pub fn process_css(
                     result.push_str(value);
                     result.push(')');
                     continue;
+                } else if is_namespace_rule {
+                    result.push_str(parser.slice_from(token_offset));
+                    continue;
                 }
 
                 result.push_str("url(");
@@ -741,6 +753,8 @@ pub fn process_css(
 
                 let function_rule: &str = if rule_name == FONT_FACE_RULE {
                     FONT_FACE_RULE
+                } else if is_namespace_rule {
+                    NAMESPACE_RULE
                 } else {
                     curr_rule.as_str()
                 };

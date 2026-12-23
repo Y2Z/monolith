@@ -33,7 +33,7 @@ use crate::core::{
 use crate::cors::{CorsRequest, PageOrigin, RequestMode};
 #[cfg(feature = "threads")]
 use crate::css::decode_css;
-use crate::css::is_image_url_prop;
+use crate::css::{NAMESPACE_RULE, is_image_url_prop};
 #[cfg(feature = "threads")]
 use crate::html::document_policies;
 use crate::html::{
@@ -2152,6 +2152,7 @@ fn collect_css(
     } = *ctx;
     let mut curr_rule: String = rule_name.to_string();
     let mut curr_prop: String = prop_name.to_string();
+    let mut is_namespace_rule: bool = rule_name == NAMESPACE_RULE;
 
     while let Ok(token) = parser.next_including_whitespace_and_comments() {
         let token = token.clone();
@@ -2174,9 +2175,12 @@ fn collect_css(
             }
             Token::Function(ref name) => {
                 let name = name.to_ascii_lowercase();
-                let rule = match rule_name == "font-face" {
-                    true => rule_name.to_string(),
-                    false => curr_rule.clone(),
+                let rule = if rule_name == "font-face" {
+                    rule_name.to_string()
+                } else if is_namespace_rule {
+                    NAMESPACE_RULE.to_string()
+                } else {
+                    curr_rule.clone()
                 };
                 let prop = curr_prop.clone();
                 let _ = parser.parse_nested_block(|parser| -> Result<(), ParseError<()>> {
@@ -2193,7 +2197,11 @@ fn collect_css(
             }
             Token::AtKeyword(ref value) => {
                 curr_rule = value.to_ascii_lowercase();
+                is_namespace_rule = value.eq_ignore_ascii_case(NAMESPACE_RULE);
             }
+            // Namespaces are named by URLs that aren't there to be requested
+            Token::QuotedString(_) | Token::UnquotedUrl(_) if is_namespace_rule => {}
+            Token::Semicolon => is_namespace_rule = false,
             Token::QuotedString(ref value) => {
                 if curr_rule == "import" {
                     curr_rule = "".to_string();

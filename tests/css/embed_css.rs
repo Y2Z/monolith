@@ -591,6 +591,47 @@ mod passing {
     }
 
     #[test]
+    fn urls_that_are_not_assets() {
+        let document_url: Url = Url::parse("data:text/css,p{}").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            @namespace url(data:,a);\n\
+            @namespace svg url(\"data:,b\");\n\
+            @namespace math \"data:,c\";\n\
+            svg|a {\n    \
+                clip-path: url(\"#clip\");\n    \
+                filter: url(\"#blur\") url(#shadow);\n\
+            }\n\
+            ";
+
+        assert_eq!(embed_css(&mut session, &document_url, CSS), CSS);
+    }
+
+    #[test]
+    fn namespaces_do_not_keep_what_follows_from_being_embedded() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        assert_eq!(
+            embed_css(
+                &mut session,
+                &document_url,
+                "@namespace svg url(data:,a);p{background:url(data:text/plain;base64,YQ==)}"
+            ),
+            "@namespace svg url(data:,a);p{background:url(\"data:text/plain,a\")}"
+        );
+    }
+
+    #[test]
     fn exclude_fonts() {
         let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
         let options = MonolithOptions {

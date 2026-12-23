@@ -229,6 +229,25 @@ mod passing {
     }
 
     #[test]
+    fn discovers_no_css_urls_that_are_not_assets() {
+        let css = r#"
+            @namespace url(http://www.w3.org/1999/xhtml);
+            @namespace svg url("http://www.w3.org/2000/svg");
+            svg|a { clip-path: url('#clip'); background: url("bg.png"); }
+        "#;
+        let base = Url::parse("https://example.com/styles/main.css").unwrap();
+        let options = MonolithOptions {
+            ..Default::default()
+        };
+
+        let urls: Vec<String> = discover_css_assets(css, &base, &options)
+            .iter()
+            .map(|asset| asset.url.to_string())
+            .collect();
+        assert_eq!(urls, ["https://example.com/styles/bg.png"]);
+    }
+
+    #[test]
     fn discovers_html_assets_with_meta_charset_and_base_url_override() {
         let html = b"<meta charset=\"windows-1252\"><img src=\"caf\xe9.png\">";
         let base = Url::parse("https://example.com/page").unwrap();
