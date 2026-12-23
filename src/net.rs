@@ -2153,6 +2153,7 @@ fn collect_css(
     let mut curr_rule: String = rule_name.to_string();
     let mut curr_prop: String = prop_name.to_string();
     let mut is_namespace_rule: bool = rule_name == NAMESPACE_RULE;
+    let mut is_value: bool = !func_name.is_empty();
 
     while let Ok(token) = parser.next_including_whitespace_and_comments() {
         let token = token.clone();
@@ -2172,6 +2173,9 @@ fn collect_css(
                     collect_css(parser, ctx, rule, &prop, func_name, jobs);
                     Ok(())
                 });
+                if token == Token::CurlyBracketBlock {
+                    is_value = !func_name.is_empty();
+                }
             }
             Token::Function(ref name) => {
                 let name = name.to_ascii_lowercase();
@@ -2188,9 +2192,16 @@ fn collect_css(
                     Ok(())
                 });
             }
+            Token::Colon => is_value = true,
+            Token::Semicolon => {
+                is_namespace_rule = false;
+                is_value = !func_name.is_empty();
+            }
             Token::Ident(ref value) => {
                 curr_rule = "".to_string();
-                curr_prop = value.to_string();
+                if !is_value {
+                    curr_prop = value.to_string();
+                }
             }
             Token::IDHash(_) => {
                 curr_rule = "".to_string();
@@ -2201,7 +2212,6 @@ fn collect_css(
             }
             // Namespaces are named by URLs that aren't there to be requested
             Token::QuotedString(_) | Token::UnquotedUrl(_) if is_namespace_rule => {}
-            Token::Semicolon => is_namespace_rule = false,
             Token::QuotedString(ref value) => {
                 if curr_rule == "import" {
                     curr_rule = "".to_string();

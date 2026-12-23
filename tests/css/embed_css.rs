@@ -250,6 +250,37 @@ mod passing {
     }
 
     #[test]
+    fn no_images_wherever_they_are_in_values() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            remove_images: true,
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            a:hover{background:no-repeat url(data:,a)}\n\
+            a:hover{color:red;background:#fff center url(\"data:,b\")}\n\
+            li{list-style:inside url(data:,c);src:url(\"data:,d\")}\n\
+            p{background:image-set(url(data:,e) type(\"image/png\"), url(data:,f))}\n\
+            ";
+
+        assert_eq!(
+            embed_css(&mut session, &document_url, CSS),
+            format!(
+                "\
+                a:hover{{background:no-repeat url(\"{empty}\")}}\n\
+                a:hover{{color:red;background:#fff center url(\"{empty}\")}}\n\
+                li{{list-style:inside url(\"{empty}\");src:url(\"data:text/plain,d\")}}\n\
+                p{{background:image-set(url(\"{empty}\") type(\"image/png\"), url(\"{empty}\"))}}\n\
+                ",
+                empty = EMPTY_IMAGE_DATA_URL
+            )
+        );
+    }
+
+    #[test]
     fn attribute_selectors() {
         let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
         let options = MonolithOptions {

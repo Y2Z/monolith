@@ -414,6 +414,8 @@ pub fn process_css(
 
     let mut curr_rule: String = rule_name.to_string();
     let mut curr_prop: String = prop_name.to_string();
+    // What comes after names of properties are their values, words in those aren't properties
+    let mut is_value: bool = !func_name.is_empty();
     // Values of custom properties can be anything, what looks like attribute selectors included,
     // and so can what's in @property rules (initial-value)
     let mut is_custom_property_value: bool = false;
@@ -446,9 +448,13 @@ pub fn process_css(
                 is_custom_property_value = false;
                 is_property_rule = false;
                 is_namespace_rule = false;
+                is_value = !func_name.is_empty();
                 result.push(';')
             }
-            Token::Colon => result.push(':'),
+            Token::Colon => {
+                is_value = true;
+                result.push(':')
+            }
             Token::Comma => result.push(','),
             Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
                 if session.options.remove_fonts && curr_rule == "font-face" {
@@ -508,6 +514,7 @@ pub fn process_css(
                 result.push_str(closure);
                 if closure == "}" {
                     is_property_rule = false;
+                    is_value = !func_name.is_empty();
                 }
             }
             Token::CloseParenthesis => result.push(')'),
@@ -526,10 +533,12 @@ pub fn process_css(
             // div...
             Token::Ident(ref value) => {
                 curr_rule = "".to_string();
-                curr_prop = value.to_string();
+                if !is_value {
+                    curr_prop = value.to_string();
+                }
                 result.push_str(&format_ident(value));
                 // Names of elements can't start with "-", this can only be a custom property
-                if curr_prop.starts_with("--") && is_followed_by_colon(parser) {
+                if value.starts_with("--") && is_followed_by_colon(parser) {
                     is_custom_property_value = true;
                 }
             }
