@@ -48,6 +48,36 @@ mod passing {
         assert_eq!(result[1].name, "USER_TOKEN");
         assert_eq!(result[1].value, "out");
     }
+
+    #[test]
+    fn http_only_cookies() {
+        let file_contents = "# Netscape HTTP Cookie File\n\
+            # A comment\n\
+            #HttpOnly_.example.com\tTRUE\t/\tTRUE\t0\tSESSION\tabc\n";
+        let result = cookies::parse_cookie_file_contents(file_contents).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].domain, ".example.com");
+        assert!(result[0].include_subdomains);
+        assert!(result[0].https_only);
+        assert_eq!(result[0].name, "SESSION");
+        assert_eq!(result[0].value, "abc");
+    }
+
+    #[test]
+    fn unusual_expiration_times() {
+        for (expires, expected) in [
+            ("", Some(0)),
+            ("-1", Some(0)),
+            ("1893456000.123456", Some(1893456000)),
+            ("never", None),
+        ] {
+            let file_contents = format!(
+                "# Netscape HTTP Cookie File\nexample.com\tFALSE\t/\tFALSE\t{expires}\tA\tb\n"
+            );
+            let result = cookies::parse_cookie_file_contents(&file_contents).unwrap();
+            assert_eq!(result.first().map(|cookie| cookie.expires), expected);
+        }
+    }
 }
 
 //  ███████╗ █████╗ ██╗██╗     ██╗███╗   ██╗ ██████╗
