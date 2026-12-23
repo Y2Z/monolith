@@ -523,7 +523,8 @@ pub fn process_css(
             Token::Ident(ref value) => {
                 curr_rule = "".to_string();
                 curr_prop = value.to_string();
-                result.push_str(&format_ident(value));
+                // As written: serializing it again could lose what separates escapes from what follows
+                result.push_str(parser.slice_from(token_offset));
                 // Names of elements can't start with "-", this can only be a custom property
                 if curr_prop.starts_with("--") && is_followed_by_colon(parser) {
                     is_custom_property_value = true;
@@ -539,10 +540,7 @@ pub fn process_css(
                 result.push('@');
                 result.push_str(value);
             }
-            Token::Hash(ref value) => {
-                result.push('#');
-                result.push_str(value);
-            }
+            Token::Hash(_) => result.push_str(parser.slice_from(token_offset)),
             Token::QuotedString(ref value) => {
                 if curr_rule == "import" {
                     // Reset current at-rule value
@@ -611,44 +609,15 @@ pub fn process_css(
                     result.push_str(format_quoted_string(value).as_str());
                 }
             }
-            Token::Number {
-                ref has_sign,
-                ref value,
-                ..
-            } => {
-                if *has_sign && *value >= 0. {
-                    result.push('+');
-                }
-                result.push_str(&value.to_string())
-            }
-            Token::Percentage {
-                ref has_sign,
-                ref unit_value,
-                ..
-            } => {
-                if *has_sign && *unit_value >= 0. {
-                    result.push('+');
-                }
-                result.push_str(&(unit_value * 100.0).to_string());
-                result.push('%');
-            }
-            Token::Dimension {
-                ref has_sign,
-                ref value,
-                ref unit,
-                ..
-            } => {
-                if *has_sign && *value >= 0. {
-                    result.push('+');
-                }
-                result.push_str(&value.to_string());
-                result.push_str(unit.as_ref());
+            // As written: parsed values are of limited precision, and ones like the "1E00" of
+            // "U+1E00-1E9F" aren't even meant to be numbers
+            Token::Number { .. } | Token::Percentage { .. } | Token::Dimension { .. } => {
+                result.push_str(parser.slice_from(token_offset));
             }
             // #selector, #id...
-            Token::IDHash(ref value) => {
+            Token::IDHash(_) => {
                 curr_rule = "".to_string();
-                result.push('#');
-                result.push_str(&format_ident(value));
+                result.push_str(parser.slice_from(token_offset));
             }
             // url()
             Token::UnquotedUrl(ref value) => {

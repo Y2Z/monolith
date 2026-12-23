@@ -522,6 +522,50 @@ mod passing {
     }
 
     #[test]
+    fn numbers_stay_as_written() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            @font-face {\n    \
+                unicode-range: U+0100-02BA, U+1E00-1E9F, U+1EF2-1EFF, U+4??;\n\
+            }\n\
+            \n\
+            p {\n    \
+                margin: -.5em +1.50px 1e3px 0;\n    \
+                opacity: .10;\n    \
+                width: 33.3333333333%;\n    \
+                z-index: 2147483647;\n\
+            }\n\
+            ";
+
+        assert_eq!(embed_css(&mut session, &document_url, CSS), CSS);
+    }
+
+    #[test]
+    fn escapes_stay_as_written() {
+        let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session: Session = Session::new(None, None, options).unwrap();
+
+        const CSS: &str = "\
+            .\\31  b, #\\31  b, #a\\:b, .w-1\\.5 {\n    \
+                color: #\\66 ff;\n    \
+                background: element(#1\\.5);\n\
+            }\n\
+            ";
+
+        assert_eq!(embed_css(&mut session, &document_url, CSS), CSS);
+    }
+
+    #[test]
     fn transform_percentages_and_degrees() {
         let document_url: Url = Url::parse("https://doesntmatter.local/").unwrap();
         let options = MonolithOptions {
@@ -784,7 +828,7 @@ mod passing {
         const CSS_OUT: &str = "\
             div#p>svg>foreignObject>section:not(\\9) {\n\
                 width: 300px;\n\
-                width: 500px\t;\n\
+                width: 500px\\9;\n\
             }\n\
             ";
 
