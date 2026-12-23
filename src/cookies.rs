@@ -87,7 +87,15 @@ fn parse_expiration_time(value: &str) -> Option<u64> {
     if value.is_empty() {
         return Some(0);
     }
-    let seconds = value.split_once('.').map_or(value, |(seconds, _)| seconds);
+    let seconds = match value.split_once('.') {
+        Some((seconds, fraction))
+            if !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            seconds
+        }
+        Some(_) => return None,
+        None => value,
+    };
 
     seconds
         .parse::<i64>()

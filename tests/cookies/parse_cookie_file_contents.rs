@@ -69,6 +69,9 @@ mod passing {
             ("", Some(0)),
             ("-1", Some(0)),
             ("1893456000.123456", Some(1893456000)),
+            ("1893456000.abc", None),
+            ("1893456000.", None),
+            ("1893456000.1.2", None),
             ("never", None),
         ] {
             let file_contents = format!(
