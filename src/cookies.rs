@@ -51,10 +51,17 @@ impl Cookie {
 
                 // Check host
                 if let Some(url_host) = url.host_str() {
-                    if self.domain.starts_with(".") && self.include_subdomains {
-                        if !url_host.to_lowercase().ends_with(&self.domain)
-                            && !url_host
-                                .eq_ignore_ascii_case(&self.domain[1..self.domain.len() - 1])
+                    if let Some(domain) = self
+                        .domain
+                        .strip_prefix('.')
+                        .filter(|domain| self.include_subdomains && !domain.is_empty())
+                    {
+                        // Either the domain itself, or anything that's a part of it
+                        let url_host = url_host.to_lowercase();
+                        let domain = domain.to_lowercase();
+                        if !url_host
+                            .strip_suffix(&domain)
+                            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
                         {
                             return false;
                         }
@@ -66,9 +73,10 @@ impl Cookie {
                 }
 
                 // Check path
-                if !url.path().eq_ignore_ascii_case(&self.path)
-                    && !url.path().starts_with(&self.path)
-                {
+                // (https://www.rfc-editor.org/rfc/rfc6265#section-5.1.4)
+                if !url.path().strip_prefix(&self.path).is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with('/') || self.path.ends_with('/')
+                }) {
                     return false;
                 }
             }
