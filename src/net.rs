@@ -1945,7 +1945,7 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
                         }
                     }
                 }
-                "body" => {
+                "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" => {
                     if !options.remove_images
                         && let Some(background) = get_node_attr(node, "background")
                     {

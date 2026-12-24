@@ -1525,4 +1525,43 @@ mod passing {
             "{output}"
         );
     }
+
+    #[test]
+    fn embeds_table_background_attributes() {
+        let url = Url::parse("https://example.com/").unwrap();
+
+        for remove_images in [false, true] {
+            let mut session = Session::new(
+                None,
+                None,
+                MonolithOptions {
+                    remove_images,
+                    silent: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            session.add_asset(
+                &url.join("bg.gif").unwrap(),
+                &b"GIF89a".to_vec(),
+                "image/gif".to_string(),
+                "".to_string(),
+            );
+
+            let html = "<table background=\"bg.gif\">\
+                <thead background=\"bg.gif\"><tr><th background=\"bg.gif\"></th></tr></thead>\
+                <tbody background=\"bg.gif\"><tr background=\"bg.gif\">\
+                <td background=\"bg.gif\"></td><td background=\"\"></td></tr></tbody>\
+                <tfoot background=\"bg.gif\"></tfoot></table>";
+            let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+            html::walk(&mut session, &url, &dom.document);
+
+            let output = serialized(&dom);
+            let embedded = output
+                .matches("background=\"data:image/gif,GIF89a\"")
+                .count();
+            assert_eq!(embedded, if remove_images { 0 } else { 7 }, "{output}");
+            assert_eq!(output.matches("background=").count(), embedded, "{output}");
+        }
+    }
 }
