@@ -2303,20 +2303,19 @@ fn walk_node(
                         }
                     }
                 }
-                "body" => {
-                    // Read and remember background attribute value of this BODY node
-                    if let Some(body_attr_background_value) = get_node_attr(node, "background") {
-                        // Remove background BODY node attribute by default
+                "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" => {
+                    // Read and remember background attribute value of this node
+                    if let Some(attr_background_value) = get_node_attr(node, "background") {
+                        // Remove background attribute by default
                         set_node_attr(node, "background", None);
 
-                        if !session.options.remove_images && !body_attr_background_value.is_empty()
-                        {
+                        if !session.options.remove_images && !attr_background_value.is_empty() {
                             retrieve_and_embed_asset(
                                 session,
                                 document_url,
                                 node,
                                 "background",
-                                &body_attr_background_value,
+                                &attr_background_value,
                             );
                         }
                     }
