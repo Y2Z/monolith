@@ -6,8 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+#[cfg(feature = "gui")]
+use clap::CommandFactory;
 use clap::Parser;
 use tempfile::{Builder, NamedTempFile};
+
+use crate::config;
 
 #[cfg(feature = "browser")]
 use monolith::browser;
@@ -56,6 +60,10 @@ struct Cli {
     #[arg(short = 'B', long)]
     browser: bool,
 
+    /// Read default options from given config file (use "" or /dev/null to ignore defaults)
+    #[arg(short = 'c', long, value_name = "monolith.conf")]
+    config: Option<String>,
+
     /// Specify cookie file
     #[arg(short = 'C', long, value_name = "cookies.txt")]
     cookie_file: Option<String>,
@@ -74,7 +82,7 @@ struct Cli {
 
     /// Set output format: HTML (default), MHTML, WARC, or WARCGZ (WARC compressed record by record)
     #[arg(short = 'F', long, value_name = "HTML")]
-    format: Option<MonolithOutputFormat>,
+    output_format: Option<MonolithOutputFormat>,
 
     /// Remove fonts
     #[arg(short = 'f', long)]
@@ -141,11 +149,12 @@ struct Cli {
     wipe_elements: Vec<String>,
 
     /// Only retrieve assets from domains specified with --domain
-    #[arg(short = 'W', long, requires = "domains")]
+    #[arg(short = 'W', long)]
     whitelist: bool,
 
     /// URLs or file paths, use - for STDIN; links between them lead to files they get saved in
-    #[arg(required = true, value_name = "TARGETS")]
+    #[cfg_attr(not(feature = "gui"), arg(required = true))]
+    #[arg(value_name = "TARGETS")]
     targets: Vec<String>,
 }
 
@@ -265,49 +274,160 @@ fn read_stdin() -> Vec<u8> {
 }
 
 pub(crate) fn run() {
+    #[cfg(target_os = "macos")]
+    let cli = {
+        let mut args = std::env::args_os();
+        let program = args.next();
+        let filtered = args.filter(|arg| arg.to_str().is_none_or(|s| !s.starts_with("-psn_")));
+        Cli::parse_from(program.into_iter().chain(filtered))
+    };
+    #[cfg(not(target_os = "macos"))]
     let cli = Cli::parse();
+
+    #[cfg(feature = "gui")]
+    if cli.targets.is_empty() && !crate::has_display() {
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "the following required arguments were not provided:\n  <TARGETS>...",
+            )
+            .exit();
+    }
+
+    let loaded = match &cli.config {
+        Some(path) => config::load_from(path),
+        None => config::load_default(),
+    };
+    let mut cfg = match loaded {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            if !cli.quiet {
+                print_error_message(&format!("Error: {}", error));
+            }
+            process::exit(1);
+        }
+    };
+
+    let merge_list = |target: &mut Option<Vec<String>>, extra: Vec<String>| {
+        if !extra.is_empty() {
+            target.get_or_insert_with(Vec::new).extend(extra);
+        }
+    };
+    if cli.base_url.is_some() {
+        cfg.base_url = cli.base_url;
+    }
+    if cli.browser {
+        cfg.browser = Some(true);
+    }
+    if cli.cookie_file.is_some() {
+        cfg.cookie_file = cli.cookie_file;
+    }
+    merge_list(&mut cfg.domains, cli.domains);
+    if cli.encoding.is_some() {
+        cfg.encoding = cli.encoding;
+    }
+    if cli.output_format.is_some() {
+        cfg.output_format = cli.output_format;
+    }
+    merge_list(&mut cfg.headers, cli.headers);
+    if cli.ignore_errors {
+        cfg.ignore_errors = Some(true);
+    }
+    if cli.insecure {
+        cfg.insecure = Some(true);
+    }
+    if cli.isolate {
+        cfg.isolate = Some(true);
+    }
+    if cli.output.is_some() {
+        cfg.output = cli.output;
+    }
+    if cli.quiet {
+        cfg.quiet = Some(true);
+    }
+    merge_list(&mut cfg.remove_elements, cli.remove_elements);
+    if cli.remove_fonts {
+        cfg.remove_fonts = Some(true);
+    }
+    if cli.remove_images {
+        cfg.remove_images = Some(true);
+    }
+    if cli.remove_js {
+        cfg.remove_js = Some(true);
+    }
+    if cli.remove_styles {
+        cfg.remove_styles = Some(true);
+    }
+    if cli.simplify {
+        cfg.simplify = Some(true);
+    }
+    if cli.timeout.is_some() {
+        cfg.timeout = cli.timeout;
+    }
+    if cli.unwrap_noscript {
+        cfg.unwrap_noscript = Some(true);
+    }
+    if cli.user_agent.is_some() {
+        cfg.user_agent = cli.user_agent;
+    }
+    if cli.whitelist {
+        cfg.whitelist = Some(true);
+    }
+    merge_list(&mut cfg.wipe_elements, cli.wipe_elements);
+
+    #[cfg(feature = "gui")]
+    if cli.targets.is_empty() {
+        crate::run_gui(cfg, cli.archives);
+        return;
+    }
+
     let cookie_file_path;
     let mut exit_code = 0;
     let mut options: MonolithOptions = MonolithOptions::default();
     let destination;
+    let browser_enabled = cfg.browser.unwrap_or(false);
 
     // Process the command
     {
-        options.base_url = cli.base_url;
         #[cfg(feature = "browser")]
         {
-            options.browser = cli.browser;
-            options.browser_user_agent = cli.user_agent.clone();
+            options.browser = browser_enabled;
+            options.browser_user_agent = cfg.user_agent.clone();
+            cfg.apply_browser_options(&mut options);
         }
-        options.encoding = cli.encoding;
-        if !cli.domains.is_empty() {
-            options.domains = Some(cli.domains);
+        options.base_url = cfg.base_url;
+        options.encoding = cfg.encoding;
+        if let Some(domains) = cfg.domains
+            && !domains.is_empty()
+        {
+            options.domains = Some(domains);
         }
-        options.whitelist_domains = cli.whitelist;
-        options.ignore_errors = cli.ignore_errors;
-        options.insecure = cli.insecure;
-        options.isolate = cli.isolate;
-        options.remove_styles = cli.remove_styles;
-        options.remove_fonts = cli.remove_fonts;
-        options.remove_images = cli.remove_images;
-        options.remove_js = cli.remove_js;
-        options.output_format = cli.format.unwrap_or_default();
-        options.simplify = cli.simplify;
-        options.remove_elements = cli.remove_elements;
-        options.wipe_elements = cli.wipe_elements;
-        options.silent = cli.quiet;
-        options.timeout = cli.timeout.unwrap_or(DEFAULT_NETWORK_TIMEOUT);
+        options.whitelist_domains = cfg.whitelist.unwrap_or(false);
+        options.ignore_errors = cfg.ignore_errors.unwrap_or(false);
+        options.insecure = cfg.insecure.unwrap_or(false);
+        options.isolate = cfg.isolate.unwrap_or(false);
+        options.remove_styles = cfg.remove_styles.unwrap_or(false);
+        options.remove_fonts = cfg.remove_fonts.unwrap_or(false);
+        options.remove_images = cfg.remove_images.unwrap_or(false);
+        options.remove_js = cfg.remove_js.unwrap_or(false);
+        options.output_format = cfg.output_format.unwrap_or_default();
+        options.simplify = cfg.simplify.unwrap_or(false);
+        options.remove_elements = cfg.remove_elements.unwrap_or_default();
+        options.wipe_elements = cfg.wipe_elements.unwrap_or_default();
+        options.silent = cfg.quiet.unwrap_or(false);
+        options.timeout = cfg.timeout.unwrap_or(DEFAULT_NETWORK_TIMEOUT);
         options.threads = 30;
-        options.unwrap_noscript = cli.unwrap_noscript;
-        if cli.user_agent.is_none() {
+        options.unwrap_noscript = cfg.unwrap_noscript.unwrap_or(false);
+        if cfg.user_agent.is_none() {
             options.user_agent = Some(DEFAULT_USER_AGENT.to_string());
         } else {
-            options.user_agent = cli.user_agent;
+            options.user_agent = cfg.user_agent;
         }
 
-        cookie_file_path = cli.cookie_file;
-        destination = cli.output.clone();
+        cookie_file_path = cfg.cookie_file;
+        destination = cfg.output;
     }
+    let raw_headers = cfg.headers.unwrap_or_default();
 
     // Set up cache (attempt to create temporary file)
     let temp_cache_file: Option<NamedTempFile> = Builder::new().prefix("monolith-").tempfile().ok();
@@ -383,20 +503,26 @@ pub(crate) fn run() {
     };
 
     // The option is always there, builds that can't do what it asks for say so
-    if cli.browser && cfg!(not(feature = "browser")) {
+    if browser_enabled && cfg!(not(feature = "browser")) {
         exit(
             "this build of monolith has no browser support",
             temp_cache_file,
         );
     }
-    for raw_header in &cli.headers {
+    if options.whitelist_domains && options.domains.is_none() {
+        exit(
+            "--whitelist requires at least one domain (via -d/--domain or domains in config)",
+            temp_cache_file,
+        );
+    }
+    for raw_header in &raw_headers {
         match parse_header(raw_header) {
             Ok(header) => options.headers.push(header),
             Err(error) => exit(&error, temp_cache_file),
         }
     }
     let stdin_count = cli.targets.iter().filter(|target| *target == "-").count();
-    if cli.browser && stdin_count > 0 {
+    if browser_enabled && stdin_count > 0 {
         exit("browser can't be used with STDIN", temp_cache_file);
     }
     if stdin_count > 1 {
@@ -419,7 +545,7 @@ pub(crate) fn run() {
         Err(error) => exit(&error.to_string(), temp_cache_file),
     };
     if !archives.is_empty() {
-        if cli.browser {
+        if browser_enabled {
             exit(
                 "browser would go online, archives are all there is with -a",
                 temp_cache_file,

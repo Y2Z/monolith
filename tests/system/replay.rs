@@ -130,7 +130,8 @@ fn freezes_for_mhtml() {
     with_each_browser(|browser| {
         let server = app();
 
-        let output = Workspace::new(browser).render(&server.url("/"), &["--format", "mhtml"]);
+        let output =
+            Workspace::new(browser).render(&server.url("/"), &["--output-format", "mhtml"]);
 
         assert!(!output.contains("data-monolith-url"));
     });
@@ -472,7 +473,7 @@ fn saves_what_it_takes_to_replay_as_warc() {
             ("/data.json", "application/json", b"{\"value\":\"fetched\"}"),
         ]);
         let workspace = Workspace::new(browser);
-        let saved = workspace.save(&server.url("/"), &["--format", "warc"]);
+        let saved = workspace.save(&server.url("/"), &["--output-format", "warc"]);
         let warc = std::fs::read(&saved).unwrap();
         let requests = server.requests().len();
 
@@ -529,7 +530,7 @@ fn what_got_redirected_can_be_found_where_it_was_asked_for() {
         let workspace = Workspace::new(browser);
 
         for format in ["html", "warc"] {
-            let saved = workspace.save(&server.url("/"), &["--format", format]);
+            let saved = workspace.save(&server.url("/"), &["--output-format", format]);
             let saved = match format {
                 "warc" => workspace.unpack("page.warc", &std::fs::read(&saved).unwrap()),
                 _ => saved,

@@ -22,6 +22,7 @@ include = [
     "build.rs",
     "assets/icon/icon-128.png",
     "assets/icon/icon.ico",
+    "assets/monolith.conf",
     "assets/scripts/replay.js",
     "man/monolith.1",
 ]

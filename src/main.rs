@@ -5,11 +5,13 @@
 
 #[cfg(feature = "cli")]
 mod cli;
+#[cfg(any(feature = "cli", feature = "gui"))]
+mod config;
 #[cfg(feature = "gui")]
 mod gui;
 
 #[cfg(all(feature = "gui", feature = "cli"))]
-fn has_display() -> bool {
+pub(crate) fn has_display() -> bool {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         true
@@ -21,44 +23,29 @@ fn has_display() -> bool {
     }
 }
 
-#[cfg(all(feature = "gui", feature = "cli"))]
-fn has_cli_args() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        std::env::args_os()
-            .skip(1)
-            .any(|arg| arg.to_str().is_none_or(|s| !s.starts_with("-psn_")))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        std::env::args_os().nth(1).is_some()
-    }
-}
-
 #[cfg(feature = "gui")]
-fn run_gui() {
-    if let Err(error) = gui::run() {
+pub(crate) fn run_gui(config: config::Config, archives: Vec<String>) {
+    if let Err(error) = gui::run(config, archives) {
         monolith::core::print_error_message(&format!("Error: {}", error));
         std::process::exit(1);
     }
 }
 
 fn main() {
-    #[cfg(all(feature = "gui", feature = "cli"))]
+    #[cfg(feature = "cli")]
     {
-        if !has_cli_args() && has_display() {
-            run_gui();
-        } else {
-            cli::run();
-        }
+        cli::run();
     }
     #[cfg(all(feature = "gui", not(feature = "cli")))]
     {
-        run_gui();
-    }
-    #[cfg(all(feature = "cli", not(feature = "gui")))]
-    {
-        cli::run();
+        let config = match config::load_default() {
+            Ok(config) => config,
+            Err(error) => {
+                monolith::core::print_error_message(&format!("Error: {}", error));
+                config::Config::default()
+            }
+        };
+        run_gui(config, vec![]);
     }
     #[cfg(not(any(feature = "cli", feature = "gui")))]
     {
