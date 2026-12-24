@@ -11,8 +11,9 @@ bundles a web page together with its stylesheets, images, fonts, scripts,
 frames, and other assets into a single self-contained file.
 When built with GUI support, invoking
 .B monolith
-with no arguments opens the graphical interface (falling back to CLI usage
-information when no display is available).
+with no targets opens the graphical interface pre-populated with any
+configuration file and CLI options (falling back to CLI usage information when
+no display is available).
 .PP
 Each entry in
 .I TARGETS
@@ -67,6 +68,16 @@ and
 .B ENVIRONMENT
 below.
 .TP
+.BR \-c ", " \-\-config " " \fImonolith.conf\fR
+Read default options from the given configuration file instead of the default
+one.
+Pass an empty string
+.RB ( \-c\ "" )
+or
+.I /dev/null
+.RB ( NUL
+on Windows) to ignore any default configuration file.
+.TP
 .BR \-C ", " \-\-cookie\-file " " \fIcookies.txt\fR
 Read cookies from a Netscape HTTP Cookie File.
 Expired cookies are ignored, and matching cookies are sent according to their
@@ -89,7 +100,7 @@ Ignore network and HTTP status errors when retrieving assets.
 Enforce a custom output character encoding (e.g.\&
 .IR UTF\-8 ).
 .TP
-.BR \-F ", " \-\-format " " \fIformat\fR
+.BR \-F ", " \-\-output\-format " " \fIformat\fR
 Set the output format:
 .B HTML
 (default),
@@ -216,10 +227,11 @@ May be given more than once.
 .TP
 .BR \-W ", " \-\-whitelist
 Only retrieve assets from domains specified with
-.BR \-d / \-\-domain .
-Requires at least one
-.B \-d
-option.
+.BR \-d / \-\-domain
+or
+.B domains
+in the configuration file.
+Requires at least one domain.
 .TP
 .BR \-h ", " \-\-help
 Print usage information and exit.
@@ -268,6 +280,84 @@ headlessly, the browser reopens in a visible window and waits for you to solve
 it (unless
 .B MONOLITH_BROWSER_NO_WINDOW
 is set).
+.SH CONFIGURATION
+Unless overridden with
+.BR \-c ,
+.B monolith
+reads default options (read-only for both CLI and GUI) from:
+.TP
+Linux, BSD, macOS
+.I $XDG_CONFIG_HOME/monolith/monolith.conf
+(falling back to
+.IR ~/.config/monolith/monolith.conf )
+.TP
+Windows
+.I %LOCALAPPDATA%\\Monolith\\monolith.conf
+.PP
+Lines use
+.I key = value
+syntax; blank lines and lines starting with
+.B #
+are ignored.
+Booleans accept
+.BR true / false
+(or
+.BR yes / no ,
+.BR 1 / 0 ,
+.BR on / off ).
+List options
+.RB ( domains ,
+.BR headers ,
+.BR remove_elements ,
+and
+.BR wipe_elements )
+use whitespace- or newline-separated
+.B [ ... ]
+blocks (quote items that contain spaces,
+.BR # ,
+or
+.BR ] );
+.B #
+comments are allowed inside lists.
+If a key appears more than once, the later value overrides the earlier one.
+Supported keys:
+.BR base_url ,
+.BR browser ,
+.BR browser_color_scheme ,
+.BR browser_disable_js ,
+.BR browser_no_window ,
+.BR browser_scroll_limit ,
+.BR browser_unsafe_replay ,
+.BR browser_viewport ,
+.BR cookie_file ,
+.BR domains ,
+.BR encoding ,
+.BR headers ,
+.BR ignore_errors ,
+.BR insecure ,
+.BR isolate ,
+.BR output ,
+.BR output_format ,
+.BR quiet ,
+.BR remove_elements ,
+.BR remove_fonts ,
+.BR remove_images ,
+.BR remove_js ,
+.BR remove_styles ,
+.BR simplify ,
+.BR timeout ,
+.BR unwrap_noscript ,
+.BR user_agent ,
+.BR whitelist ,
+and
+.BR wipe_elements .
+.PP
+Precedence is built-in defaults, then configuration file, then
+.B MONOLITH_BROWSER_*
+environment variables, then CLI flags (CLI list flags append to list options
+from the configuration file).
+A commented reference configuration file is provided at
+.IR assets/monolith.conf .
 .SH ENVIRONMENT
 .TP
 .B MONOLITH_BROWSER

@@ -19,15 +19,18 @@ use tempfile::{Builder, NamedTempFile};
 #[cfg(feature = "browser")]
 use monolith::browser;
 use monolith::cache::Cache;
+use monolith::cookies::{Cookie, parse_cookie_file_contents};
 use monolith::core::{
     DEFAULT_TARGET_CONCURRENCY, MonolithError, MonolithOptions, MonolithOutputFormat,
     create_monolithic_document, create_output_file, format_output_path, output_file_pattern,
     parse_target, probe_target, read_archives, run_parallel_by_host, scaled_session_threads,
     target_host_key, untitled_name,
 };
-use monolith::net::{Credentials, PrefetchProgress};
+use monolith::net::{Credentials, PrefetchProgress, parse_header};
 use monolith::session::{Records, Session};
 use monolith::url::Url;
+
+use crate::config::Config;
 
 const BORDER_GRAY: u8 = 0x22;
 const BUTTON_ACTIVE_GRAY: u8 = 0xBB; // Fill of pressed buttons
@@ -274,6 +277,23 @@ impl OutputFormat {
             OutputFormat::WarcGz => MonolithOutputFormat::WARCGZ,
         }
     }
+
+    fn from_monolith(format: MonolithOutputFormat) -> Self {
+        match format {
+            MonolithOutputFormat::HTML => OutputFormat::Html,
+            MonolithOutputFormat::MHTML => OutputFormat::Mhtml,
+            MonolithOutputFormat::WARC => OutputFormat::Warc,
+            MonolithOutputFormat::WARCGZ => OutputFormat::WarcGz,
+        }
+    }
+}
+
+fn match_output_encoding(label: &str) -> Option<&'static str> {
+    let canonical = Encoding::for_label(label.as_bytes()).map(Encoding::name);
+    OUTPUT_ENCODINGS.iter().copied().find(|&candidate| {
+        candidate.eq_ignore_ascii_case(label)
+            || canonical.is_some_and(|name| candidate.eq_ignore_ascii_case(name))
+    })
 }
 
 /// What a file dialog is open for
@@ -1169,6 +1189,7 @@ struct MonolithApp {
     progress: Arc<JobProgress>,                    // Of the pages being saved
     job_targets: Vec<u64>,                         // Tags of what's being saved, in order
     outcomes: HashMap<u64, TargetResult>,          // Of the targets that are done
+    base_config: Config,                           // Read-only defaults from monolith.conf / CLI
 }
 
 impl Default for MonolithApp {
@@ -1202,7 +1223,65 @@ impl Default for MonolithApp {
             progress: Arc::default(),
             job_targets: vec![],
             outcomes: HashMap::new(),
+            base_config: Config::default(),
         }
+    }
+}
+
+impl MonolithApp {
+    fn from_config(config: Config, initial_archives: Vec<String>) -> Self {
+        let mut app = Self::default();
+        if let Some(output) = &config.output
+            && !output.is_empty()
+            && output != "-"
+        {
+            app.output_path = output.clone();
+        }
+        if let Some(format) = &config.output_format {
+            app.output_format = OutputFormat::from_monolith(format.clone());
+        }
+        if let Some(encoding) = &config.encoding {
+            app.output_encoding = match_output_encoding(encoding);
+        }
+        if let Some(remove_fonts) = config.remove_fonts {
+            app.keep_fonts = !remove_fonts;
+        }
+        if let Some(remove_images) = config.remove_images {
+            app.keep_images = !remove_images;
+        }
+        if let Some(remove_js) = config.remove_js {
+            app.keep_scripts = !remove_js;
+        }
+        if let Some(remove_styles) = config.remove_styles {
+            app.keep_styles = !remove_styles;
+        }
+        #[cfg(feature = "browser")]
+        if let Some(browser) = config.browser {
+            app.browser = browser;
+        }
+        if let Some(isolate) = config.isolate {
+            app.isolate = isolate;
+        }
+        if let Some(unwrap_noscript) = config.unwrap_noscript {
+            app.unwrap_noscript = unwrap_noscript;
+        }
+        if let Some(simplify) = config.simplify {
+            app.simplify = simplify;
+        }
+        if let Some(ignore_errors) = config.ignore_errors {
+            app.ignore_errors = ignore_errors;
+        }
+        if let Some(insecure) = config.insecure {
+            app.insecure = insecure;
+        }
+        if let Some(timeout) = config.timeout {
+            app.timeout = timeout.clamp(TIMEOUT_MIN, TIMEOUT_MAX);
+        }
+        for archive in initial_archives {
+            app.archives.add(&archive);
+        }
+        app.base_config = config;
+        app
     }
 }
 
@@ -1223,7 +1302,7 @@ fn clean_up() {
     }
 }
 
-pub(crate) fn run() -> eframe::Result {
+pub(crate) fn run(config: Config, initial_archives: Vec<String>) -> eframe::Result {
     let _ = ctrlc::set_handler(|| {
         clean_up();
         process::exit(INTERRUPTED_EXIT_CODE);
@@ -1250,7 +1329,7 @@ pub(crate) fn run() -> eframe::Result {
     eframe::run_native(
         &program_name,
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             // Stick to the dark theme, otherwise a light system theme would discard these colors
             set_font_sizes(&cc.egui_ctx);
             cc.egui_ctx.set_theme(egui::Theme::Dark);
@@ -1258,7 +1337,7 @@ pub(crate) fn run() -> eframe::Result {
                 .options_mut(|options| options.zoom_with_keyboard = false); // The window has a fixed size
             cc.egui_ctx
                 .set_visuals_of(egui::Theme::Dark, black_visuals());
-            Ok(Box::<MonolithApp>::default())
+            Ok(Box::new(MonolithApp::from_config(config, initial_archives)))
         }),
     )
 }
@@ -1833,17 +1912,45 @@ fn focus_at_end(ui: &egui::Ui, field: &egui::Response, text: &str) {
 impl MonolithApp {
     fn start(&mut self, ctx: &egui::Context) {
         let mut options: MonolithOptions = MonolithOptions {
+            base_url: self.base_config.base_url.clone(),
             ignore_errors: self.ignore_errors,
             insecure: self.insecure,
             timeout: self.timeout,
             silent: true,
             ..Default::default()
         };
+        if let Some(user_agent) = &self.base_config.user_agent {
+            options.user_agent = Some(user_agent.clone());
+            #[cfg(feature = "browser")]
+            {
+                options.browser_user_agent = Some(user_agent.clone());
+            }
+        }
+        if let Some(domains) = &self.base_config.domains
+            && !domains.is_empty()
+        {
+            options.domains = Some(domains.clone());
+        }
+        options.whitelist_domains =
+            self.base_config.whitelist.unwrap_or(false) && options.domains.is_some();
+        if let Some(headers) = &self.base_config.headers {
+            for raw in headers {
+                if let Ok(header) = parse_header(raw) {
+                    options.headers.push(header);
+                }
+            }
+        }
         if !self.keep_media {
             options.remove_elements = vec!["audio".to_string(), "video".to_string()];
         }
+        if let Some(remove) = &self.base_config.remove_elements {
+            options.remove_elements.extend(remove.iter().cloned());
+        }
         if !self.keep_frames {
             options.wipe_elements = vec!["frame".to_string(), "iframe".to_string()];
+        }
+        if let Some(wipe) = &self.base_config.wipe_elements {
+            options.wipe_elements.extend(wipe.iter().cloned());
         }
         options.remove_fonts = !self.keep_fonts;
         options.remove_images = !self.keep_images;
@@ -1869,7 +1976,9 @@ impl MonolithApp {
         {
             // Browsers would go online, archives are all there is with them
             options.browser = self.browser && archive_paths.is_empty();
+            self.base_config.apply_browser_options(&mut options);
         }
+        let cookie_file = self.base_config.cookie_file.clone();
         let concurrency = targets.len().clamp(1, DEFAULT_TARGET_CONCURRENCY);
         options.isolate = self.isolate;
         options.threads = scaled_session_threads(30, concurrency);
@@ -1926,16 +2035,40 @@ impl MonolithApp {
                     .map(|file| file.path().display().to_string()),
             );
 
+            let mut cookies: Option<Vec<Cookie>> = None;
+            let mut prep_error: Option<String> = None;
+            if let Some(path) = &cookie_file {
+                match fs::read_to_string(path) {
+                    Ok(contents) => match parse_cookie_file_contents(&contents) {
+                        Ok(parsed) => cookies = Some(parsed),
+                        Err(_) => {
+                            prep_error = Some(format!(
+                                "could not parse specified cookie file \"{}\"",
+                                path
+                            ));
+                        }
+                    },
+                    Err(_) => {
+                        prep_error =
+                            Some(format!("could not read specified cookie file \"{}\"", path));
+                    }
+                }
+            }
+
             // Pages get taken from archives, if there are any (same as -a)
             let mut raw_archives: Vec<Vec<u8>> = vec![];
-            let mut archive_error: Option<String> = None;
-            for path in &archive_paths {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                match fs::read(path) {
-                    Ok(data) => raw_archives.push(data),
-                    Err(error) => archive_error = Some(format!("could not read {path}: {error}")),
+            let mut archive_error: Option<String> = prep_error;
+            if archive_error.is_none() {
+                for path in &archive_paths {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match fs::read(path) {
+                        Ok(data) => raw_archives.push(data),
+                        Err(error) => {
+                            archive_error = Some(format!("could not read {path}: {error}"));
+                        }
+                    }
                 }
             }
             let archives = match archive_error {
@@ -1947,7 +2080,8 @@ impl MonolithApp {
             let new_session = |archives: &[Arc<Vec<u8>>],
                                target_cancel: Arc<AtomicBool>|
              -> Result<Session, MonolithError> {
-                let mut session = Session::new(Some(cache.clone()), None, options.clone())?;
+                let mut session =
+                    Session::new(Some(cache.clone()), cookies.clone(), options.clone())?;
                 session.set_cancel(target_cancel);
                 if !archives.is_empty() {
                     session.use_archives(archives);
