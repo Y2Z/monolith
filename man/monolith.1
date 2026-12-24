@@ -22,7 +22,8 @@ may be an HTTP(S) URL, a
 URL, a local HTML/MHTML/WARC/HAR/WebArchive file path, or
 .B \-
 to read HTML from standard input.
-When several targets are given, each document is saved into its own file and
+When several targets are given, each document is saved into its own file; with
+.BR \-l / \-\-interlink ,
 links between them are rewritten to point to those local files so they can be
 browsed offline.
 When saving to WARC or WARCGZ, all targets are written into a single archive.
@@ -157,6 +158,11 @@ saves a frozen copy of the rendered DOM without scripts.
 .TP
 .BR \-k ", " \-\-insecure
 Accept invalid X.509 (TLS) certificates.
+.TP
+.BR \-l ", " \-\-interlink
+Rewrite links between targets saved in the same run so they point to each
+other's local output files for offline browsing (HTML and MHTML outputs;
+off by default).
 .TP
 .BR \-n ", " \-\-unwrap\-noscript
 Replace
@@ -335,6 +341,7 @@ Supported keys:
 .BR headers ,
 .BR ignore_errors ,
 .BR insecure ,
+.BR interlink ,
 .BR isolate ,
 .BR output ,
 .BR output_format ,
@@ -470,7 +477,7 @@ Save several pages into a directory with offline links between them:
 .PP
 .RS
 .EX
-monolith https://example.com/ https://example.com/about \-o saved/
+monolith \-l https://example.com/ https://example.com/about \-o saved/
 .EE
 .RE
 .PP

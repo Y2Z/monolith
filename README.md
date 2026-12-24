@@ -135,7 +135,7 @@ chromium \
 ```
 
 
-Results get saved into files named after the pages' titles. Several targets can be given at once: each one gets a file of its own, and links between them lead to those files, so that they can be browsed without going online. With `-F WARC` (or `WARCGZ`), all of them go into a single archive.
+Results get saved into files named after the pages' titles. Several targets can be given at once: each one gets a file of its own, and with `-l` (`--interlink`), links between them lead to those files so that they can be browsed without going online. With `-F WARC` (or `WARCGZ`), all of them go into a single archive.
 
 Builds with GUI support (`--features gui`) open the graphical interface when launched with no targets (applying any config file and CLI flags as initial settings), and run in CLI mode when given targets.
 
@@ -161,6 +161,7 @@ Builds with GUI support (`--features gui`) open the graphical interface when lau
  - `-I`: Isolate the document
  - `-j`: Remove all scripts
  - `-k`: Accept invalid X.509 (TLS) certificates
+ - `-l`: Rewrite links between saved pages so they point to each other (`--interlink`)
  - `-n`: Extract contents of NOSCRIPT elements
  - `-o`: Write output to `file` (use “-” for STDOUT)
  - `-q`: Be quiet
