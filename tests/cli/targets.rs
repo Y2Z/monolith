@@ -35,7 +35,7 @@ mod passing {
 
     /// Runs monolith the way it runs by default, saving into given directory.
     fn run(directory: &Path, args: &[&str]) -> Output {
-        assert_cmd::cargo_bin_cmd!(env!("CARGO_PKG_NAME"))
+        crate::cli::monolith_writing_files()
             .current_dir(directory)
             .args(args)
             .output()
@@ -81,12 +81,36 @@ mod passing {
     }
 
     #[test]
-    fn several_targets_link_to_each_other() {
+    fn several_targets_do_not_interlink_by_default() {
         let (site, saved) = (site(), tempfile::tempdir().unwrap());
 
         let output = run(
             saved.path(),
             &["-q", &target(&site, "a.html"), &target(&site, "b.html")],
+        );
+
+        assert!(output.status.success());
+        assert_eq!(names(saved.path()), vec!["Page A.html", "Page B.html"]);
+        let a = read(saved.path(), "Page A.html");
+        assert!(!a.contains("Page%20B.html"));
+        assert!(a.contains("b.html\">B</a>"));
+        let b = read(saved.path(), "Page B.html");
+        assert!(!b.contains("Page%20A.html"));
+        assert!(b.contains("a.html\">A</a>"));
+    }
+
+    #[test]
+    fn several_targets_link_to_each_other() {
+        let (site, saved) = (site(), tempfile::tempdir().unwrap());
+
+        let output = run(
+            saved.path(),
+            &[
+                "-q",
+                "-l",
+                &target(&site, "a.html"),
+                &target(&site, "b.html"),
+            ],
         );
 
         assert!(output.status.success());
@@ -102,13 +126,42 @@ mod passing {
     }
 
     #[test]
+    fn interlink_can_be_enabled_in_config() {
+        let (site, saved) = (site(), tempfile::tempdir().unwrap());
+        let conf_dir = tempfile::tempdir().unwrap();
+        let conf = conf_dir.path().join("monolith.conf");
+        fs::write(&conf, "interlink = true\n").unwrap();
+        let conf_arg = conf.display().to_string();
+
+        let output = run(
+            saved.path(),
+            &[
+                "-q",
+                "-c",
+                &conf_arg,
+                &target(&site, "a.html"),
+                &target(&site, "b.html"),
+            ],
+        );
+
+        assert!(output.status.success());
+        assert!(read(saved.path(), "Page A.html").contains("<a href=\"Page%20B.html\">B</a>"));
+        assert!(read(saved.path(), "Page B.html").contains("<a href=\"Page%20A.html\">A</a>"));
+    }
+
+    #[test]
     fn links_lead_to_numbered_files() {
         let (site, saved) = (site(), tempfile::tempdir().unwrap());
         fs::write(saved.path().join("Page A.html"), "already there").unwrap();
 
         let output = run(
             saved.path(),
-            &["-q", &target(&site, "a.html"), &target(&site, "b.html")],
+            &[
+                "-q",
+                "-l",
+                &target(&site, "a.html"),
+                &target(&site, "b.html"),
+            ],
         );
 
         assert!(output.status.success());
@@ -202,6 +255,7 @@ mod passing {
             saved.path(),
             &[
                 "-q",
+                "-l",
                 "-o",
                 "%url%.%extension%",
                 &target(&site, "a.html"),

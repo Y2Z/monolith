@@ -371,7 +371,7 @@ mod taking_everything_from_archives {
 
         let output = assert_cmd::Command::new(assert_cmd::cargo_bin!("monolith"))
             .current_dir(directory.path())
-            .args(["-q", "-j", "-a", "site.warc", "-o", "saved/"])
+            .args(["-q", "-j", "-l", "-a", "site.warc", "-o", "saved/"])
             .args(["https://s.test/", "https://s.test/about"])
             .output()
             .unwrap();

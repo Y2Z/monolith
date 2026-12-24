@@ -143,7 +143,10 @@ mod passing {
             let (site, saved) = (Site::new(""), tempfile::tempdir().unwrap());
             let targets = [site.logged_in("/settings"), site.url("/about")];
 
-            save(saved.path(), &[&targets[order[0]], &targets[order[1]]]);
+            save(
+                saved.path(),
+                &["-l", &targets[order[0]], &targets[order[1]]],
+            );
 
             assert!(read(saved.path(), "Settings.html").contains("LOGGED-IN\"}"));
             assert!(read(saved.path(), "About.html").contains("ANONYMOUS\"}"));

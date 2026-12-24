@@ -110,6 +110,10 @@ struct Cli {
     #[arg(short = 'k', long)]
     insecure: bool,
 
+    /// Rewrite links between saved pages so they point to each other (multi-target HTML/MHTML)
+    #[arg(short = 'l', long)]
+    interlink: bool,
+
     /// Replace NOSCRIPT elements with their contents
     #[arg(short = 'n', long)]
     unwrap_noscript: bool,
@@ -152,7 +156,7 @@ struct Cli {
     #[arg(short = 'W', long)]
     whitelist: bool,
 
-    /// URLs or file paths, use - for STDIN; links between them lead to files they get saved in
+    /// URLs or file paths, use - for STDIN
     #[cfg_attr(not(feature = "gui"), arg(required = true))]
     #[arg(value_name = "TARGETS")]
     targets: Vec<String>,
@@ -336,6 +340,9 @@ pub(crate) fn run() {
     if cli.insecure {
         cfg.insecure = Some(true);
     }
+    if cli.interlink {
+        cfg.interlink = Some(true);
+    }
     if cli.isolate {
         cfg.isolate = Some(true);
     }
@@ -386,6 +393,7 @@ pub(crate) fn run() {
     let mut options: MonolithOptions = MonolithOptions::default();
     let destination;
     let browser_enabled = cfg.browser.unwrap_or(false);
+    let interlink = cfg.interlink.unwrap_or(false);
 
     // Process the command
     {
@@ -716,6 +724,38 @@ pub(crate) fn run() {
             "several documents can't all go to STDOUT, they can as WARC",
             temp_cache_file,
         );
+    } else if !interlink {
+        // Save all targets in a single parallel pass (one per hostname) without probing upfront
+        let scheduled: Vec<(Option<String>, &String)> = targets
+            .iter()
+            .map(|target| (target_host_key(target), target))
+            .collect();
+        let failed = run_parallel_by_host(scheduled, concurrency, |_, target| {
+            let mut session = match new_session() {
+                Ok(session) => session,
+                Err(error) => {
+                    report(target, &error);
+                    return true;
+                }
+            };
+            let destination = destination.clone();
+            let output_format = output_format.clone();
+            let url = (target != "-").then(|| parse_target(target).ok()).flatten();
+            session.set_destination(Box::new(move |title| {
+                let name = name_of(title, url.as_ref());
+                let (file, _) = create_file(&destination, &name, url.as_ref(), output_format)?;
+                Ok(Box::new(BufWriter::new(file)) as Box<dyn Write + Send>)
+            }));
+
+            if let Err(error) = save(session, target) {
+                report(target, &error);
+                return true;
+            }
+            false
+        });
+        if failed.contains(&true) {
+            exit_code = 1;
+        }
     } else {
         // Pass 1: probe all targets in parallel (one per hostname), then claim output files in
         // deterministic order so documents know what files they link to are called

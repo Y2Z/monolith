@@ -1155,6 +1155,7 @@ struct SettingsSnapshot {
     isolate: bool,
     unwrap_noscript: bool,
     simplify: bool,
+    interlink: bool,
     ignore_errors: bool,
     insecure: bool,
     timeout: u64,
@@ -1179,6 +1180,7 @@ struct MonolithApp {
     isolate: bool,
     unwrap_noscript: bool,
     simplify: bool,
+    interlink: bool,
     ignore_errors: bool,
     insecure: bool,
     timeout: u64,                                  // In seconds
@@ -1213,6 +1215,7 @@ impl Default for MonolithApp {
             isolate: true,
             unwrap_noscript: false,
             simplify: false,
+            interlink: false,
             ignore_errors: false,
             insecure: false,
             timeout: TIMEOUT_DEFAULT,
@@ -1267,6 +1270,9 @@ impl MonolithApp {
         }
         if let Some(simplify) = config.simplify {
             app.simplify = simplify;
+        }
+        if let Some(interlink) = config.interlink {
+            app.interlink = interlink;
         }
         if let Some(ignore_errors) = config.ignore_errors {
             app.ignore_errors = ignore_errors;
@@ -1991,6 +1997,7 @@ impl MonolithApp {
         self.job_targets = targets.iter().map(|(id, _)| *id).collect();
         let output_path = self.output_path.clone();
         let format = self.output_format;
+        let interlink = self.interlink;
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2236,6 +2243,50 @@ impl MonolithApp {
                         }
                         // Everything that's been written gets to be in the file
                         drop(archive);
+                    }
+                    Ok(archives) if !interlink => {
+                        // Save all targets in a single parallel pass (one per hostname) without
+                        // probing upfront when interlinking is off
+                        let scheduled: Vec<(Option<String>, (u64, String))> = targets
+                            .into_iter()
+                            .map(|(id, target)| (target_host_key(&target), (id, target)))
+                            .collect();
+                        run_parallel_by_host(scheduled, concurrency, |_, (id, target)| {
+                            if is_target_cancelled(id) {
+                                return;
+                            }
+                            let prefetch = Arc::new(PrefetchProgress::default());
+                            progress.set_prefetch(id, Arc::clone(&prefetch));
+                            ctx.request_repaint();
+
+                            let result = new_session(&archives, cancel_flag_for(id))
+                                .map_err(|error| error.to_string())
+                                .and_then(|mut session| {
+                                    session.prefetch_progress = Some(prefetch);
+                                    save_document(
+                                        session,
+                                        target,
+                                        &output_path,
+                                        format,
+                                        SharedFile::default(),
+                                    )
+                                    .map(
+                                        |(path, title, detected)| {
+                                            let detected_encoding =
+                                                detected.as_deref().map(encoding_name);
+                                            let encoding = chosen_encoding
+                                                .map(str::to_string)
+                                                .or(detected_encoding);
+                                            (path, title, encoding)
+                                        },
+                                    )
+                                });
+                            progress.clear_prefetch(id);
+                            if !(is_target_cancelled(id) && result.is_err()) {
+                                send_event(JobEvent::Saved(id, result));
+                            }
+                            ctx.request_repaint();
+                        });
                     }
                     Ok(archives) => {
                         // Pass 1: probe all targets in parallel (one per hostname), then claim
@@ -2491,6 +2542,7 @@ impl MonolithApp {
             isolate: self.isolate,
             unwrap_noscript: self.unwrap_noscript,
             simplify: self.simplify,
+            interlink: self.interlink,
             ignore_errors: self.ignore_errors,
             insecure: self.insecure,
             timeout: self.timeout,
@@ -2780,6 +2832,16 @@ impl MonolithApp {
                 checkbox(behavior, &mut self.isolate, "Isolate document");
                 checkbox(behavior, &mut self.unwrap_noscript, "Unwrap NOSCRIPT");
                 checkbox(behavior, &mut self.simplify, "Simplify");
+                let can_interlink = !matches!(
+                    self.output_format,
+                    OutputFormat::Warc | OutputFormat::WarcGz
+                );
+                behavior
+                    .add_enabled_ui(can_interlink, |ui| {
+                        checkbox(ui, &mut self.interlink, "Interlink pages")
+                    })
+                    .response
+                    .on_disabled_hover_text("WARC already bundles all targets into one archive");
 
                 checkbox(network, &mut self.ignore_errors, "Ignore network errors");
                 checkbox(network, &mut self.insecure, "Accept invalid certificates");
