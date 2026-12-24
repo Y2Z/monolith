@@ -2011,9 +2011,13 @@ pub fn retrieve_and_embed_asset(
                         // Scripts that have no source never get to load, or fail to
                         let is_awaited = get_node_attr(node, "onload").is_some()
                             || get_node_attr(node, "onerror").is_some();
+                        // What's inside of scripts that have a source doesn't run, it's only
+                        // there for scripts to read
+                        let has_contents = !node_text_content(node).trim().is_empty();
 
                         if !is_timed
                             && !is_awaited
+                            && !has_contents
                             && (script_media_type == "text/javascript"
                                 || script_media_type == "application/javascript")
                         {
@@ -2707,6 +2711,9 @@ fn walk_node(
                         // Read values of integrity and src attributes
                         let script_src: &str = &get_node_attr(node, "src").unwrap_or_default();
                         let is_executable = is_executable_script(node);
+                        let has_ignored_contents = is_executable
+                            && !script_src.is_empty()
+                            && !node_text_content(node).trim().is_empty();
                         let nonce: Option<String> = get_node_attr(node, "nonce");
                         let integrity: Option<String> = get_node_attr(node, "integrity");
                         let request = Request {
@@ -2803,6 +2810,11 @@ fn walk_node(
                                     tendril.push_slice(&code);
                                 }
                             }
+                        }
+                        // What's inside of scripts that have a source never runs, it can't start
+                        // to do that once the source is gone
+                        if has_ignored_contents && get_node_attr(node, "src").is_none() {
+                            node.children.borrow_mut().clear();
                         }
                         if is_executable {
                             name_by_nonce(session, node, Destination::Script);
