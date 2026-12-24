@@ -1043,6 +1043,49 @@ mod passing {
     }
 
     #[test]
+    fn contents_of_scripts_that_have_a_source_do_not_start_to_run() {
+        let url: Url = Url::parse("https://example.com/").unwrap();
+        for (html, expected) in [
+            // Scripts can read their own contents, those have to stay
+            (
+                "<script src=\"data:text/javascript,go()\">{\"a\":1}</script>",
+                "<script src=\"data:text/javascript,go()\">{\"a\":1}</script>",
+            ),
+            (
+                "<script src=\"data:text/javascript,go()\"> </script>",
+                "<script> go()</script>",
+            ),
+            // Not embedded
+            (
+                "<script src=\"file:///a.js\">fallback()</script>",
+                "<script></script>",
+            ),
+            // Not allowed by the policy
+            (
+                "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'\">\
+                <script src=\"https://example.org/a.js\">fallback()</script>",
+                "<script></script>",
+            ),
+            // Contents of data blocks can't run
+            (
+                "<script type=\"text/x-template\" src=\"file:///a\"><b></b></script>",
+                "<script type=\"text/x-template\"><b></b></script>",
+            ),
+        ] {
+            let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+            let options = MonolithOptions {
+                silent: true,
+                ..Default::default()
+            };
+            let mut session = Session::new(None, None, options).unwrap();
+            html::walk(&mut session, &url, &dom.document);
+            let output = serialized(&dom);
+
+            assert!(output.contains(expected), "{output}");
+        }
+    }
+
+    #[test]
     fn remove_js_from_srcdoc() {
         let html = "<iframe src=\"other.html\" srcdoc=\"\
                 <p onclick='void(0)'>a</p><script>alert(1)</script>\
