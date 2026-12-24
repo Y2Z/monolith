@@ -173,6 +173,37 @@ mod passing {
     }
 
     #[test]
+    fn discovers_table_background_attributes() {
+        let html = b"<table background=\"table.png\"><thead background=\"thead.png\">\
+            <tr background=\"tr.png\"><th background=\"th.png\"></th></tr></thead>\
+            <tbody background=\"tbody.png\"><tr><td background=\"td.png\"></td></tr></tbody>\
+            <tfoot background=\"tfoot.png\"></tfoot></table>";
+        let base = Url::parse("https://example.com/").unwrap();
+
+        let all = discover_html_assets(html, None, &base, &MonolithOptions::default());
+        let mut paths: Vec<&str> = all.iter().map(|asset| asset.url.path()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "/table.png",
+                "/tbody.png",
+                "/td.png",
+                "/tfoot.png",
+                "/th.png",
+                "/thead.png",
+                "/tr.png"
+            ]
+        );
+
+        let no_images = MonolithOptions {
+            remove_images: true,
+            ..Default::default()
+        };
+        assert!(discover_html_assets(html, None, &base, &no_images).is_empty());
+    }
+
+    #[test]
     fn offline_assembly_from_discovered_assets() {
         let html = b"<!doctype html><html><head>\
             <link rel=\"stylesheet\" href=\"/app.css\"></head>\
