@@ -1682,6 +1682,14 @@ pub fn leave_document(session: &mut Session, dom: &RcDom, n: usize, outer: Outer
 /// Where the document's BASE element points, if it does, and its policies allow it.
 pub fn base_url_allowed(session: &Session, dom: &RcDom, document_url: &Url) -> Option<Url> {
     let base_url = resolve_url(document_url, &get_base_url(&dom.document)?);
+    // Only documents saved from filesystem get to have file base URLs: what a document can retrieve
+    // depends on its base URL, any website would be able to have local files embedded otherwise
+    if base_url.scheme() == "file" && document_url.scheme() != "file" {
+        if !session.options.silent {
+            print_error_message(&format!("{} (security error)", base_url));
+        }
+        return None;
+    }
     // What META elements before it say counts
     let mut policies = session.content_security.clone();
     for node in find_nodes(&dom.document, vec!["html", "head"])

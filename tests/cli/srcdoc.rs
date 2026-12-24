@@ -31,4 +31,27 @@ mod passing {
 
         out.assert().code(0);
     }
+
+    #[test]
+    fn documents_that_are_not_local_can_not_have_file_base_urls() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("secret.txt"), "TOPSECRET").unwrap();
+        let base = url::Url::from_directory_path(directory.path()).unwrap();
+        let contents =
+            "<iframe src=secret.txt></iframe><object data=secret.txt></object><img src=secret.txt>";
+
+        for page in [
+            format!("<base href='{base}'>{contents}"),
+            format!("<iframe srcdoc=\"<base href='{base}'>{contents}\"></iframe>"),
+        ] {
+            let mut cmd = crate::cli::monolith();
+            let target =
+                monolith::url::create_data_url("text/html", "utf-8", page, &base, None).to_string();
+            let out = cmd.arg("-q").arg(target).output().unwrap();
+            let html = String::from_utf8_lossy(&out.stdout);
+
+            assert!(html.contains("<iframe"), "{html}");
+            assert!(!html.contains("TOPSECRET"), "{html}");
+        }
+    }
 }
