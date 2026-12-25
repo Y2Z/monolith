@@ -1,5 +1,4 @@
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
+use dataurl::base64;
 use monolith::url::Url;
 use sha2::{Digest, Sha384};
 
@@ -258,7 +257,7 @@ fn pages_know_where_they_came_from() {
 }
 
 fn integrity_of(data: &[u8]) -> String {
-    format!("sha384-{}", BASE64_STANDARD.encode(Sha384::digest(data)))
+    format!("sha384-{}", base64::encode(&Sha384::digest(data)))
 }
 
 const SCRIPT: &[u8] = b"a.textContent='ran:'+location.pathname";

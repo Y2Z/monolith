@@ -211,14 +211,8 @@ mod passing {
         assert!(!output.contains("ASSET/denied.webp"));
         assert!(output.contains("ASSET/allowed.png"));
         // Sets of sources are base64-encoded
-        assert!(output.contains(&base64::Engine::encode(
-            &base64::prelude::BASE64_STANDARD,
-            "ASSET/denied-plain.webp"
-        )));
-        assert!(!output.contains(&base64::Engine::encode(
-            &base64::prelude::BASE64_STANDARD,
-            "ASSET/denied.webp"
-        )));
+        assert!(output.contains(&dataurl::base64::encode(b"ASSET/denied-plain.webp")));
+        assert!(!output.contains(&dataurl::base64::encode(b"ASSET/denied.webp")));
         assert!(errors.contains("/denied.mp4 (blocked by CORS)"));
         assert!(errors.contains("/denied.webp (blocked by CORS)"));
     }

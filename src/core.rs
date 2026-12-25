@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use chrono::{SecondsFormat, Utc};
+use dataurl::MimeType;
 use encoding_rs::{Encoding, UTF_8};
 use markup5ever_rcdom::RcDom;
 use url::Url;
@@ -229,17 +230,6 @@ pub struct MonolithOptions {
 
 const ANSI_COLOR_RED: &str = "\x1b[31m";
 const ANSI_COLOR_RESET: &str = "\x1b[0m";
-// All known non-"text/..." plaintext media types
-const PLAINTEXT_MEDIA_TYPES: &[&str] = &[
-    "application/javascript",          // .js
-    "application/json",                // .json
-    "application/ld+json",             // .jsonld
-    "application/x-sh",                // .sh
-    "application/xhtml+xml",           // .xhtml
-    "application/xml",                 // .xml
-    "application/vnd.mozilla.xul+xml", // .xul
-    "image/svg+xml",                   // .svg
-];
 
 /// An asset that could not be retrieved or embedded while saving a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1675,8 +1665,7 @@ pub fn declared_encoding(charset: &str) -> Option<&'static Encoding> {
 }
 
 pub fn is_plaintext_media_type(media_type: &str) -> bool {
-    media_type.to_lowercase().as_str().starts_with("text/")
-        || PLAINTEXT_MEDIA_TYPES.contains(&media_type.to_lowercase().as_str())
+    !dataurl::mime::is_binary(media_type)
 }
 
 /// Parses a Content-Type header (or META content), returning its media type, charset (None if not given),
@@ -1684,87 +1673,32 @@ pub fn is_plaintext_media_type(media_type: &str) -> bool {
 /// does it (https://mimesniff.spec.whatwg.org/#parsing-a-mime-type): quoted values may contain semicolons
 /// and escaped characters, whitespace around "=" makes a parameter invalid, and the first valid charset wins.
 pub fn parse_media_type(content_type: &str) -> (String, Option<String>, bool) {
-    let is_http_whitespace = |c: char| matches!(c, '\t' | '\n' | '\r' | ' ');
-    let is_quoted_string_token = |c: char| matches!(c, '\t' | ' '..='~' | '\u{80}'..='\u{ff}');
+    let is_base64 = content_type
+        .split(';')
+        .skip(1)
+        .any(|param| param.trim().eq_ignore_ascii_case("base64"));
 
-    let s: &str = content_type.trim_matches(is_http_whitespace);
-    let b: &[u8] = s.as_bytes();
+    if let Ok(mime) = MimeType::parse(content_type) {
+        return (
+            mime.essence().to_string(),
+            mime.charset().map(str::to_string),
+            is_base64,
+        );
+    }
 
-    let media_type_end: usize = s.find(';').unwrap_or(s.len());
-    let media_type: &str = s[..media_type_end].trim();
-    let media_type: String = if media_type.is_empty() {
+    // Fall back when the type/subtype itself is missing or malformed (e.g. "" or "; charset=utf-8")
+    let (raw_type, rest) = match content_type.split_once(';') {
+        Some((raw_type, rest)) => (raw_type.trim(), Some(rest)),
+        None => (content_type.trim(), None),
+    };
+    let media_type = if raw_type.is_empty() {
         "text/plain".to_string()
     } else {
-        media_type.to_string()
+        raw_type.to_string()
     };
-    let mut charset: Option<String> = None;
-    let mut is_base64: bool = false;
-
-    // All delimiters are ASCII, so byte offsets always land on char boundaries
-    let mut pos: usize = media_type_end;
-    while pos < b.len() {
-        // Skip past the semicolon and any whitespace after it
-        pos += 1;
-        while pos < b.len() && is_http_whitespace(b[pos] as char) {
-            pos += 1;
-        }
-
-        let name_start: usize = pos;
-        while pos < b.len() && b[pos] != b';' && b[pos] != b'=' {
-            pos += 1;
-        }
-        let name: &str = &s[name_start..pos];
-
-        if pos >= b.len() || b[pos] == b';' {
-            // A parameter without a value, only meaningful as data URLs' base64 marker
-            if name.trim().eq_ignore_ascii_case("base64") {
-                is_base64 = true;
-            }
-            continue;
-        }
-        pos += 1; // Skip past "="
-
-        let value: String = if pos < b.len() && b[pos] == b'"' {
-            // Quoted string: backslash escapes the next character, anything after the closing quote is ignored
-            let mut value = String::new();
-            pos += 1;
-            while let Some(c) = s[pos..].chars().next() {
-                pos += c.len_utf8();
-                match c {
-                    '"' => break,
-                    '\\' => match s[pos..].chars().next() {
-                        Some(escaped) => {
-                            value.push(escaped);
-                            pos += escaped.len_utf8();
-                        }
-                        None => value.push('\\'),
-                    },
-                    _ => value.push(c),
-                }
-            }
-            while pos < b.len() && b[pos] != b';' {
-                pos += 1;
-            }
-            value
-        } else {
-            let value_start: usize = pos;
-            while pos < b.len() && b[pos] != b';' {
-                pos += 1;
-            }
-            let value: &str = s[value_start..pos].trim_end_matches(is_http_whitespace);
-            if value.is_empty() {
-                continue;
-            }
-            value.to_string()
-        };
-
-        if charset.is_none()
-            && name.eq_ignore_ascii_case("charset")
-            && value.chars().all(is_quoted_string_token)
-        {
-            charset = Some(value);
-        }
-    }
+    let charset = rest
+        .and_then(|params| MimeType::parse(&format!("text/plain;{}", params)).ok())
+        .and_then(|mime| mime.charset().map(str::to_string));
 
     (media_type, charset, is_base64)
 }

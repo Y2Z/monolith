@@ -175,14 +175,11 @@ mod passing {
 
     #[test]
     fn integrity_of_stylesheets_is_about_what_they_used_to_be() {
-        use base64::Engine;
+        use dataurl::base64;
         use sha2::{Digest, Sha384};
 
         let stylesheet: &[u8] = b"@charset \"windows-1252\"; p { color: red }";
-        let integrity = format!(
-            "sha384-{}",
-            base64::prelude::BASE64_STANDARD.encode(Sha384::digest(stylesheet))
-        );
+        let integrity = format!("sha384-{}", base64::encode(&Sha384::digest(stylesheet)));
         let mut warc = vec![];
         for (url, content_type, body) in [
             (

@@ -3,9 +3,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
 use chrono::{DateTime, TimeZone, Utc};
+use dataurl::{DataEncoding, DataUrl, base64};
 use encoding_rs::Encoding;
 use serde_json::{Value, json};
 use url::Url;
@@ -420,7 +419,7 @@ pub fn create_replay_markup(
             escape_attribute(&asset.method),
             asset.status,
             escape_attribute(asset.content_type.split(';').next().unwrap_or("")),
-            BASE64_STANDARD.encode(&asset.data),
+            base64::encode(&asset.data),
         ));
     }
 
@@ -952,7 +951,7 @@ pub fn rewrite_scripts(
                 true => "text/javascript",
                 false => asset.content_type.split(';').next().unwrap_or(""),
             };
-            let body = BASE64_STANDARD.encode(&asset.data);
+            let body = base64::encode(&asset.data);
             for url in &asset.urls {
                 if mapped.insert(url.clone()) {
                     imports.push((url.clone(), media_type.to_string(), body.clone()));
@@ -1018,11 +1017,14 @@ pub fn rewrite_stylesheets(
             // Fonts other origins didn't allow pages to use didn't get used
             && !is_blocked(asset)
     }) {
-        let data_url = format!(
-            "data:{};base64,{}",
-            asset.content_type.split(';').next().unwrap_or(""),
-            BASE64_STANDARD.encode(&asset.data)
-        );
+        let mut data_url = DataUrl::new()
+            .with_data(asset.data.as_slice())
+            .with_data_encoding(DataEncoding::Base64);
+        let media_type = asset.content_type.split(';').next().unwrap_or("").trim();
+        if !media_type.is_empty() {
+            let _ = data_url.set_media_type(Some(media_type));
+        }
+        let data_url = data_url.encode();
         for url in &asset.urls {
             data_urls.insert(url.clone(), data_url.clone());
         }

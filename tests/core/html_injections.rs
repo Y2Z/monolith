@@ -7,7 +7,7 @@
 
 #[cfg(test)]
 mod passing {
-    use base64::{Engine, prelude::BASE64_STANDARD};
+    use dataurl::base64;
     use sha2::{Digest, Sha256};
 
     use monolith::core::{
@@ -19,7 +19,7 @@ mod passing {
     fn sha256_source(content: &str) -> String {
         format!(
             "'sha256-{}'",
-            BASE64_STANDARD.encode(Sha256::digest(content.as_bytes()))
+            base64::encode(&Sha256::digest(content.as_bytes()))
         )
     }
 

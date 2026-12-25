@@ -1,5 +1,3 @@
-use std::fmt::Write;
-
 use dataurl::{DataEncoding, DataUrl, Escaping};
 pub use url::Url;
 
@@ -31,10 +29,10 @@ pub fn create_data_url(
     final_asset_url: &Url,
     fragment: Option<&str>,
 ) -> String {
-    let mut data_url = new_data_url(media_type, charset, data.into(), final_asset_url, fragment);
-    data_url.set_data_encoding(DataEncoding::Shortest);
-    data_url.set_escaping(Escaping::Minimal);
-    serialize_data_url(&data_url)
+    new_data_url(media_type, charset, data.into(), final_asset_url, fragment)
+        .with_data_encoding(DataEncoding::Shortest)
+        .with_escaping(Escaping::Minimal)
+        .encode()
 }
 
 /// Same as create_data_url(), but always uses base64, since srcset gets split on whitespace
@@ -46,9 +44,9 @@ pub fn create_srcset_data_url(
     final_asset_url: &Url,
     fragment: Option<&str>,
 ) -> String {
-    let mut data_url = new_data_url(media_type, charset, data.into(), final_asset_url, fragment);
-    data_url.set_data_encoding(DataEncoding::Base64);
-    serialize_data_url(&data_url)
+    new_data_url(media_type, charset, data.into(), final_asset_url, fragment)
+        .with_data_encoding(DataEncoding::Base64)
+        .encode()
 }
 
 fn new_data_url(
@@ -65,9 +63,7 @@ fn new_data_url(
         media_type.to_string()
     };
 
-    let mut data_url = DataUrl::new();
-    data_url.set_data(data);
-    data_url.set_fragment(fragment);
+    let mut data_url = DataUrl::new().with_data(data).with_fragment(fragment);
 
     // Invalid media types get omitted, which makes browsers treat the data as text/plain, same as they would anyway
     if !media_type.is_empty() {
@@ -82,13 +78,6 @@ fn new_data_url(
     }
 
     data_url
-}
-
-fn serialize_data_url(data_url: &DataUrl) -> String {
-    // Allocating the exact size upfront avoids reallocations (and copies) while the string grows
-    let mut result = String::with_capacity(data_url.encoded_len());
-    write!(result, "{data_url}").unwrap();
-    result
 }
 
 pub fn domain_is_within_domain(domain: &str, domain_to_match_against: &str) -> bool {

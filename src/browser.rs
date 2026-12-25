@@ -19,9 +19,8 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
 use chrono::Utc;
+use dataurl::base64;
 use serde_json::{Value, json};
 use tempfile::{Builder, TempDir};
 use tungstenite::client::{IntoClientRequest, client_with_config};
@@ -1787,7 +1786,7 @@ impl<'a> Connection<'a> {
             let body = result["body"].as_str()?;
 
             return match result["base64Encoded"] == true {
-                true => Some((BASE64_STANDARD.decode(body).ok()?, false)),
+                true => Some((base64::decode_forgiving(body.as_bytes())?, false)),
                 false => Some((body.as_bytes().to_vec(), true)),
             };
         }
@@ -2502,7 +2501,7 @@ pub fn decode_bytes(bytes: &Value) -> Option<Vec<u8>> {
     let value = bytes["value"].as_str()?;
 
     match bytes["type"].as_str()? {
-        "base64" => BASE64_STANDARD.decode(value).ok(),
+        "base64" => base64::decode_forgiving(value.as_bytes()),
         "string" => Some(value.as_bytes().to_vec()),
         _ => None,
     }
