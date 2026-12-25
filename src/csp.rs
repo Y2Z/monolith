@@ -12,8 +12,7 @@
 use std::collections::BTreeSet;
 use std::hash::{BuildHasher, Hasher, RandomState};
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
+use dataurl::base64;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::url::Url;
@@ -510,7 +509,7 @@ impl Saved {
         }
 
         Saved {
-            nonce: BASE64_STANDARD.encode(bytes),
+            nonce: base64::encode(&bytes),
             ..Default::default()
         }
     }
@@ -564,7 +563,7 @@ impl Saved {
 fn inline_hash(content: &str) -> String {
     format!(
         "'sha256-{}'",
-        BASE64_STANDARD.encode(Sha256::digest(content.as_bytes()))
+        base64::encode(&Sha256::digest(content.as_bytes()))
     )
 }
 
@@ -596,9 +595,9 @@ fn hash_of(source: &str) -> Option<(&str, String)> {
 
 fn digest(algorithm: &str, data: &[u8]) -> String {
     match algorithm {
-        "sha256" => BASE64_STANDARD.encode(Sha256::digest(data)),
-        "sha384" => BASE64_STANDARD.encode(Sha384::digest(data)),
-        _ => BASE64_STANDARD.encode(Sha512::digest(data)),
+        "sha256" => base64::encode(&Sha256::digest(data)),
+        "sha384" => base64::encode(&Sha384::digest(data)),
+        _ => base64::encode(&Sha512::digest(data)),
     }
 }
 

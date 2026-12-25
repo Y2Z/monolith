@@ -8,10 +8,8 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 
-use base64::alphabet;
-use base64::engine::general_purpose::{GeneralPurpose, PAD_INDIFFERENT};
-use base64::{Engine, prelude::BASE64_STANDARD};
 use chrono::Utc;
+use dataurl::{MimeType, base64};
 use url::Url;
 
 use crate::core::{detect_media_type, is_plaintext_media_type};
@@ -25,12 +23,6 @@ pub const MHTML_BOUNDARY: &str = "----MultipartBoundary--monolith----";
 
 // Max length of encoded lines, as per RFC 2045 (not counting CRLF)
 const MAX_LINE_LENGTH: usize = 76;
-
-// Base64 encoders out there aren't always strict about padding and trailing bits, readers shouldn't be either
-const BASE64_LENIENT: GeneralPurpose = GeneralPurpose::new(
-    &alphabet::STANDARD,
-    PAD_INDIFFERENT.with_decode_allow_trailing_bits(true),
-);
 
 /// MIME headers (names and values), in order of appearance
 pub type Headers = Vec<(String, String)>;
@@ -498,61 +490,23 @@ pub fn parse_headers(data: &[u8], strict: bool) -> Option<(Headers, &[u8])> {
 
 /// Parses Content-Type header values: returns the media type (lowercase), and parameters (with lowercase names).
 pub fn parse_content_type(value: &str) -> (String, HashMap<String, String>) {
-    let mut params: HashMap<String, String> = HashMap::new();
-    let chars: Vec<char> = value.chars().collect();
-    let mut i: usize = 0;
-
-    let mut media_type = String::new();
-    while i < chars.len() && chars[i] != ';' {
-        media_type.push(chars[i]);
-        i += 1;
+    match MimeType::parse(value) {
+        Ok(mime) => (
+            mime.essence().to_string(),
+            mime.parameters()
+                .map(|(name, val)| (name.to_string(), val.to_string()))
+                .collect(),
+        ),
+        Err(_) => (
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase(),
+            HashMap::new(),
+        ),
     }
-
-    while i < chars.len() {
-        i += 1; // Skip ";"
-
-        let mut name = String::new();
-        while i < chars.len() && chars[i] != '=' && chars[i] != ';' {
-            name.push(chars[i]);
-            i += 1;
-        }
-        if i >= chars.len() || chars[i] == ';' {
-            continue; // Parameter without value
-        }
-        i += 1; // Skip "="
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-
-        let mut value = String::new();
-        if i < chars.len() && chars[i] == '"' {
-            i += 1;
-            while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    i += 1;
-                }
-                value.push(chars[i]);
-                i += 1;
-            }
-            // Skip whatever is between the closing quote and the next parameter
-            while i < chars.len() && chars[i] != ';' {
-                i += 1;
-            }
-        } else {
-            while i < chars.len() && chars[i] != ';' {
-                value.push(chars[i]);
-                i += 1;
-            }
-            value = value.trim().to_string();
-        }
-
-        let name: String = name.trim().to_ascii_lowercase();
-        if !name.is_empty() {
-            params.entry(name).or_insert(value);
-        }
-    }
-
-    (media_type.trim().to_ascii_lowercase(), params)
 }
 
 /// Splits the body of a multipart entity into parts (each one still has its headers).
@@ -608,17 +562,11 @@ pub fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
 }
 
 pub fn decode_base64(data: &[u8]) -> Vec<u8> {
-    let data: Vec<u8> = data
-        .iter()
-        .filter(|b| !b.is_ascii_whitespace())
-        .copied()
-        .collect();
-
-    BASE64_LENIENT.decode(&data).unwrap_or_default()
+    base64::decode_forgiving(data).unwrap_or_default()
 }
 
 pub fn encode_base64(data: &[u8]) -> String {
-    let encoded: String = BASE64_STANDARD.encode(data);
+    let encoded: String = base64::encode(data);
     let mut result: String =
         String::with_capacity(encoded.len() + encoded.len() / MAX_LINE_LENGTH * 2);
 
@@ -751,13 +699,13 @@ fn encode_header_value(text: &str) -> String {
     let mut chunk = String::new();
     for c in text.chars() {
         if chunk.len() + c.len_utf8() > 45 {
-            words.push(format!("=?utf-8?B?{}?=", BASE64_STANDARD.encode(&chunk)));
+            words.push(format!("=?utf-8?B?{}?=", base64::encode(chunk.as_bytes())));
             chunk.clear();
         }
         chunk.push(c);
     }
     if !chunk.is_empty() {
-        words.push(format!("=?utf-8?B?{}?=", BASE64_STANDARD.encode(&chunk)));
+        words.push(format!("=?utf-8?B?{}?=", base64::encode(chunk.as_bytes())));
     }
 
     words.join("\r\n ")

@@ -7,7 +7,7 @@
 
 #[cfg(test)]
 mod passing {
-    use base64::{Engine, prelude::BASE64_STANDARD};
+    use dataurl::base64;
 
     use monolith::core::{MonolithOptions, create_monolithic_document_from_data};
     use monolith::session::Session;
@@ -18,7 +18,7 @@ mod passing {
         let css = b"p{font-family:'\x83\x81\x83\x43\x83\x8a\x83\x49'}";
         let html = format!(
             "<html><head><meta charset=\"Shift_JIS\"><link rel=\"stylesheet\" href=\"data:text/css;base64,{}\"></head><body></body></html>",
-            BASE64_STANDARD.encode(css)
+            base64::encode(css)
         );
         let options = MonolithOptions {
             silent: true,

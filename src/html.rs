@@ -1,5 +1,5 @@
-use base64::{Engine, prelude::BASE64_STANDARD};
 use chrono::{SecondsFormat, Utc};
+use dataurl::base64;
 use encoding_rs::{CoderResult, Encoder, Encoding, UTF_8};
 use html5ever::interface::{Attribute, QualName};
 use html5ever::serialize::{SerializeOpts, serialize};
@@ -124,9 +124,9 @@ pub fn check_integrity(data: &[u8], integrity: &str) -> bool {
         return false;
     };
     let actual: String = match strongest {
-        0 => BASE64_STANDARD.encode(Sha256::digest(data)),
-        1 => BASE64_STANDARD.encode(Sha384::digest(data)),
-        _ => BASE64_STANDARD.encode(Sha512::digest(data)),
+        0 => base64::encode(&Sha256::digest(data)),
+        1 => base64::encode(&Sha384::digest(data)),
+        _ => base64::encode(&Sha512::digest(data)),
     };
 
     metadata

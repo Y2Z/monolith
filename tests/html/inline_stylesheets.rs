@@ -1,14 +1,11 @@
 #[cfg(test)]
 mod helpers {
-    use base64::Engine;
+    use dataurl::base64;
     use monolith::core::MonolithOptions;
     use monolith::html::{html_to_dom, inline_stylesheets, serialize_document};
 
     pub fn stylesheet(css: &str) -> String {
-        format!(
-            "data:text/css;base64,{}",
-            base64::prelude::BASE64_STANDARD.encode(css)
-        )
+        format!("data:text/css;base64,{}", base64::encode(css.as_bytes()))
     }
 
     pub fn inline(html: &str) -> String {

@@ -1,6 +1,6 @@
 //! HAR archives: what the network panel of a web browser has seen, exported as JSON.
 
-use base64::prelude::*;
+use dataurl::base64;
 use serde_json::Value;
 
 use crate::replay::{
@@ -39,7 +39,7 @@ fn parse_response(entry: &Value) -> Option<ArchivedResponse> {
         .unwrap_or_default();
     let status = response["status"].as_u64()?;
     let data = match (content["text"].as_str(), content["encoding"].as_str()) {
-        (Some(text), Some("base64")) => Some(BASE64_STANDARD.decode(text).ok()?),
+        (Some(text), Some("base64")) => Some(base64::decode_forgiving(text.as_bytes())?),
         (Some(text), _) => Some(text.as_bytes().to_vec()),
         (None, _) => None,
     };
