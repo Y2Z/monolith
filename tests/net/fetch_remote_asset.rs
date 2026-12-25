@@ -36,4 +36,33 @@ mod failing {
 
         assert!(result.is_err());
     }
+    #[test]
+    fn errors_say_why_connecting_has_failed() {
+        // Nothing listens on this port once the listener is gone
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+
+        let error = fetch_remote_asset(
+            &Client::new(),
+            None,
+            &Credentials::default(),
+            &options,
+            &url,
+            &url,
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert!(error.contains("Connect"), "{}", error);
+        assert!(error.contains("os error"), "{}", error);
+        // The address is there already
+        assert_eq!(error.matches(url.as_str()).count(), 1, "{}", error);
+    }
 }

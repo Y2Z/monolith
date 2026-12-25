@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "http")]
+use std::error::Error;
+#[cfg(feature = "http")]
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "threads")]
@@ -962,6 +964,24 @@ fn take_credentials(
     credentials.take_from(url)
 }
 
+/// Error along with everything that has caused it, e.g. why a connection couldn't be made
+/// (on its own, an error from reqwest only says that sending the request has failed).
+#[cfg(feature = "http")]
+fn describe_error(error: &dyn Error) -> String {
+    let mut description = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_description = cause.to_string();
+        if !description.ends_with(&cause_description) {
+            description.push_str(": ");
+            description.push_str(&cause_description);
+        }
+        source = cause.source();
+    }
+
+    description
+}
+
 #[cfg(feature = "http")]
 fn read_response_body(
     mut response: Response,
@@ -996,7 +1016,11 @@ fn read_response_body(
             Ok(n) => n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => {
-                return Err(MonolithError::Network(format!("{} ({})", cache_key, error)));
+                return Err(MonolithError::Network(format!(
+                    "{} ({})",
+                    cache_key,
+                    describe_error(&error)
+                )));
             }
         };
         if let Some(limit) = options.max_asset_size
@@ -1199,18 +1223,22 @@ fn fetch(
                 match request.send() {
                     Ok(response) => RawResponse::Reqwest(response),
                     Err(error) => {
+                        let reason = describe_error(&error.without_url());
                         if !options.silent {
-                            print_error_message(&format!("{} ({})", cache_key, error));
+                            print_error_message(&format!("{} ({})", cache_key, reason));
                         }
                         emit(
                             observer,
                             MonolithEvent::Failed {
                                 url: cache_key.clone(),
-                                reason: error.to_string(),
+                                reason: reason.clone(),
                             },
                         );
 
-                        return Err(MonolithError::Network(format!("{} ({})", cache_key, error)));
+                        return Err(MonolithError::Network(format!(
+                            "{} ({})",
+                            cache_key, reason
+                        )));
                     }
                 }
             }
