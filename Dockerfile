@@ -51,10 +51,12 @@ FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /out \
+    && chmod 1777 /out
 
 COPY --from=builder /target/release/monolith /usr/local/bin/monolith
 
 USER nobody
-WORKDIR /tmp
+WORKDIR /out
 ENTRYPOINT ["/usr/local/bin/monolith"]
