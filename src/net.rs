@@ -39,8 +39,8 @@ use crate::css::{is_image_set_function, is_image_url_prop};
 #[cfg(feature = "threads")]
 use crate::html::document_policies;
 use crate::html::{
-    LinkType, get_base_url, get_charset, get_node_attr, html_to_dom, parse_link_type, parse_srcset,
-    source_request_mode, strip_elements,
+    LinkType, filter_elements, get_base_url, get_charset, get_node_attr, html_to_dom,
+    parse_link_type, parse_srcset, source_request_mode,
 };
 use crate::mhtml::percent_decode;
 #[cfg(feature = "threads")]
@@ -1737,11 +1737,7 @@ fn spawn_job<'s>(s: &Scope<'s>, ctx: &'s Ctx<'s>, job: Job) {
                 AssetKind::Html => {
                     // RcDom is !Send, but it's created and dropped right here on this thread
                     let frame_dom = html_to_dom(&data, charset.clone());
-                    strip_elements(
-                        &frame_dom.document,
-                        &ctx.options.remove_elements,
-                        &ctx.options.wipe_elements,
-                    );
+                    filter_elements(&frame_dom.document, ctx.options);
                     // What the frame is allowed to load is left for when it's known
                     // exactly (see csp.rs)
                     let policies =
@@ -1818,11 +1814,7 @@ pub fn discover_html_assets(
     {
         dom = html_to_dom(html, document_charset.name().to_string());
     }
-    strip_elements(
-        &dom.document,
-        &options.remove_elements,
-        &options.wipe_elements,
-    );
+    filter_elements(&dom.document, options);
     let custom_base_url = options.base_url.as_deref().unwrap_or("");
     let effective_base = if !custom_base_url.is_empty() {
         match Url::parse(custom_base_url) {
@@ -2059,11 +2051,7 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
                 "iframe" if get_node_attr(node, "srcdoc").is_some() => {
                     let srcdoc = get_node_attr(node, "srcdoc").unwrap_or_default();
                     let frame_dom = html_to_dom(srcdoc.as_bytes(), "utf-8".to_string());
-                    strip_elements(
-                        &frame_dom.document,
-                        &options.remove_elements,
-                        &options.wipe_elements,
-                    );
+                    filter_elements(&frame_dom.document, options);
                     let frame_base = get_base_url(&frame_dom.document)
                         .map(|href| resolve_url(base_url, &href))
                         .unwrap_or_else(|| base_url.clone());

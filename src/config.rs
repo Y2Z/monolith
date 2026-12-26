@@ -38,6 +38,7 @@ pub(crate) struct Config {
     pub(crate) isolate: Option<bool>,
     pub(crate) output: Option<String>,
     pub(crate) output_format: Option<MonolithOutputFormat>,
+    pub(crate) prefer_media_type: Option<String>,
     #[cfg_attr(not(feature = "cli"), allow(dead_code))]
     pub(crate) quiet: Option<bool>,
     pub(crate) remove_elements: Option<Vec<String>>,
@@ -235,6 +236,7 @@ fn set_scalar(config: &mut Config, key: &str, value: String) -> Result<(), Strin
         "isolate" => config.isolate = Some(parse_bool(&value)?),
         "output" => config.output = Some(value),
         "output_format" => config.output_format = Some(MonolithOutputFormat::from_str(&value)?),
+        "prefer_media_type" => config.prefer_media_type = Some(value),
         "quiet" => config.quiet = Some(parse_bool(&value)?),
         "remove_fonts" => config.remove_fonts = Some(parse_bool(&value)?),
         "remove_images" => config.remove_images = Some(parse_bool(&value)?),

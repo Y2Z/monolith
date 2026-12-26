@@ -124,6 +124,10 @@ struct Cli {
     #[arg(short, long, value_name = "result.html")]
     output: Option<String>,
 
+    /// Keep only audio/video sources of this MIME type when available
+    #[arg(short, long, value_name = "video/mp4")]
+    prefer_media_type: Option<String>,
+
     /// Suppress verbosity
     #[arg(short, long)]
     quiet: bool,
@@ -349,6 +353,9 @@ pub(crate) fn run() {
     if cli.output.is_some() {
         cfg.output = cli.output;
     }
+    if cli.prefer_media_type.is_some() {
+        cfg.prefer_media_type = cli.prefer_media_type;
+    }
     if cli.quiet {
         cfg.quiet = Some(true);
     }
@@ -414,6 +421,7 @@ pub(crate) fn run() {
         options.ignore_errors = cfg.ignore_errors.unwrap_or(false);
         options.insecure = cfg.insecure.unwrap_or(false);
         options.isolate = cfg.isolate.unwrap_or(false);
+        options.prefer_media_type = cfg.prefer_media_type;
         options.remove_styles = cfg.remove_styles.unwrap_or(false);
         options.remove_fonts = cfg.remove_fonts.unwrap_or(false);
         options.remove_images = cfg.remove_images.unwrap_or(false);

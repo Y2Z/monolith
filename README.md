@@ -164,6 +164,7 @@ Builds with GUI support (`--features gui`) open the graphical interface when lau
  - `-l`: Rewrite links between saved pages so they point to each other (`--interlink`)
  - `-n`: Extract contents of NOSCRIPT elements
  - `-o`: Write output to `file` (use “-” for STDOUT)
+ - `-p`: Keep only audio/video sources of the specified MIME type when available (e.g. `-p video/mp4`)
  - `-q`: Be quiet
  - `-r`: Completely remove `element(s)` from the document
  - `-s`: Exclude styles

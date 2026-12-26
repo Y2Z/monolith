@@ -1919,6 +1919,7 @@ impl MonolithApp {
     fn start(&mut self, ctx: &egui::Context) {
         let mut options: MonolithOptions = MonolithOptions {
             base_url: self.base_config.base_url.clone(),
+            prefer_media_type: self.base_config.prefer_media_type.clone(),
             ignore_errors: self.ignore_errors,
             insecure: self.insecure,
             timeout: self.timeout,

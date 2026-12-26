@@ -88,6 +88,22 @@ mod passing {
     }
 
     #[test]
+    fn discovers_only_preferred_audio_sources_when_available() {
+        let html = br#"<audio>
+            <source src="song.ogg" type="audio/ogg">
+            <source src="song.mp3" type="audio/mpeg">
+        </audio>"#;
+        let base = Url::parse("https://example.com/").unwrap();
+        let options = MonolithOptions {
+            prefer_media_type: Some("audio/ogg".to_string()),
+            ..Default::default()
+        };
+        let assets = discover_html_assets(html, None, &base, &options);
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].url, base.join("song.ogg").unwrap());
+    }
+
+    #[test]
     fn discovers_html_assets_respecting_options_and_domains() {
         let html = br#"<html>
         <head>

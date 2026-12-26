@@ -22,11 +22,11 @@ use crate::cors::PageOrigin;
 use crate::csp::{Destination, Policies, Request};
 use crate::har::{is_har, parse_har};
 use crate::html::{
-    add_favicon, base_url_allowed, document_policies, enter_document, find_nodes, get_base_url,
-    get_charset, get_robots, get_title, has_favicon, hash_named_elements, html_to_dom, inject_html,
-    inline_stylesheets, saved_policies, serialize_document, serialize_document_into, set_base_url,
-    set_charset, set_content_security_policies, set_metadata, set_node_attr, set_robots,
-    strip_elements, targets_element_anywhere, walk,
+    add_favicon, base_url_allowed, document_policies, enter_document, filter_elements, find_nodes,
+    get_base_url, get_charset, get_robots, get_title, has_favicon, hash_named_elements,
+    html_to_dom, inject_html, inline_stylesheets, saved_policies, serialize_document,
+    serialize_document_into, set_base_url, set_charset, set_content_security_policies,
+    set_metadata, set_node_attr, set_robots, targets_element_anywhere, walk,
 };
 use crate::mhtml::{
     ArchivedAsset, MhtmlArchive, is_mhtml, parse_mhtml, percent_decode, write_mhtml_document,
@@ -216,6 +216,8 @@ pub struct MonolithOptions {
     pub remove_images: bool,
     pub remove_js: bool,
     pub output_format: MonolithOutputFormat,
+    /// Keep only matching audio/video sources when this MIME type is available.
+    pub prefer_media_type: Option<String>,
     pub remove_elements: Vec<String>,
     /// Set for documents that replay responses, instead of relying on a network
     pub replay: bool,
@@ -655,11 +657,7 @@ fn create_monolithic_document_from_bytes(
         session.content_security = Policies::default();
         session.names_elements = false;
     }
-    strip_elements(
-        &dom.document,
-        &session.options.remove_elements,
-        &session.options.wipe_elements,
-    );
+    filter_elements(&dom.document, &session.options);
 
     // Relative links would lead elsewhere for documents with a base URL, and MHTML archives
     // have their documents' original URLs as base URLs

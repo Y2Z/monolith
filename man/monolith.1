@@ -189,6 +189,12 @@ inside that directory.
 Defaults to
 .IR %title%.%extension% .
 .TP
+.BR \-p ", " \-\-prefer\-media\-type " " \fItype\fR
+For each audio or video element with a source declaring the given MIME type
+(e.g.\&
+.IR video/mp4 ),
+omit alternative source formats. If no source matches, keep all sources.
+.TP
 .BR \-q ", " \-\-quiet
 Suppress informational and error messages on standard error.
 .TP
@@ -345,6 +351,7 @@ Supported keys:
 .BR isolate ,
 .BR output ,
 .BR output_format ,
+.BR prefer_media_type ,
 .BR quiet ,
 .BR remove_elements ,
 .BR remove_fonts ,

@@ -26,6 +26,34 @@ mod passing {
     }
 
     #[test]
+    fn preferred_media_type_only_removes_alternatives_when_it_matches() {
+        let html = r#"<video>
+            <source src="data:video/webm,other" type="video/webm">
+            <source src="data:video/mp4,keep" type='video/mp4; codecs="avc1"'>
+            <track src="data:text/vtt,subtitles">
+            Fallback
+        </video>
+        <audio><source src="data:audio/ogg,sound" type="audio/ogg"></audio>
+        <picture><source srcset="data:image/webp,image"><img alt="Cover"></picture>"#;
+
+        for args in [vec![], vec!["--prefer-media-type", "VIDEO/MP4"]] {
+            let output = crate::cli::monolith()
+                .args(&args)
+                .arg("-")
+                .write_stdin(html)
+                .assert()
+                .success();
+            let saved = crate::cli::without_metadata(&output.get_output().stdout);
+            assert_eq!(saved.contains("video/webm"), args.is_empty());
+            assert!(saved.contains("video/mp4"));
+            assert!(saved.contains("<track"));
+            assert!(saved.contains("Fallback"));
+            assert!(saved.contains("audio/ogg"));
+            assert!(saved.contains("<picture><source"));
+        }
+    }
+
+    #[test]
     fn print_help_information() {
         let mut cmd = crate::cli::monolith();
         let out = cmd.arg("-h").output().unwrap();

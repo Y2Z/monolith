@@ -1188,11 +1188,29 @@ pub fn process_noscript_contents(node: &Handle, mut process: impl FnMut(&RcDom))
 /// Multiple selectors can be given within one string, separated by commas.
 /// Selectors that don't make sense simply don't match anything.
 pub fn strip_elements(document: &Handle, remove: &[String], wipe: &[String]) {
+    strip_elements_with_preference(document, remove, wipe, None);
+}
+
+pub(crate) fn filter_elements(document: &Handle, options: &MonolithOptions) {
+    strip_elements_with_preference(
+        document,
+        &options.remove_elements,
+        &options.wipe_elements,
+        options.prefer_media_type.as_deref(),
+    );
+}
+
+fn strip_elements_with_preference(
+    document: &Handle,
+    remove: &[String],
+    wipe: &[String],
+    preferred: Option<&str>,
+) {
     let remove: Vec<Vec<String>> = parse_selectors(remove);
     let wipe: Vec<Vec<String>> = parse_selectors(wipe);
 
-    if !remove.is_empty() || !wipe.is_empty() {
-        strip_children(document, &remove, &wipe, &mut vec![]);
+    if !remove.is_empty() || !wipe.is_empty() || preferred.is_some() {
+        strip_children(document, &remove, &wipe, preferred, &mut vec![]);
     }
 }
 
@@ -1256,6 +1274,7 @@ fn strip_children(
     parent: &Handle,
     remove: &[Vec<String>],
     wipe: &[Vec<String>],
+    preferred: Option<&str>,
     ancestors: &mut Vec<Handle>,
 ) {
     let mut children: Vec<Handle> = Vec::new();
@@ -1277,11 +1296,11 @@ fn strip_children(
             process_noscript_contents(&child, |fragment| {
                 // The root is just a wrapper that doesn't exist in the document
                 if let Some(root) = fragment.document.children.borrow().first() {
-                    strip_children(root, remove, wipe, ancestors);
+                    strip_children(root, remove, wipe, preferred, ancestors);
                 }
             });
         }
-        strip_children(&child, remove, wipe, ancestors);
+        strip_children(&child, remove, wipe, preferred, ancestors);
         ancestors.pop();
 
         if !is_wiped {
@@ -1296,6 +1315,22 @@ fn strip_children(
                 grandchild.parent.set(Some(Rc::downgrade(parent)));
                 children.push(grandchild);
             }
+        }
+    }
+
+    if let Some(preferred) = preferred
+        && matches!(get_node_name(parent), Some("video" | "audio"))
+    {
+        let matches_type = |child: &Handle| {
+            get_node_name(child) == Some("source")
+                && get_node_attr(child, "src").is_some_and(|src| !src.trim().is_empty())
+                && get_node_attr(child, "type").is_some_and(|mime| {
+                    let mime = mime.split(';').next().unwrap_or_default().trim();
+                    !mime.is_empty() && mime.eq_ignore_ascii_case(preferred)
+                })
+        };
+        if children.iter().any(matches_type) {
+            children.retain(|child| get_node_name(child) != Some("source") || matches_type(child));
         }
     }
 
@@ -1723,11 +1758,7 @@ pub fn base_url_allowed(session: &Session, dom: &RcDom, document_url: &Url) -> O
 /// resolved the same way, unless they say otherwise with BASE elements of their own.
 fn embed_srcdoc(session: &mut Session, document_url: &Url, srcdoc: &str) -> String {
     let frame_dom = html_to_dom(srcdoc.as_bytes(), "utf-8".to_string());
-    strip_elements(
-        &frame_dom.document,
-        &session.options.remove_elements,
-        &session.options.wipe_elements,
-    );
+    filter_elements(&frame_dom.document, &session.options);
     // They have the policies of what they're in, and those of their own
     let inherited = session.content_security.len();
     let policies = session.content_security.inherited_by(document_url);
@@ -1924,11 +1955,7 @@ pub fn retrieve_and_embed_asset(
                         let alias = session.enter_expansion_alias(&resolved_url, &final_url);
                         let environment_encoding =
                             std::mem::replace(&mut session.environment_encoding, frame_encoding);
-                        strip_elements(
-                            &frame_dom.document,
-                            &session.options.remove_elements,
-                            &session.options.wipe_elements,
-                        );
+                        filter_elements(&frame_dom.document, &session.options);
                         // Frames have policies of their own, documents of data URLs have those of
                         // what they're in too (see csp.rs)
                         let (frame_policies, inherited) = match final_url.scheme() == "data" {
