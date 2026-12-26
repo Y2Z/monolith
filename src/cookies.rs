@@ -115,6 +115,10 @@ pub fn parse_cookie_file_contents(
     cookie_file_contents: &str,
 ) -> Result<Vec<Cookie>, CookieFileContentsParseError> {
     let mut cookies: Vec<Cookie> = Vec::new();
+    // Windows editors and PowerShell may save the file with a UTF-8 byte order mark
+    let cookie_file_contents = cookie_file_contents
+        .strip_prefix('\u{feff}')
+        .unwrap_or(cookie_file_contents);
 
     for (i, line) in cookie_file_contents.lines().enumerate() {
         if i == 0 {
