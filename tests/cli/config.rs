@@ -225,6 +225,25 @@ mod passing {
     }
 
     #[test]
+    fn config_with_byte_order_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("bom.conf");
+        fs::write(&conf, "\u{feff}# Saved on Windows\nremove_images = true\n").unwrap();
+
+        let mut cmd = crate::cli::monolith();
+        let out = cmd
+            .arg("-c")
+            .arg(&conf)
+            .arg("-")
+            .write_stdin("<img src=\"data:image/png,HELLO_IMG\">")
+            .output()
+            .unwrap();
+
+        assert_eq!(out.status.code(), Some(0));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("HELLO_IMG"));
+    }
+
+    #[test]
     fn cli_whitelist_works_with_config_domains() {
         let dir = tempfile::tempdir().unwrap();
         let conf = dir.path().join("domains.conf");

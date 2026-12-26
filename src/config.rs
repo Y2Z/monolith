@@ -159,6 +159,8 @@ pub(crate) fn load_from(path: &str) -> Result<Config, String> {
 }
 
 fn parse(contents: &str, path: &Path) -> Result<Config, String> {
+    // Windows editors and PowerShell may save the file with a UTF-8 byte order mark
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     let mut config = Config::default();
     let lines: Vec<&str> = contents.lines().collect();
     let mut index = 0;
