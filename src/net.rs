@@ -43,8 +43,8 @@ use crate::css::{
 use crate::html::document_policies;
 use crate::html::{
     LinkType, get_base_url, get_charset, get_node_attr, get_node_name, html_to_dom,
-    parse_link_type, preferred_picture_urls, preferred_srcset_url, source_request_mode,
-    strip_elements,
+    parse_link_type, preferred_media_urls, preferred_picture_urls, preferred_srcset_url,
+    source_request_mode, strip_elements,
 };
 use crate::mhtml::percent_decode;
 #[cfg(feature = "threads")]
@@ -2041,11 +2041,14 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
                     }
                 }
                 "source" => {
-                    // What's requested in CORS mode is left for when it's needed (see cors.rs)
-                    let skip_source_cors =
-                        !include_cors && source_request_mode(node) != RequestMode::NoCors;
-                    if let Some(src) = get_node_attr(node, "src").filter(|_| !skip_source_cors) {
-                        push_job(jobs, base_url, &src, AssetKind::Other);
+                    if !matches!(parent_name, "audio" | "video" | "picture") {
+                        // What's requested in CORS mode is left for when it's needed (see cors.rs)
+                        let skip_source_cors =
+                            !include_cors && source_request_mode(node) != RequestMode::NoCors;
+                        if let Some(src) = get_node_attr(node, "src").filter(|_| !skip_source_cors)
+                        {
+                            push_job(jobs, base_url, &src, AssetKind::Other);
+                        }
                     }
                 }
                 "script" => {
@@ -2097,13 +2100,29 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
                     }
                 }
                 "audio" => {
-                    if let Some(src) = get_node_attr(node, "src").filter(|_| !skip_cors) {
-                        push_job(jobs, base_url, &src, AssetKind::Other);
+                    if !skip_cors {
+                        if let Some(src) =
+                            get_node_attr(node, "src").filter(|s| !s.trim().is_empty())
+                        {
+                            push_job(jobs, base_url, &src, AssetKind::Other);
+                        } else {
+                            for url in preferred_media_urls(node, false) {
+                                push_job(jobs, base_url, &url, AssetKind::Other);
+                            }
+                        }
                     }
                 }
                 "video" => {
-                    if let Some(src) = get_node_attr(node, "src").filter(|_| !skip_cors) {
-                        push_job(jobs, base_url, &src, AssetKind::Other);
+                    if !skip_cors {
+                        if let Some(src) =
+                            get_node_attr(node, "src").filter(|s| !s.trim().is_empty())
+                        {
+                            push_job(jobs, base_url, &src, AssetKind::Other);
+                        } else {
+                            for url in preferred_media_urls(node, true) {
+                                push_job(jobs, base_url, &url, AssetKind::Other);
+                            }
+                        }
                     }
                     if !options.remove_images
                         && let Some(poster) = get_node_attr(node, "poster")

@@ -322,6 +322,16 @@ mod passing {
                 <source type="image/webp" srcset="hero-1600.webp 1600w">
                 <img src="hero-800.jpg" srcset="hero-400.jpg 400w, hero-1600.jpg 1600w">
             </picture>
+            <video>
+                <source src="clip.webm" type="video/webm">
+                <source src="clip.mp4" type="video/mp4">
+                <source src="clip.ogv" type="video/ogg">
+            </video>
+            <audio>
+                <source src="song.wav" type="audio/wav">
+                <source src="song.ogg" type="audio/ogg">
+                <source src="song.mp3" type="audio/mpeg">
+            </audio>
         </body>
         </html>"#;
         let base = Url::parse("https://example.com/").unwrap();
@@ -337,6 +347,8 @@ mod passing {
                 "https://example.com/inter.woff2",
                 "https://example.com/dark-1600.avif",
                 "https://example.com/hero-1600.avif",
+                "https://example.com/clip.mp4",
+                "https://example.com/song.mp3",
             ]
         );
     }

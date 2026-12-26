@@ -903,7 +903,7 @@ mod passing {
         ] {
             session.add_asset(
                 &document_url.join(path).unwrap(),
-                body,
+                &body.to_vec(),
                 media_type.to_string(),
                 String::new(),
             );
@@ -946,7 +946,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &document_url.join("font.woff").unwrap(),
-            b"WOFF1",
+            &b"WOFF1".to_vec(),
             "font/woff".to_string(),
             String::new(),
         );
@@ -979,7 +979,7 @@ mod passing {
         ] {
             session.add_asset(
                 &document_url.join(path).unwrap(),
-                body,
+                &body.to_vec(),
                 media_type.to_string(),
                 String::new(),
             );
