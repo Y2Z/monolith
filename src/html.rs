@@ -391,6 +391,7 @@ pub fn embed_srcset_as(
                     } else {
                         // MHTML
                         result.push_str(image_full_url.as_ref());
+                        session.log_asset_url_as(&image_full_url, mode);
                     }
                 }
                 Err(_) => {
