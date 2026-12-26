@@ -25,6 +25,15 @@ mod passing {
     }
 
     #[test]
+    fn parse_file_with_byte_order_mark() {
+        let file_contents =
+            "\u{feff}# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tUSER_TOKEN\tin\n";
+        let result = cookies::parse_cookie_file_contents(file_contents).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].name, "USER_TOKEN");
+    }
+
+    #[test]
     fn parse_multiline_file() {
         let file_contents = r#"# HTTP Cookie File
 127.0.0.1	FALSE	/	FALSE	0	USER_TOKEN	in
