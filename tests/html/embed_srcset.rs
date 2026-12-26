@@ -279,7 +279,7 @@ mod passing {
 
     #[test]
     fn picture_falls_back_when_best_candidate_is_unavailable() {
-        let base = Url::parse("file:///monolith-no-such-dir/page.html").unwrap();
+        let base = Url::parse("https://example.com/page.html").unwrap();
         let options = MonolithOptions {
             silent: true,
             ..Default::default()
@@ -291,6 +291,7 @@ mod passing {
             "image/webp".to_string(),
             String::new(),
         );
+        session.go_offline();
 
         let input = b"<picture>\
             <source type=\"image/avif\" srcset=\"missing.avif 1600w\">\
@@ -307,6 +308,7 @@ mod passing {
         .unwrap();
 
         assert!(result.contains("FALLBACKWEBP"), "{result}");
+        assert!(!result.contains("missing.avif"), "{result}");
     }
 
     #[test]
@@ -370,7 +372,7 @@ mod passing {
 
     #[test]
     fn video_falls_back_to_next_source_when_preferred_is_unavailable() {
-        let base = Url::parse("file:///monolith-no-such-dir/page.html").unwrap();
+        let base = Url::parse("https://example.com/page.html").unwrap();
         let options = MonolithOptions {
             silent: true,
             ..Default::default()
@@ -382,6 +384,7 @@ mod passing {
             "video/webm".to_string(),
             String::new(),
         );
+        session.go_offline();
 
         let input = b"<video>\
             <source src=\"missing.mp4\" type=\"video/mp4\">\
@@ -397,6 +400,7 @@ mod passing {
         .unwrap();
 
         assert!(result.contains("WEBMFALLBACK"), "{result}");
+        assert!(!result.contains("missing.mp4"), "{result}");
         assert_eq!(result.matches("<source").count(), 1, "{result}");
     }
 }

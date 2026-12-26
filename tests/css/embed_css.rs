@@ -934,7 +934,7 @@ mod passing {
 
     #[test]
     fn font_face_falls_back_when_woff2_is_missing() {
-        let document_url: Url = Url::parse("file:///monolith-no-such-dir/style.css").unwrap();
+        let document_url: Url = Url::parse("https://example.com/style.css").unwrap();
         let mut session = Session::new(
             None,
             None,
@@ -950,6 +950,7 @@ mod passing {
             "font/woff".to_string(),
             String::new(),
         );
+        session.go_offline();
 
         const CSS: &str = "@font-face { src: url(missing.woff2), url(font.woff); }";
         let result = embed_css(&mut session, &document_url, CSS);

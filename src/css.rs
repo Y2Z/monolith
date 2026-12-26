@@ -932,18 +932,22 @@ fn process_font_face_block(session: &mut Session, document_url: &Url, raw_block:
                 // Overridden by a later src: declaration (e.g. IE9 .eot compat declaration)
             }
             _ => {
-                let mut parser = Parser::new(decl);
-                let processed = process_css(
-                    session,
-                    document_url,
-                    &mut parser,
-                    FONT_FACE_RULE,
-                    "",
-                    "",
-                    false,
-                )
-                .unwrap();
-                result.push_str(&processed);
+                if decl.trim().is_empty() {
+                    result.push_str(decl);
+                } else {
+                    let mut parser = Parser::new(decl);
+                    let processed = process_css(
+                        session,
+                        document_url,
+                        &mut parser,
+                        FONT_FACE_RULE,
+                        "",
+                        "",
+                        false,
+                    )
+                    .unwrap();
+                    result.push_str(&processed);
+                }
             }
         }
     }
