@@ -98,6 +98,30 @@ mod passing {
         );
     }
 
+    #[test]
+    fn srcset_candidates_get_saved() {
+        let dir = std::env::current_dir().unwrap().join("tests/_data_/svg");
+        let page_url = Url::from_file_path(dir.join("index.html")).unwrap();
+        let image_url = Url::from_file_path(dir.join("image.svg")).unwrap();
+        let icons_url = Url::from_file_path(dir.join("icons.svg")).unwrap();
+        let html =
+            r#"<img srcset="image.svg 1x"><picture><source srcset="icons.svg"><img></picture>"#;
+        let session = silent_session(MonolithOutputFormat::MHTML);
+
+        let doc = create_monolithic_document_from_data(
+            session,
+            html.as_bytes().to_vec(),
+            None,
+            Some(page_url.to_string()),
+        )
+        .unwrap();
+        let archive = parse_mhtml(&doc.data, None).unwrap();
+
+        // The page points at the candidates, so they have to be in the archive
+        assert!(archive.contains(&image_url));
+        assert!(archive.contains(&icons_url));
+    }
+
     #[cfg(feature = "cli")]
     #[test]
     fn local_file_to_mhtml_and_back() {
