@@ -1,8 +1,10 @@
+use std::borrow::Cow;
+use std::cmp::Ordering;
+
 use cssparser::{
     ParseError, Parser, SourcePosition, Token, serialize_identifier, serialize_string,
 };
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
-use std::borrow::Cow;
 
 use crate::core::{MonolithOutputFormat, declared_encoding, print_error_message};
 use crate::cors::RequestMode;
@@ -335,6 +337,817 @@ pub fn format_quoted_string(string: &str) -> String {
     res
 }
 
+/// Preference order for redundant image formats: AVIF > WebP > common universal formats > others.
+/// Checks an explicit MIME type (e.g. `<source type="...">` or `image-set(... type("..."))`) first,
+/// falling back to a `data:` URL's media type or the URL's file extension.
+pub(crate) fn image_format_rank(media_type: Option<&str>, url: &str) -> u8 {
+    let media_type = media_type
+        .and_then(|t| t.split(';').next())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            let trimmed = url.trim_start();
+            trimmed
+                .get(..5)
+                .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
+                .and_then(|_| trimmed[5..].split([',', ';']).next())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        });
+
+    if let Some(media_type) = media_type {
+        if media_type.eq_ignore_ascii_case("image/avif") {
+            return 3;
+        }
+        if media_type.eq_ignore_ascii_case("image/webp") {
+            return 2;
+        }
+        if media_type.eq_ignore_ascii_case("image/png")
+            || media_type.eq_ignore_ascii_case("image/jpeg")
+            || media_type.eq_ignore_ascii_case("image/jpg")
+            || media_type.eq_ignore_ascii_case("image/gif")
+            || media_type.eq_ignore_ascii_case("image/svg+xml")
+        {
+            return 1;
+        }
+        return 0;
+    }
+
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let ext = path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext);
+
+    match ext {
+        Some(ext) if ext.eq_ignore_ascii_case("avif") => 3,
+        Some(ext) if ext.eq_ignore_ascii_case("webp") => 2,
+        Some(ext)
+            if ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("gif")
+                || ext.eq_ignore_ascii_case("svg") =>
+        {
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// Preference order for `@font-face` formats: WOFF2 > WOFF > OpenType/TrueType > others > legacy EOT/SVG.
+fn font_format_rank(format: Option<&str>, url: &str) -> u8 {
+    if let Some(fmt) = format.map(str::trim).filter(|f| !f.is_empty()) {
+        if fmt.eq_ignore_ascii_case("woff2") {
+            return 4;
+        }
+        if fmt.eq_ignore_ascii_case("woff") {
+            return 3;
+        }
+        if fmt.eq_ignore_ascii_case("opentype")
+            || fmt.eq_ignore_ascii_case("truetype")
+            || fmt.eq_ignore_ascii_case("otf")
+            || fmt.eq_ignore_ascii_case("ttf")
+        {
+            return 2;
+        }
+        if fmt.eq_ignore_ascii_case("embedded-opentype") || fmt.eq_ignore_ascii_case("svg") {
+            return 0;
+        }
+        return 1;
+    }
+
+    let trimmed = url.trim_start();
+    if trimmed
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        && let Some(mime) = trimmed[5..].split([',', ';']).next().map(str::trim)
+    {
+        if mime.eq_ignore_ascii_case("font/woff2")
+            || mime.eq_ignore_ascii_case("application/font-woff2")
+        {
+            return 4;
+        }
+        if mime.eq_ignore_ascii_case("font/woff")
+            || mime.eq_ignore_ascii_case("application/font-woff")
+        {
+            return 3;
+        }
+        if mime.eq_ignore_ascii_case("font/otf")
+            || mime.eq_ignore_ascii_case("font/ttf")
+            || mime.eq_ignore_ascii_case("font/sfnt")
+            || mime.eq_ignore_ascii_case("application/font-sfnt")
+            || mime.eq_ignore_ascii_case("application/x-font-ttf")
+            || mime.eq_ignore_ascii_case("application/x-font-otf")
+        {
+            return 2;
+        }
+        if mime.eq_ignore_ascii_case("application/vnd.ms-fontobject")
+            || mime.eq_ignore_ascii_case("image/svg+xml")
+        {
+            return 0;
+        }
+    }
+
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let ext = path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext);
+
+    match ext {
+        Some(ext) if ext.eq_ignore_ascii_case("woff2") => 4,
+        Some(ext) if ext.eq_ignore_ascii_case("woff") => 3,
+        Some(ext) if ext.eq_ignore_ascii_case("otf") || ext.eq_ignore_ascii_case("ttf") => 2,
+        Some(ext) if ext.eq_ignore_ascii_case("eot") || ext.eq_ignore_ascii_case("svg") => 0,
+        _ => 1,
+    }
+}
+
+fn consume_block(parser: &mut Parser) {
+    while let Ok(token) = parser.next_including_whitespace_and_comments() {
+        let is_block = matches!(
+            token,
+            Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock
+        );
+        if is_block {
+            let _ = parser.parse_nested_block(|parser| -> Result<(), ParseError<()>> {
+                consume_block(parser);
+                Ok(())
+            });
+        }
+    }
+}
+
+/// Reads the raw text inside the current nested block (between its delimiters).
+pub(crate) fn read_nested_block(parser: &mut Parser) -> String {
+    parser
+        .parse_nested_block(|parser| -> Result<String, ParseError<()>> {
+            let start = parser.position();
+            consume_block(parser);
+            Ok(parser.slice_from(start).to_string())
+        })
+        .unwrap_or_default()
+}
+
+fn skip_ws_and_comments(parser: &mut Parser) {
+    loop {
+        let state = parser.state();
+        match parser.next_including_whitespace_and_comments() {
+            Ok(Token::WhiteSpace(_) | Token::Comment(_)) => {}
+            _ => {
+                parser.reset(&state);
+                break;
+            }
+        }
+    }
+}
+
+enum FontSrcItem {
+    Local(String),
+    Url {
+        url: String,
+        format: Option<String>,
+        has_tech: bool,
+        suffix: String,
+    },
+}
+
+struct FontSrcDeclaration {
+    prefix: String,
+    items: Vec<FontSrcItem>,
+    has_semicolon: bool,
+}
+
+fn split_font_face_declarations(raw_block: &str) -> Vec<String> {
+    let mut declarations: Vec<String> = Vec::new();
+    let mut parser = Parser::new(raw_block);
+    let mut decl_start = parser.position();
+
+    while let Ok(token) = parser.next_including_whitespace_and_comments() {
+        let is_semicolon = *token == Token::Semicolon;
+        let is_block = matches!(
+            token,
+            Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock
+        );
+        if is_block {
+            let _ = read_nested_block(&mut parser);
+        }
+        if is_semicolon {
+            declarations.push(parser.slice_from(decl_start).to_string());
+            decl_start = parser.position();
+        }
+    }
+
+    let tail = parser.slice_from(decl_start);
+    if !tail.is_empty() {
+        declarations.push(tail.to_string());
+    }
+
+    declarations
+}
+
+fn parse_font_src_modifiers(
+    parser: &mut Parser,
+    has_semicolon: &mut bool,
+) -> (Option<String>, bool, String) {
+    let mut format: Option<String> = None;
+    let mut has_tech = false;
+    let suffix_start = parser.position();
+    let mut suffix_end_state = parser.state();
+
+    while let Ok(token) = parser.next_including_whitespace_and_comments() {
+        let token = token.clone();
+        match token {
+            Token::Comma => {
+                let end = parser.state();
+                parser.reset(&suffix_end_state);
+                let suffix = parser.slice_from(suffix_start).trim_end().to_string();
+                parser.reset(&end);
+                return (format, has_tech, suffix);
+            }
+            Token::Semicolon => {
+                *has_semicolon = true;
+                let end = parser.state();
+                parser.reset(&suffix_end_state);
+                let suffix = parser.slice_from(suffix_start).trim_end().to_string();
+                parser.reset(&end);
+                return (format, has_tech, suffix);
+            }
+            Token::Function(ref f) if f.eq_ignore_ascii_case("format") => {
+                let _ = parser.parse_nested_block(|parser| -> Result<(), ParseError<()>> {
+                    if let Ok(fmt) = parser.expect_ident_or_string() {
+                        format = Some(fmt.to_string());
+                    }
+                    consume_block(parser);
+                    Ok(())
+                });
+            }
+            Token::Function(ref f) if f.eq_ignore_ascii_case("tech") => {
+                has_tech = true;
+                let _ = read_nested_block(parser);
+            }
+            Token::Function(_)
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::CurlyBracketBlock => {
+                let _ = read_nested_block(parser);
+            }
+            _ => {}
+        }
+        suffix_end_state = parser.state();
+    }
+
+    let suffix = parser.slice_from(suffix_start).trim_end().to_string();
+    (format, has_tech, suffix)
+}
+
+fn parse_font_src_declaration(decl: &str) -> Option<FontSrcDeclaration> {
+    let mut parser = Parser::new(decl);
+    let decl_start = parser.position();
+
+    skip_ws_and_comments(&mut parser);
+    match parser.next_including_whitespace_and_comments() {
+        Ok(Token::Ident(name)) if name.eq_ignore_ascii_case("src") => {}
+        _ => return None,
+    }
+
+    skip_ws_and_comments(&mut parser);
+    if !matches!(
+        parser.next_including_whitespace_and_comments(),
+        Ok(Token::Colon)
+    ) {
+        return None;
+    }
+
+    skip_ws_and_comments(&mut parser);
+    let prefix = parser.slice_from(decl_start).to_string();
+
+    let mut items: Vec<FontSrcItem> = Vec::new();
+    let mut has_semicolon = false;
+
+    loop {
+        skip_ws_and_comments(&mut parser);
+        let item_start = parser.position();
+        let Ok(token) = parser.next_including_whitespace_and_comments() else {
+            break;
+        };
+        let token = token.clone();
+        match token {
+            Token::Semicolon => {
+                has_semicolon = true;
+                break;
+            }
+            Token::Comma => continue,
+            Token::Function(ref f) if f.eq_ignore_ascii_case("local") => {
+                let _ = read_nested_block(&mut parser);
+                let raw = parser.slice_from(item_start).to_string();
+                let _ = parse_font_src_modifiers(&mut parser, &mut has_semicolon);
+                items.push(FontSrcItem::Local(raw));
+                if has_semicolon {
+                    break;
+                }
+            }
+            Token::UnquotedUrl(ref u) => {
+                let url = u.to_string();
+                let (format, has_tech, suffix) =
+                    parse_font_src_modifiers(&mut parser, &mut has_semicolon);
+                items.push(FontSrcItem::Url {
+                    url,
+                    format,
+                    has_tech,
+                    suffix,
+                });
+                if has_semicolon {
+                    break;
+                }
+            }
+            Token::Function(ref f) if f.eq_ignore_ascii_case("url") => {
+                let url = parser
+                    .parse_nested_block(|parser| -> Result<String, ParseError<()>> {
+                        let s = parser.expect_string()?.to_string();
+                        consume_block(parser);
+                        Ok(s)
+                    })
+                    .unwrap_or_default();
+                let (format, has_tech, suffix) =
+                    parse_font_src_modifiers(&mut parser, &mut has_semicolon);
+                items.push(FontSrcItem::Url {
+                    url,
+                    format,
+                    has_tech,
+                    suffix,
+                });
+                if has_semicolon {
+                    break;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if items.is_empty() {
+        return None;
+    }
+
+    Some(FontSrcDeclaration {
+        prefix,
+        items,
+        has_semicolon,
+    })
+}
+
+fn rank_plain_font_indices(items: &[FontSrcItem]) -> Vec<usize> {
+    let mut indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| match item {
+            FontSrcItem::Url {
+                has_tech: false, ..
+            } => Some(i),
+            _ => None,
+        })
+        .collect();
+
+    indices.sort_by(|&a, &b| {
+        let FontSrcItem::Url {
+            url: url_a,
+            format: fmt_a,
+            ..
+        } = &items[a]
+        else {
+            return Ordering::Equal;
+        };
+        let FontSrcItem::Url {
+            url: url_b,
+            format: fmt_b,
+            ..
+        } = &items[b]
+        else {
+            return Ordering::Equal;
+        };
+
+        (!url_b.is_empty())
+            .cmp(&!url_a.is_empty())
+            .then_with(|| {
+                font_format_rank(fmt_b.as_deref(), url_b)
+                    .cmp(&font_format_rank(fmt_a.as_deref(), url_a))
+            })
+            .then_with(|| a.cmp(&b))
+    });
+
+    indices
+}
+
+/// Returns the URLs that `process_font_face_block()` will actually want to retrieve for a
+/// `@font-face` block (from its effective `src:` declaration, picking the single best font format).
+pub(crate) fn preferred_font_face_urls(raw_block: &str) -> Option<Vec<String>> {
+    let declarations = split_font_face_declarations(raw_block);
+    let parsed: Vec<Option<FontSrcDeclaration>> = declarations
+        .iter()
+        .map(|decl| parse_font_src_declaration(decl))
+        .collect();
+    let last_src = parsed.iter().rposition(Option::is_some)?;
+    let decl = parsed[last_src].as_ref()?;
+
+    let mut urls: Vec<String> = Vec::new();
+    for item in &decl.items {
+        if let FontSrcItem::Url {
+            url,
+            has_tech: true,
+            ..
+        } = item
+            && !url.is_empty()
+        {
+            urls.push(url.clone());
+        }
+    }
+    if let Some(&best_idx) = rank_plain_font_indices(&decl.items).first()
+        && let FontSrcItem::Url { url, .. } = &decl.items[best_idx]
+        && !url.is_empty()
+    {
+        urls.push(url.clone());
+    }
+
+    Some(urls)
+}
+
+fn embed_font_url(
+    session: &mut Session,
+    document_url: &Url,
+    raw_url: &str,
+) -> Result<Option<String>, Url> {
+    let full_url: Url = resolve_url(document_url, raw_url);
+
+    if session.options.output_format == MonolithOutputFormat::MHTML {
+        if session.is_allowed(&full_url, &Request::to(Destination::Font)) {
+            session.log_asset_url_as(&full_url, RequestMode::FONT);
+            Ok(Some(full_url.to_string()))
+        } else {
+            Ok(None)
+        }
+    } else {
+        match session.retrieve_for(
+            document_url,
+            &full_url,
+            RequestMode::FONT,
+            &Request::to(Destination::Font),
+        ) {
+            Ok(Some((data, final_url, media_type, charset))) => Ok(Some(create_data_url(
+                &media_type,
+                &charset,
+                data,
+                &final_url,
+                full_url.fragment(),
+            ))),
+            Ok(None) => Ok(None),
+            Err(_) => Err(full_url),
+        }
+    }
+}
+
+fn format_css_url(url: &str) -> String {
+    format!("url({})", format_quoted_string(url))
+}
+
+fn format_font_src_declaration(
+    session: &mut Session,
+    document_url: &Url,
+    decl: &FontSrcDeclaration,
+) -> String {
+    let mut emitted: Vec<String> = Vec::new();
+
+    for item in &decl.items {
+        if let FontSrcItem::Local(raw) = item {
+            emitted.push(raw.clone());
+        }
+    }
+
+    for item in &decl.items {
+        if let FontSrcItem::Url {
+            url,
+            has_tech: true,
+            suffix,
+            ..
+        } = item
+        {
+            if url.is_empty() {
+                emitted.push(format!("url(){}", suffix));
+                continue;
+            }
+            match embed_font_url(session, document_url, url) {
+                Ok(Some(embedded)) => {
+                    emitted.push(format!("{}{}", format_css_url(&embedded), suffix));
+                }
+                Ok(None) => {
+                    emitted.push(format!("{}{}", format_css_url(""), suffix));
+                }
+                Err(full_url) if full_url.scheme() == "http" || full_url.scheme() == "https" => {
+                    emitted.push(format!("{}{}", format_css_url(full_url.as_ref()), suffix));
+                }
+                Err(_) => {
+                    emitted.push(format!("url(){}", suffix));
+                }
+            }
+        }
+    }
+
+    let plain_order = rank_plain_font_indices(&decl.items);
+    if !plain_order.is_empty() {
+        let mut fallback_remote: Option<(String, &str)> = None;
+        let mut embedded_any = false;
+
+        for &idx in &plain_order {
+            let FontSrcItem::Url { url, suffix, .. } = &decl.items[idx] else {
+                continue;
+            };
+            if url.is_empty() {
+                continue;
+            }
+            match embed_font_url(session, document_url, url) {
+                Ok(Some(embedded)) => {
+                    emitted.push(format!("{}{}", format_css_url(&embedded), suffix));
+                    embedded_any = true;
+                    break;
+                }
+                Ok(None) => {}
+                Err(full_url) => {
+                    if fallback_remote.is_none()
+                        && (full_url.scheme() == "http" || full_url.scheme() == "https")
+                    {
+                        fallback_remote = Some((full_url.to_string(), suffix.as_str()));
+                    }
+                }
+            }
+        }
+
+        if !embedded_any {
+            if let Some((remote, suffix)) = fallback_remote {
+                emitted.push(format!("{}{}", format_css_url(&remote), suffix));
+            } else if let FontSrcItem::Url { url, suffix, .. } = &decl.items[plain_order[0]] {
+                if url.is_empty() {
+                    emitted.push(format!("url(){}", suffix));
+                } else {
+                    emitted.push(format!("{}{}", format_css_url(""), suffix));
+                }
+            }
+        }
+    }
+
+    format!(
+        "{}{}{}",
+        decl.prefix,
+        emitted.join(", "),
+        if decl.has_semicolon { ";" } else { "" }
+    )
+}
+
+fn process_font_face_block(session: &mut Session, document_url: &Url, raw_block: &str) -> String {
+    let declarations = split_font_face_declarations(raw_block);
+    let parsed: Vec<Option<FontSrcDeclaration>> = declarations
+        .iter()
+        .map(|decl| parse_font_src_declaration(decl))
+        .collect();
+    let last_src = parsed.iter().rposition(Option::is_some);
+
+    let mut result = String::new();
+    for (idx, decl) in declarations.iter().enumerate() {
+        match (&parsed[idx], last_src) {
+            (Some(src_decl), Some(last)) if idx == last => {
+                result.push_str(&format_font_src_declaration(
+                    session,
+                    document_url,
+                    src_decl,
+                ));
+            }
+            (Some(_), Some(_)) => {
+                // Overridden by a later src: declaration (e.g. IE9 .eot compat declaration)
+            }
+            _ => {
+                let mut parser = Parser::new(decl);
+                let processed = process_css(
+                    session,
+                    document_url,
+                    &mut parser,
+                    FONT_FACE_RULE,
+                    "",
+                    "",
+                    false,
+                )
+                .unwrap();
+                result.push_str(&processed);
+            }
+        }
+    }
+
+    result
+}
+
+struct ImageSetCandidate {
+    url: String,
+    resolution: f64,
+    media_type: Option<String>,
+}
+
+fn parse_resolution_dppx(raw: &str) -> Option<f64> {
+    let raw = raw.trim();
+    let lower = raw.to_ascii_lowercase();
+    let value = if let Some(num) = lower.strip_suffix("dppx") {
+        num.parse::<f64>().ok()?
+    } else if let Some(num) = lower.strip_suffix("dpcm") {
+        num.parse::<f64>().ok()? * 2.54 / 96.0
+    } else if let Some(num) = lower.strip_suffix("dpi") {
+        num.parse::<f64>().ok()? / 96.0
+    } else {
+        let num = lower.strip_suffix('x')?;
+        num.parse::<f64>().ok()?
+    };
+
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+fn parse_image_set(raw_block: &str) -> Option<Vec<ImageSetCandidate>> {
+    let mut parser = Parser::new(raw_block);
+    let mut candidates: Vec<ImageSetCandidate> = Vec::new();
+
+    let mut url: Option<String> = None;
+    let mut resolution: f64 = 1.0;
+    let mut media_type: Option<String> = None;
+    let mut has_tokens = false;
+
+    loop {
+        let token_offset = parser.position();
+        let Ok(token) = parser.next_including_whitespace_and_comments() else {
+            break;
+        };
+        let token = token.clone();
+        match token {
+            Token::WhiteSpace(_) | Token::Comment(_) => {}
+            Token::Comma => {
+                if has_tokens {
+                    candidates.push(ImageSetCandidate {
+                        url: url.take()?,
+                        resolution,
+                        media_type: media_type.take(),
+                    });
+                    resolution = 1.0;
+                    has_tokens = false;
+                }
+            }
+            Token::QuotedString(ref s) => {
+                has_tokens = true;
+                url = Some(s.to_string());
+            }
+            Token::UnquotedUrl(ref u) => {
+                has_tokens = true;
+                url = Some(u.to_string());
+            }
+            Token::Function(ref name) if name.eq_ignore_ascii_case("url") => {
+                has_tokens = true;
+                let extracted = parser
+                    .parse_nested_block(|parser| -> Result<String, ParseError<()>> {
+                        let s = parser.expect_string()?.to_string();
+                        consume_block(parser);
+                        Ok(s)
+                    })
+                    .ok()?;
+                url = Some(extracted);
+            }
+            Token::Function(ref name) if name.eq_ignore_ascii_case("type") => {
+                has_tokens = true;
+                let extracted = parser
+                    .parse_nested_block(|parser| -> Result<String, ParseError<()>> {
+                        let s = parser.expect_string()?.to_string();
+                        consume_block(parser);
+                        Ok(s)
+                    })
+                    .ok()?;
+                media_type = Some(extracted);
+            }
+            Token::Dimension { .. } => {
+                has_tokens = true;
+                resolution = parse_resolution_dppx(parser.slice_from(token_offset))?;
+            }
+            _ => return None,
+        }
+    }
+
+    if has_tokens {
+        candidates.push(ImageSetCandidate {
+            url: url?,
+            resolution,
+            media_type,
+        });
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    Some(candidates)
+}
+
+fn rank_image_set_candidates(candidates: &[ImageSetCandidate]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ca = &candidates[a];
+        let cb = &candidates[b];
+        (!cb.url.is_empty())
+            .cmp(&!ca.url.is_empty())
+            .then_with(|| cb.resolution.total_cmp(&ca.resolution))
+            .then_with(|| {
+                image_format_rank(cb.media_type.as_deref(), &cb.url)
+                    .cmp(&image_format_rank(ca.media_type.as_deref(), &ca.url))
+            })
+            .then_with(|| a.cmp(&b))
+    });
+    order
+}
+
+/// Returns `Some(Some(url))` for the winning candidate of an `image-set()`, `Some(None)` if all
+/// candidates had empty URLs, or `None` if the `image-set()` contains non-URL items (e.g. gradients).
+pub(crate) fn preferred_image_set_url(raw_block: &str) -> Option<Option<String>> {
+    let candidates = parse_image_set(raw_block)?;
+    let order = rank_image_set_candidates(&candidates);
+    let best = &candidates[order[0]];
+    if best.url.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(best.url.clone()))
+    }
+}
+
+fn process_image_set(
+    session: &mut Session,
+    document_url: &Url,
+    raw_block: &str,
+    rule_name: &str,
+    prop_name: &str,
+) -> Option<String> {
+    let candidates = parse_image_set(raw_block)?;
+
+    if session.options.remove_images && is_image_url_prop(prop_name) {
+        return Some(format_css_url(EMPTY_IMAGE_DATA_URL));
+    }
+
+    let order = rank_image_set_candidates(&candidates);
+    let mut fallback_remote: Option<String> = None;
+
+    for idx in order {
+        let candidate = &candidates[idx];
+        if candidate.url.is_empty() {
+            continue;
+        }
+        let resolved_url: Url = resolve_url(document_url, &candidate.url);
+
+        if session.options.output_format == MonolithOutputFormat::MHTML {
+            if session.is_allowed(&resolved_url, &url_request(rule_name)) {
+                session.log_asset_url_as(&resolved_url, url_mode(rule_name));
+                return Some(format_css_url(resolved_url.as_ref()));
+            }
+        } else {
+            match session.retrieve_for(
+                document_url,
+                &resolved_url,
+                url_mode(rule_name),
+                &url_request(rule_name),
+            ) {
+                Ok(Some((data, final_url, media_type, charset))) => {
+                    let data_url = create_data_url(
+                        &media_type,
+                        &charset,
+                        data,
+                        &final_url,
+                        resolved_url.fragment(),
+                    );
+                    return Some(format_css_url(&data_url));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    if fallback_remote.is_none()
+                        && (resolved_url.scheme() == "http" || resolved_url.scheme() == "https")
+                    {
+                        fallback_remote = Some(resolved_url.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    match fallback_remote {
+        Some(remote) => Some(format_css_url(&remote)),
+        None => Some(format_css_url("")),
+    }
+}
+
 /// image-set() takes URLs as plain strings too, e.g. image-set("a.png" 1x, "b.png" 2x)
 pub(crate) fn is_image_set_function(func_name: &str) -> bool {
     func_name.eq_ignore_ascii_case("image-set")
@@ -453,7 +1266,7 @@ pub fn process_css(
             Token::Colon => result.push(':'),
             Token::Comma => result.push(','),
             Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
-                if session.options.remove_fonts && curr_rule == "font-face" {
+                if session.options.remove_fonts && curr_rule.eq_ignore_ascii_case(FONT_FACE_RULE) {
                     continue;
                 }
 
@@ -486,25 +1299,31 @@ pub fn process_css(
                     continue;
                 }
 
-                // What's inside of @font-face blocks is about fonts, all the way down
-                let block_rule: &str = if curr_rule == FONT_FACE_RULE {
-                    FONT_FACE_RULE
-                } else {
-                    rule_name
-                };
-                let block_css: String = parser
-                    .parse_nested_block(|parser| {
-                        process_css(
-                            session,
-                            document_url,
-                            parser,
-                            block_rule,
-                            curr_prop.as_str(),
-                            func_name,
-                            rewrites_selectors,
-                        )
-                    })
-                    .unwrap();
+                let block_css: String =
+                    if closure == "}" && curr_rule.eq_ignore_ascii_case(FONT_FACE_RULE) {
+                        let raw_block = read_nested_block(parser);
+                        process_font_face_block(session, document_url, &raw_block)
+                    } else {
+                        // What's inside of @font-face blocks is about fonts, all the way down
+                        let block_rule: &str = if curr_rule.eq_ignore_ascii_case(FONT_FACE_RULE) {
+                            FONT_FACE_RULE
+                        } else {
+                            rule_name
+                        };
+                        parser
+                            .parse_nested_block(|parser| {
+                                process_css(
+                                    session,
+                                    document_url,
+                                    parser,
+                                    block_rule,
+                                    curr_prop.as_str(),
+                                    func_name,
+                                    rewrites_selectors,
+                                )
+                            })
+                            .unwrap()
+                    };
                 result.push_str(block_css.as_str());
 
                 result.push_str(closure);
@@ -540,7 +1359,7 @@ pub fn process_css(
             Token::AtKeyword(ref value) => {
                 curr_rule = value.to_string();
                 is_property_rule = value.eq_ignore_ascii_case(PROPERTY_RULE);
-                if session.options.remove_fonts && curr_rule == "font-face" {
+                if session.options.remove_fonts && curr_rule.eq_ignore_ascii_case(FONT_FACE_RULE) {
                     continue;
                 }
                 result.push('@');
@@ -588,7 +1407,6 @@ pub fn process_css(
                                 // Fonts other origins don't allow the page to use don't get used
                                 Ok(None) => result.push_str(&format_quoted_string("")),
                                 Ok(Some((data, final_url, media_type, charset))) => {
-                                    // TODO: if it's @font-face, exclude definitions of non-woff/woff-2 fonts (if woff/woff-2 are present)
                                     let data_url = create_data_url(
                                         &media_type,
                                         &charset,
@@ -717,6 +1535,37 @@ pub fn process_css(
                         .is_ok()
                 {
                     result.push_str(parser.slice_from(token_offset));
+                    continue;
+                }
+
+                if is_image_set_function(function_name) {
+                    let raw_block = read_nested_block(parser);
+                    if let Some(embedded) = process_image_set(
+                        session,
+                        document_url,
+                        &raw_block,
+                        rule_name,
+                        curr_prop.as_str(),
+                    ) {
+                        result.push_str(&embedded);
+                        continue;
+                    }
+
+                    result.push_str(function_name);
+                    result.push('(');
+                    let mut fallback_parser = Parser::new(&raw_block);
+                    let block_css: String = process_css(
+                        session,
+                        document_url,
+                        &mut fallback_parser,
+                        rule_name,
+                        curr_prop.as_str(),
+                        function_name,
+                        rewrites_selectors,
+                    )
+                    .unwrap();
+                    result.push_str(block_css.as_str());
+                    result.push(')');
                     continue;
                 }
 

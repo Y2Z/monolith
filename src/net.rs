@@ -35,12 +35,16 @@ use crate::core::{
 use crate::cors::{CorsRequest, PageOrigin, RequestMode};
 #[cfg(feature = "threads")]
 use crate::css::decode_css;
-use crate::css::{is_image_set_function, is_image_url_prop};
+use crate::css::{
+    is_image_set_function, is_image_url_prop, preferred_font_face_urls, preferred_image_set_url,
+    read_nested_block,
+};
 #[cfg(feature = "threads")]
 use crate::html::document_policies;
 use crate::html::{
-    LinkType, get_base_url, get_charset, get_node_attr, html_to_dom, parse_link_type, parse_srcset,
-    source_request_mode, strip_elements,
+    LinkType, get_base_url, get_charset, get_node_attr, get_node_name, html_to_dom,
+    parse_link_type, preferred_picture_urls, preferred_srcset_url, source_request_mode,
+    strip_elements,
 };
 use crate::mhtml::percent_decode;
 #[cfg(feature = "threads")]
@@ -1917,12 +1921,6 @@ fn push_job(jobs: &mut Vec<Job>, base_url: &Url, value: &str, kind: AssetKind) {
     }
 }
 
-fn push_srcset(jobs: &mut Vec<Job>, base_url: &Url, srcset: &str) {
-    for item in parse_srcset(srcset) {
-        push_job(jobs, base_url, item.path, AssetKind::Other);
-    }
-}
-
 fn node_text(node: &Handle) -> Vec<String> {
     node.children
         .borrow()
@@ -1980,13 +1978,29 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
                         push_job(jobs, base_url, &background, AssetKind::Other);
                     }
                 }
+                "picture" => {
+                    let skip_picture_cors = !include_cors
+                        && node
+                            .children
+                            .borrow()
+                            .iter()
+                            .find(|child| get_node_name(child) == Some("img"))
+                            .is_some_and(|img| has_cors_mode(img, "img"));
+                    if !options.remove_images && !skip_picture_cors {
+                        for url in preferred_picture_urls(node) {
+                            push_job(jobs, base_url, &url, AssetKind::Other);
+                        }
+                    }
+                }
                 "img" => {
-                    if !options.remove_images && !skip_cors {
-                        let src = get_node_attr(node, "src").unwrap_or_default();
-                        push_job(jobs, base_url, &src, AssetKind::Other);
-
-                        if let Some(srcset) = get_node_attr(node, "srcset") {
-                            push_srcset(jobs, base_url, &srcset);
+                    if parent_name != "picture" && !options.remove_images && !skip_cors {
+                        let src = get_node_attr(node, "src").filter(|s| !s.is_empty());
+                        let srcset = get_node_attr(node, "srcset").filter(|s| !s.is_empty());
+                        if let Some(url) = match srcset {
+                            Some(ref srcset) => preferred_srcset_url(srcset, src.as_deref()),
+                            None => src,
+                        } {
+                            push_job(jobs, base_url, &url, AssetKind::Other);
                         }
                     }
                 }
@@ -2032,13 +2046,6 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
                         !include_cors && source_request_mode(node) != RequestMode::NoCors;
                     if let Some(src) = get_node_attr(node, "src").filter(|_| !skip_source_cors) {
                         push_job(jobs, base_url, &src, AssetKind::Other);
-                    }
-                    if parent_name == "picture"
-                        && !options.remove_images
-                        && !skip_source_cors
-                        && let Some(srcset) = get_node_attr(node, "srcset")
-                    {
-                        push_srcset(jobs, base_url, &srcset);
                     }
                 }
                 "script" => {
@@ -2186,12 +2193,27 @@ fn collect_css(
 
         match token {
             Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
-                if options.remove_fonts && curr_rule == "font-face" {
+                if options.remove_fonts && curr_rule.eq_ignore_ascii_case("font-face") {
                     continue; // Unconsumed block gets skipped by the parser
+                }
+                if token == Token::CurlyBracketBlock && curr_rule.eq_ignore_ascii_case("font-face")
+                {
+                    let raw_block = read_nested_block(parser);
+                    if let Some(urls) = preferred_font_face_urls(&raw_block) {
+                        if include_cors || !is_requested_with_cors("font-face") {
+                            for url in urls {
+                                push_job(jobs, base_url, &url, AssetKind::Other);
+                            }
+                        }
+                        continue;
+                    }
+                    let mut fallback = Parser::new(&raw_block);
+                    collect_css(&mut fallback, ctx, "font-face", &curr_prop, func_name, jobs);
+                    continue;
                 }
                 let prop = curr_prop.clone();
                 // What's inside of @font-face blocks is about fonts, all the way down
-                let rule = match curr_rule == "font-face" {
+                let rule = match curr_rule.eq_ignore_ascii_case("font-face") {
                     true => "font-face",
                     false => rule_name,
                 };
@@ -2202,11 +2224,26 @@ fn collect_css(
             }
             Token::Function(ref name) => {
                 let name = name.to_string();
-                let rule = match rule_name == "font-face" {
+                let rule = match rule_name.eq_ignore_ascii_case("font-face") {
                     true => rule_name.to_string(),
                     false => curr_rule.clone(),
                 };
                 let prop = curr_prop.clone();
+                if is_image_set_function(&name) {
+                    let raw_block = read_nested_block(parser);
+                    if let Some(preferred) = preferred_image_set_url(&raw_block) {
+                        if let Some(url) = preferred
+                            && !(options.remove_images && is_image_url_prop(&prop))
+                            && (include_cors || !is_requested_with_cors(&rule))
+                        {
+                            push_job(jobs, base_url, &url, AssetKind::Other);
+                        }
+                        continue;
+                    }
+                    let mut fallback = Parser::new(&raw_block);
+                    collect_css(&mut fallback, ctx, &rule, &prop, &name, jobs);
+                    continue;
+                }
                 let _ = parser.parse_nested_block(|parser| -> Result<(), ParseError<()>> {
                     collect_css(parser, ctx, &rule, &prop, &name, jobs);
                     Ok(())

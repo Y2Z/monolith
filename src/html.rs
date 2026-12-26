@@ -10,6 +10,7 @@ use html5ever::{parse_document, parse_fragment};
 use markup5ever_rcdom::{Handle, Node, NodeData, RcDom, SerializableHandle};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::default::Default;
 use std::io::{self, Write};
@@ -23,7 +24,7 @@ use crate::cors::{PageOrigin, RequestMode};
 use crate::csp::{Destination, Inline, Policies, Policy, Request, Restrictions};
 use crate::css::{
     AttributeSelector, MATCHES_ATTRIBUTE, REWRITTEN_ATTRIBUTES, embed_css, embed_declarations,
-    embed_stylesheet,
+    embed_stylesheet, image_format_rank,
 };
 use crate::js::{attr_is_event_handler, escape_script_end_tag};
 use crate::net::without_credentials;
@@ -349,6 +350,439 @@ pub fn set_metadata(dom: &RcDom, source: Option<&Url>) {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ImageCandidate {
+    path: String,
+    descriptor: String,
+    media_type: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SrcSetDescriptor {
+    Width(u64),
+    Density(f64),
+    Invalid,
+}
+
+fn parse_srcset_descriptor(descriptor: &str) -> SrcSetDescriptor {
+    let trimmed = descriptor.trim();
+    if trimmed.is_empty() {
+        return SrcSetDescriptor::Density(1.0);
+    }
+    if let Some(num) = trimmed.strip_suffix(['w', 'W']) {
+        if !num.starts_with('+')
+            && let Ok(width) = num.parse::<u64>()
+            && width > 0
+        {
+            return SrcSetDescriptor::Width(width);
+        }
+        return SrcSetDescriptor::Invalid;
+    }
+    if let Some(num) = trimmed.strip_suffix(['x', 'X']) {
+        if let Ok(density) = num.parse::<f64>()
+            && density.is_finite()
+            && density > 0.0
+        {
+            return SrcSetDescriptor::Density(density);
+        }
+        return SrcSetDescriptor::Invalid;
+    }
+
+    SrcSetDescriptor::Invalid
+}
+
+/// Orders srcset descriptors from highest resolution to lowest: width descriptors beat density
+/// descriptors (per WHATWG, mixing them makes non-width candidates fallbacks), and invalid
+/// descriptors come last.
+fn cmp_srcset_descriptors(a: SrcSetDescriptor, b: SrcSetDescriptor) -> Ordering {
+    match (a, b) {
+        (SrcSetDescriptor::Width(aw), SrcSetDescriptor::Width(bw)) => bw.cmp(&aw),
+        (SrcSetDescriptor::Width(_), _) => Ordering::Less,
+        (_, SrcSetDescriptor::Width(_)) => Ordering::Greater,
+        (SrcSetDescriptor::Density(ad), SrcSetDescriptor::Density(bd)) => bd.total_cmp(&ad),
+        (SrcSetDescriptor::Density(_), SrcSetDescriptor::Invalid) => Ordering::Less,
+        (SrcSetDescriptor::Invalid, SrcSetDescriptor::Density(_)) => Ordering::Greater,
+        (SrcSetDescriptor::Invalid, SrcSetDescriptor::Invalid) => Ordering::Equal,
+    }
+}
+
+/// Ranks image candidates from best to worst: highest resolution first, then preferred format
+/// (`avif > webp > png/jpeg/gif/svg > other`), then original order.
+fn rank_image_candidates(candidates: &[ImageCandidate]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ca = &candidates[a];
+        let cb = &candidates[b];
+        cmp_srcset_descriptors(
+            parse_srcset_descriptor(&ca.descriptor),
+            parse_srcset_descriptor(&cb.descriptor),
+        )
+        .then_with(|| {
+            image_format_rank(cb.media_type.as_deref(), &cb.path)
+                .cmp(&image_format_rank(ca.media_type.as_deref(), &ca.path))
+        })
+        .then_with(|| a.cmp(&b))
+    });
+    order
+}
+
+fn format_srcset_entry(url: &str, descriptor: &str) -> String {
+    if descriptor.is_empty() {
+        url.to_string()
+    } else {
+        format!("{} {}", url, descriptor)
+    }
+}
+
+/// Picks the single best image URL from an `img`'s `srcset` (and optional `src` fallback).
+pub(crate) fn preferred_srcset_url(srcset: &str, fallback_src: Option<&str>) -> Option<String> {
+    let mut candidates: Vec<ImageCandidate> = parse_srcset(srcset)
+        .into_iter()
+        .map(|item| ImageCandidate {
+            path: item.path.to_string(),
+            descriptor: item.descriptor.to_string(),
+            media_type: None,
+        })
+        .collect();
+
+    if let Some(src) = fallback_src
+        && !src.is_empty()
+        && !candidates.iter().any(|c| c.path == src)
+    {
+        candidates.push(ImageCandidate {
+            path: src.to_string(),
+            descriptor: String::new(),
+            media_type: None,
+        });
+    }
+
+    let best = *rank_image_candidates(&candidates).first()?;
+    Some(candidates[best].path.clone())
+}
+
+/// Picks the winning image URLs for a `<picture>` element: one per distinct `media` query plus one
+/// across unconditional `<source>`s and the inner `<img>`.
+pub(crate) fn preferred_picture_urls(picture_node: &Handle) -> Vec<String> {
+    let children: Vec<Handle> = picture_node.children.borrow().clone();
+    let img_node: Option<&Handle> = children
+        .iter()
+        .find(|child| get_node_name(child) == Some("img"));
+
+    let mut media_groups: Vec<(String, Vec<ImageCandidate>)> = Vec::new();
+    let mut unconditional: Vec<ImageCandidate> = Vec::new();
+
+    for child in &children {
+        if get_node_name(child) != Some("source") {
+            continue;
+        }
+        let Some(srcset) = get_node_attr(child, "srcset").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let media_type = get_node_attr(child, "type").filter(|t| !t.trim().is_empty());
+        let items: Vec<ImageCandidate> = parse_srcset(&srcset)
+            .into_iter()
+            .map(|item| ImageCandidate {
+                path: item.path.to_string(),
+                descriptor: item.descriptor.to_string(),
+                media_type: media_type.clone(),
+            })
+            .collect();
+
+        let media = get_node_attr(child, "media")
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty());
+        if let Some(media_key) = media {
+            if let Some((_, group)) = media_groups.iter_mut().find(|(k, _)| *k == media_key) {
+                group.extend(items);
+            } else {
+                media_groups.push((media_key, items));
+            }
+        } else {
+            unconditional.extend(items);
+        }
+    }
+
+    if let Some(img) = img_node {
+        if let Some(img_srcset) = get_node_attr(img, "srcset")
+            && !img_srcset.is_empty()
+        {
+            for item in parse_srcset(&img_srcset) {
+                unconditional.push(ImageCandidate {
+                    path: item.path.to_string(),
+                    descriptor: item.descriptor.to_string(),
+                    media_type: None,
+                });
+            }
+        }
+        if let Some(img_src) = get_node_attr(img, "src")
+            && !img_src.is_empty()
+            && !unconditional.iter().any(|c| c.path == img_src)
+        {
+            unconditional.push(ImageCandidate {
+                path: img_src,
+                descriptor: String::new(),
+                media_type: None,
+            });
+        }
+    }
+
+    let mut urls: Vec<String> = Vec::new();
+    for (_, candidates) in media_groups {
+        if let Some(&best) = rank_image_candidates(&candidates).first() {
+            urls.push(candidates[best].path.clone());
+        }
+    }
+    if let Some(&best) = rank_image_candidates(&unconditional).first() {
+        urls.push(unconditional[best].path.clone());
+    }
+
+    urls
+}
+
+fn embed_best_srcset_candidate(
+    session: &mut Session,
+    document_url: &Url,
+    candidates: &[ImageCandidate],
+    mode: RequestMode,
+) -> Option<(String, Option<String>)> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let order = rank_image_candidates(candidates);
+    let first = &candidates[order[0]];
+
+    if session.options.remove_images {
+        return Some((
+            format_srcset_entry(EMPTY_IMAGE_DATA_URL, &first.descriptor),
+            None,
+        ));
+    }
+
+    let mut fallback_remote: Option<(String, Option<String>)> = None;
+
+    for idx in order {
+        let candidate = &candidates[idx];
+        let image_full_url: Url = resolve_url(document_url, &candidate.path);
+
+        if session.options.output_format == MonolithOutputFormat::MHTML {
+            if session.is_allowed(&image_full_url, &Request::to(Destination::Image)) {
+                session.log_asset_url_as(&image_full_url, mode);
+                return Some((
+                    format_srcset_entry(image_full_url.as_ref(), &candidate.descriptor),
+                    candidate.media_type.clone(),
+                ));
+            }
+        } else {
+            match session.retrieve_for(
+                document_url,
+                &image_full_url,
+                mode,
+                &Request::to(Destination::Image),
+            ) {
+                Ok(Some((image_data, image_final_url, image_media_type, image_charset))) => {
+                    let data_url = create_srcset_data_url(
+                        &image_media_type,
+                        &image_charset,
+                        image_data,
+                        &image_final_url,
+                        image_full_url.fragment(),
+                    );
+                    return Some((
+                        format_srcset_entry(&data_url, &candidate.descriptor),
+                        candidate.media_type.clone(),
+                    ));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    if fallback_remote.is_none()
+                        && (image_full_url.scheme() == "http" || image_full_url.scheme() == "https")
+                    {
+                        fallback_remote = Some((
+                            format_srcset_entry(image_full_url.as_ref(), &candidate.descriptor),
+                            candidate.media_type.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fallback_remote.or_else(|| {
+        Some((
+            format_srcset_entry(EMPTY_IMAGE_DATA_URL, &first.descriptor),
+            first.media_type.clone(),
+        ))
+    })
+}
+
+fn embed_image_candidates_on_img(
+    session: &mut Session,
+    document_url: &Url,
+    img_node: &Handle,
+    candidates: &[ImageCandidate],
+    mode: RequestMode,
+) {
+    let had_src = get_node_attr(img_node, "src").is_some();
+    set_node_attr(img_node, "srcset", None);
+    set_node_attr(img_node, "sizes", None);
+
+    if session.options.remove_images {
+        if had_src || !candidates.is_empty() {
+            set_node_attr(img_node, "src", Some(EMPTY_IMAGE_DATA_URL.to_string()));
+        }
+        return;
+    }
+
+    if candidates.is_empty() {
+        set_node_attr(img_node, "src", Some("".to_string()));
+        return;
+    }
+
+    let order = rank_image_candidates(candidates);
+    let mut fallback_remote: Option<String> = None;
+
+    for idx in order {
+        let candidate = &candidates[idx];
+        let full_url: Url = resolve_url(document_url, &candidate.path);
+
+        if session.options.output_format == MonolithOutputFormat::MHTML {
+            if session.is_allowed(&full_url, &Request::to(Destination::Image)) {
+                set_node_attr(img_node, "src", Some(full_url.to_string()));
+                session.log_asset_url_as(&full_url, mode);
+                return;
+            }
+        } else {
+            match session.retrieve_for(
+                document_url,
+                &full_url,
+                mode,
+                &Request::to(Destination::Image),
+            ) {
+                Ok(Some((data, final_url, media_type, charset))) => {
+                    let data_url = create_data_url(
+                        &media_type,
+                        &charset,
+                        data,
+                        &final_url,
+                        full_url.fragment(),
+                    );
+                    set_node_attr(img_node, "src", Some(data_url));
+                    return;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    if fallback_remote.is_none()
+                        && (full_url.scheme() == "http" || full_url.scheme() == "https")
+                    {
+                        fallback_remote = Some(full_url.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    set_node_attr(img_node, "src", fallback_remote);
+}
+
+fn embed_picture(session: &mut Session, document_url: &Url, picture_node: &Handle) {
+    let children: Vec<Handle> = picture_node.children.borrow().clone();
+    let img_node: Option<Handle> = children
+        .iter()
+        .find(|child| get_node_name(child) == Some("img"))
+        .cloned();
+    let mode: RequestMode = RequestMode::of_attribute(
+        img_node
+            .as_ref()
+            .and_then(|img| get_node_attr(img, "crossorigin"))
+            .as_deref(),
+    );
+
+    let mut media_groups: Vec<(String, Handle, Vec<ImageCandidate>)> = Vec::new();
+    let mut sources_to_remove: Vec<Handle> = Vec::new();
+    let mut unconditional: Vec<ImageCandidate> = Vec::new();
+
+    for child in &children {
+        if get_node_name(child) != Some("source") {
+            continue;
+        }
+        let Some(srcset) = get_node_attr(child, "srcset").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let media_type = get_node_attr(child, "type").filter(|t| !t.trim().is_empty());
+        let items: Vec<ImageCandidate> = parse_srcset(&srcset)
+            .into_iter()
+            .map(|item| ImageCandidate {
+                path: item.path.to_string(),
+                descriptor: item.descriptor.to_string(),
+                media_type: media_type.clone(),
+            })
+            .collect();
+
+        let media = get_node_attr(child, "media")
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty());
+        if let Some(media_key) = media {
+            if let Some((_, _, group)) = media_groups.iter_mut().find(|(k, _, _)| *k == media_key) {
+                group.extend(items);
+                sources_to_remove.push(child.clone());
+            } else {
+                media_groups.push((media_key, child.clone(), items));
+            }
+        } else if img_node.is_some() {
+            unconditional.extend(items);
+            sources_to_remove.push(child.clone());
+        } else if let Some((_, _, group)) = media_groups.iter_mut().find(|(k, _, _)| k.is_empty()) {
+            group.extend(items);
+            sources_to_remove.push(child.clone());
+        } else {
+            media_groups.push((String::new(), child.clone(), items));
+        }
+    }
+
+    if !sources_to_remove.is_empty() {
+        picture_node.children.borrow_mut().retain(|child| {
+            !sources_to_remove
+                .iter()
+                .any(|removed| Rc::ptr_eq(child, removed))
+        });
+    }
+
+    for (_, source_node, candidates) in media_groups {
+        if let Some((resolved_srcset, winning_type)) =
+            embed_best_srcset_candidate(session, document_url, &candidates, mode)
+        {
+            set_node_attr(&source_node, "srcset", Some(resolved_srcset));
+            set_node_attr(&source_node, "type", winning_type);
+        }
+    }
+
+    if let Some(img) = img_node {
+        if let Some(img_srcset) = get_node_attr(&img, "srcset")
+            && !img_srcset.is_empty()
+        {
+            for item in parse_srcset(&img_srcset) {
+                unconditional.push(ImageCandidate {
+                    path: item.path.to_string(),
+                    descriptor: item.descriptor.to_string(),
+                    media_type: None,
+                });
+            }
+        }
+        if let Some(img_src) = get_node_attr(&img, "src")
+            && !img_src.is_empty()
+            && !unconditional.iter().any(|c| c.path == img_src)
+        {
+            unconditional.push(ImageCandidate {
+                path: img_src,
+                descriptor: String::new(),
+                media_type: None,
+            });
+        }
+        embed_image_candidates_on_img(session, document_url, &img, &unconditional, mode);
+    }
+}
+
 pub fn embed_srcset(session: &mut Session, document_url: &Url, srcset: &str) -> String {
     embed_srcset_as(session, document_url, srcset, RequestMode::NoCors)
 }
@@ -360,65 +794,18 @@ pub fn embed_srcset_as(
     srcset: &str,
     mode: RequestMode,
 ) -> String {
-    let srcset_items: Vec<SrcSetItem> = parse_srcset(srcset);
+    let candidates: Vec<ImageCandidate> = parse_srcset(srcset)
+        .into_iter()
+        .map(|item| ImageCandidate {
+            path: item.path.to_string(),
+            descriptor: item.descriptor.to_string(),
+            media_type: None,
+        })
+        .collect();
 
-    // Embed assets
-    let mut result: String = "".to_string();
-    let mut i: usize = srcset_items.len();
-    for srcset_item in srcset_items {
-        if session.options.remove_images {
-            result.push_str(EMPTY_IMAGE_DATA_URL);
-        } else {
-            let image_full_url: Url = resolve_url(document_url, srcset_item.path);
-            match session.retrieve_for(
-                document_url,
-                &image_full_url,
-                mode,
-                &Request::to(Destination::Image),
-            ) {
-                // What the page isn't allowed to use shows nothing
-                Ok(None) => result.push_str(EMPTY_IMAGE_DATA_URL),
-                Ok(Some((image_data, image_final_url, image_media_type, image_charset))) => {
-                    if session.options.output_format != MonolithOutputFormat::MHTML {
-                        // Append retrieved asset as a data URL
-                        result.push_str(&create_srcset_data_url(
-                            &image_media_type,
-                            &image_charset,
-                            image_data,
-                            &image_final_url,
-                            image_full_url.fragment(),
-                        ));
-                    } else {
-                        // MHTML
-                        result.push_str(image_full_url.as_ref());
-                        session.log_asset_url_as(&image_full_url, mode);
-                    }
-                }
-                Err(_) => {
-                    // Keep remote reference if unable to retrieve the asset
-                    if image_full_url.scheme() == "http" || image_full_url.scheme() == "https" {
-                        result.push_str(image_full_url.as_ref());
-                    } else {
-                        // Avoid breaking the structure in case if not an HTTP(S) URL
-                        result.push_str(EMPTY_IMAGE_DATA_URL);
-                    }
-                }
-            }
-        }
-
-        if !srcset_item.descriptor.is_empty() {
-            result.push(' ');
-            result.push_str(srcset_item.descriptor);
-        }
-
-        if i > 1 {
-            result.push_str(", ");
-        }
-
-        i -= 1;
-    }
-
-    result
+    embed_best_srcset_candidate(session, document_url, &candidates, mode)
+        .map(|(value, _)| value)
+        .unwrap_or_default()
 }
 
 /// Attributes of stylesheet links that mean something for STYLE elements too, and ones that
@@ -2321,53 +2708,47 @@ fn walk_node(
                         }
                     }
                 }
+                "picture" => {
+                    embed_picture(session, document_url, node);
+                }
                 "img" => {
-                    // Images that scripts load on their own are what browsers are there for (-B),
-                    // attributes that only scripts know the meaning of get left alone
-                    let img_src: Option<String> = get_node_attr(node, "src");
-
-                    if session.options.remove_images {
-                        // Put empty image into src attribute
-                        if img_src.is_some() {
-                            set_node_attr(node, "src", Some(EMPTY_IMAGE_DATA_URL.to_string()));
-                        }
-                    } else if img_src.clone().unwrap_or_default().is_empty() {
-                        // Add empty src attribute
-                        set_node_attr(node, "src", Some("".to_string()));
-                    } else {
-                        // Add data URL src attribute
-                        let img_src: String = img_src.unwrap_or_default();
-
-                        if session.options.output_format != MonolithOutputFormat::MHTML {
-                            retrieve_and_embed_asset(session, document_url, node, "src", &img_src);
-                        } else {
-                            let img_src_full_url: Url = resolve_url(document_url, &img_src);
-                            if session
-                                .is_allowed(&img_src_full_url, &Request::to(Destination::Image))
-                            {
-                                set_node_attr(node, "src", Some(img_src_full_url.to_string()));
-                                session.log_asset_url_as(
-                                    &img_src_full_url,
-                                    RequestMode::of_attribute(
-                                        get_node_attr(node, "crossorigin").as_deref(),
-                                    ),
-                                );
-                            } else {
-                                set_node_attr(node, "src", None);
-                            }
-                        }
-                    }
-
-                    // Resolve srcset attribute
-                    if let Some(img_srcset) = get_node_attr(node, "srcset")
-                        && !img_srcset.is_empty()
-                    {
+                    // Images inside PICTURE are handled together with their SOURCE elements
+                    let parent_node = get_parent_node(node);
+                    if get_node_name(&parent_node) != Some("picture") {
+                        // Images that scripts load on their own are what browsers are there for (-B),
+                        // attributes that only scripts know the meaning of get left alone
                         let mode = RequestMode::of_attribute(
                             get_node_attr(node, "crossorigin").as_deref(),
                         );
-                        let resolved_srcset: String =
-                            embed_srcset_as(session, document_url, &img_srcset, mode);
-                        set_node_attr(node, "srcset", Some(resolved_srcset));
+                        let mut candidates: Vec<ImageCandidate> = Vec::new();
+                        if let Some(img_srcset) = get_node_attr(node, "srcset")
+                            && !img_srcset.is_empty()
+                        {
+                            for item in parse_srcset(&img_srcset) {
+                                candidates.push(ImageCandidate {
+                                    path: item.path.to_string(),
+                                    descriptor: item.descriptor.to_string(),
+                                    media_type: None,
+                                });
+                            }
+                        }
+                        if let Some(img_src) = get_node_attr(node, "src")
+                            && !img_src.is_empty()
+                            && !candidates.iter().any(|c| c.path == img_src)
+                        {
+                            candidates.push(ImageCandidate {
+                                path: img_src,
+                                descriptor: String::new(),
+                                media_type: None,
+                            });
+                        }
+                        embed_image_candidates_on_img(
+                            session,
+                            document_url,
+                            node,
+                            &candidates,
+                            mode,
+                        );
                     }
                 }
                 "input" => {
@@ -2629,9 +3010,6 @@ fn walk_node(
                     }
                 }
                 "source" => {
-                    let parent_node = get_parent_node(node);
-                    let parent_node_name: &str = get_node_name(&parent_node).unwrap_or_default();
-
                     if let Some(source_src) = get_node_attr(node, "src") {
                         if session.options.output_format != MonolithOutputFormat::MHTML {
                             retrieve_and_embed_asset(
@@ -2654,23 +3032,6 @@ fn walk_node(
                             } else {
                                 set_node_attr(node, "src", None);
                             }
-                        }
-                    }
-
-                    if let Some(source_attr_srcset_value) = get_node_attr(node, "srcset")
-                        && parent_node_name == "picture"
-                        && !source_attr_srcset_value.is_empty()
-                    {
-                        if session.options.remove_images {
-                            set_node_attr(node, "srcset", Some(EMPTY_IMAGE_DATA_URL.to_string()));
-                        } else {
-                            let resolved_srcset: String = embed_srcset_as(
-                                session,
-                                document_url,
-                                &source_attr_srcset_value,
-                                source_request_mode(node),
-                            );
-                            set_node_attr(node, "srcset", Some(resolved_srcset));
                         }
                     }
                 }
