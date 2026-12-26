@@ -783,6 +783,276 @@ fn embed_picture(session: &mut Session, document_url: &Url, picture_node: &Handl
     }
 }
 
+fn extract_media_type_and_ext<'a>(
+    media_type: Option<&'a str>,
+    url: &'a str,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let mime = media_type
+        .and_then(|t| t.split(';').next())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            let trimmed = url.trim_start();
+            trimmed
+                .get(..5)
+                .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
+                .and_then(|_| trimmed[5..].split([',', ';']).next())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        });
+
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let ext = path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext);
+
+    (mime, ext)
+}
+
+/// Preference order for redundant `<video>` sources: MP4 > WebM > Ogg > others.
+fn video_format_rank(media_type: Option<&str>, url: &str) -> u8 {
+    let (mime, ext) = extract_media_type_and_ext(media_type, url);
+
+    if let Some(mime) = mime {
+        if mime.eq_ignore_ascii_case("video/mp4") {
+            return 3;
+        }
+        if mime.eq_ignore_ascii_case("video/webm") {
+            return 2;
+        }
+        if mime.eq_ignore_ascii_case("video/ogg") {
+            return 1;
+        }
+        return 0;
+    }
+
+    match ext {
+        Some(ext) if ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("m4v") => 3,
+        Some(ext) if ext.eq_ignore_ascii_case("webm") => 2,
+        Some(ext) if ext.eq_ignore_ascii_case("ogv") || ext.eq_ignore_ascii_case("ogg") => 1,
+        _ => 0,
+    }
+}
+
+/// Preference order for redundant `<audio>` sources: MP4/AAC > MP3 > Ogg/Opus/WebM > FLAC > WAV/others.
+fn audio_format_rank(media_type: Option<&str>, url: &str) -> u8 {
+    let (mime, ext) = extract_media_type_and_ext(media_type, url);
+
+    if let Some(mime) = mime {
+        if mime.eq_ignore_ascii_case("audio/mp4")
+            || mime.eq_ignore_ascii_case("audio/aac")
+            || mime.eq_ignore_ascii_case("audio/x-m4a")
+        {
+            return 4;
+        }
+        if mime.eq_ignore_ascii_case("audio/mpeg") || mime.eq_ignore_ascii_case("audio/mp3") {
+            return 3;
+        }
+        if mime.eq_ignore_ascii_case("audio/ogg")
+            || mime.eq_ignore_ascii_case("audio/opus")
+            || mime.eq_ignore_ascii_case("audio/webm")
+        {
+            return 2;
+        }
+        if mime.eq_ignore_ascii_case("audio/flac") {
+            return 1;
+        }
+        return 0;
+    }
+
+    match ext {
+        Some(ext) if ext.eq_ignore_ascii_case("m4a") || ext.eq_ignore_ascii_case("aac") => 4,
+        Some(ext) if ext.eq_ignore_ascii_case("mp3") => 3,
+        Some(ext)
+            if ext.eq_ignore_ascii_case("ogg")
+                || ext.eq_ignore_ascii_case("oga")
+                || ext.eq_ignore_ascii_case("opus")
+                || ext.eq_ignore_ascii_case("weba")
+                || ext.eq_ignore_ascii_case("webm") =>
+        {
+            2
+        }
+        Some(ext) if ext.eq_ignore_ascii_case("flac") => 1,
+        _ => 0,
+    }
+}
+
+fn media_format_rank(is_video: bool, media_type: Option<&str>, url: &str) -> u8 {
+    if is_video {
+        video_format_rank(media_type, url)
+    } else {
+        audio_format_rank(media_type, url)
+    }
+}
+
+struct MediaSource {
+    node: Handle,
+    src: String,
+    media_type: Option<String>,
+}
+
+fn group_media_sources(media_node: &Handle) -> Vec<Vec<MediaSource>> {
+    let children: Vec<Handle> = media_node.children.borrow().clone();
+    let mut groups: Vec<(String, Vec<MediaSource>)> = Vec::new();
+
+    for child in children {
+        if get_node_name(&child) != Some("source") {
+            continue;
+        }
+        let Some(src) = get_node_attr(&child, "src").filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let media_type = get_node_attr(&child, "type").filter(|t| !t.trim().is_empty());
+        let media_key = get_node_attr(&child, "media")
+            .map(|m| m.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let entry = MediaSource {
+            node: child,
+            src,
+            media_type,
+        };
+        if let Some((_, group)) = groups.iter_mut().find(|(k, _)| *k == media_key) {
+            group.push(entry);
+        } else {
+            groups.push((media_key, vec![entry]));
+        }
+    }
+
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
+fn rank_media_sources(sources: &[MediaSource], is_video: bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..sources.len()).collect();
+    order.sort_by(|&a, &b| {
+        let sa = &sources[a];
+        let sb = &sources[b];
+        media_format_rank(is_video, sb.media_type.as_deref(), &sb.src)
+            .cmp(&media_format_rank(
+                is_video,
+                sa.media_type.as_deref(),
+                &sa.src,
+            ))
+            .then_with(|| a.cmp(&b))
+    });
+    order
+}
+
+/// Picks the winning `<source>` URLs for an `<audio>` or `<video>` element (one per `media` group).
+pub(crate) fn preferred_media_urls(media_node: &Handle, is_video: bool) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for group in group_media_sources(media_node) {
+        if let Some(&best) = rank_media_sources(&group, is_video).first() {
+            urls.push(group[best].src.clone());
+        }
+    }
+    urls
+}
+
+fn embed_media_sources(
+    session: &mut Session,
+    document_url: &Url,
+    media_node: &Handle,
+    is_video: bool,
+    has_direct_src: bool,
+) {
+    if has_direct_src {
+        // When <audio>/<video> has its own src, browsers ignore child <source> elements
+        media_node
+            .children
+            .borrow_mut()
+            .retain(|child| get_node_name(child) != Some("source"));
+        return;
+    }
+
+    let mode: RequestMode =
+        RequestMode::of_attribute(get_node_attr(media_node, "crossorigin").as_deref());
+    let mut sources_to_remove: Vec<Handle> = Vec::new();
+
+    for group in group_media_sources(media_node) {
+        let order = rank_media_sources(&group, is_video);
+        let mut kept: Vec<Handle> = Vec::new();
+        let mut fallback_remote: Option<(Handle, String)> = None;
+        let mut embedded = false;
+
+        for idx in order {
+            let source = &group[idx];
+            let full_url: Url = resolve_url(document_url, &source.src);
+
+            if session.options.output_format == MonolithOutputFormat::MHTML {
+                if session.is_allowed(&full_url, &Request::to(Destination::Media)) {
+                    set_node_attr(&source.node, "src", Some(full_url.to_string()));
+                    session.log_asset_url_as(&full_url, mode);
+                    kept.push(source.node.clone());
+                    embedded = true;
+                    break;
+                }
+                set_node_attr(&source.node, "src", None);
+                kept.push(source.node.clone());
+            } else {
+                match session.retrieve_for(
+                    document_url,
+                    &full_url,
+                    mode,
+                    &Request::to(Destination::Media),
+                ) {
+                    Ok(Some((data, final_url, media_type, charset))) => {
+                        let data_url = create_data_url(
+                            &media_type,
+                            &charset,
+                            data,
+                            &final_url,
+                            full_url.fragment(),
+                        );
+                        set_node_attr(&source.node, "src", Some(data_url));
+                        kept.push(source.node.clone());
+                        embedded = true;
+                        break;
+                    }
+                    Ok(None) => {
+                        set_node_attr(&source.node, "src", None);
+                        kept.push(source.node.clone());
+                    }
+                    Err(_) => {
+                        if fallback_remote.is_none()
+                            && (full_url.scheme() == "http" || full_url.scheme() == "https")
+                        {
+                            fallback_remote = Some((source.node.clone(), full_url.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !embedded {
+            if let Some((node, remote_url)) = fallback_remote {
+                set_node_attr(&node, "src", Some(remote_url));
+                kept.push(node);
+            } else if kept.is_empty()
+                && let Some(first) = group.first()
+            {
+                set_node_attr(&first.node, "src", None);
+                kept.push(first.node.clone());
+            }
+        }
+
+        for source in &group {
+            if !kept.iter().any(|k| Rc::ptr_eq(k, &source.node)) {
+                sources_to_remove.push(source.node.clone());
+            }
+        }
+    }
+
+    if !sources_to_remove.is_empty() {
+        media_node.children.borrow_mut().retain(|child| {
+            !sources_to_remove
+                .iter()
+                .any(|removed| Rc::ptr_eq(child, removed))
+        });
+    }
+}
+
 pub fn embed_srcset(session: &mut Session, document_url: &Url, srcset: &str) -> String {
     embed_srcset_as(session, document_url, srcset, RequestMode::NoCors)
 }
@@ -3010,7 +3280,12 @@ fn walk_node(
                     }
                 }
                 "source" => {
-                    if let Some(source_src) = get_node_attr(node, "src") {
+                    let parent_node = get_parent_node(node);
+                    if !matches!(
+                        get_node_name(&parent_node),
+                        Some("audio" | "video" | "picture")
+                    ) && let Some(source_src) = get_node_attr(node, "src")
+                    {
                         if session.options.output_format != MonolithOutputFormat::MHTML {
                             retrieve_and_embed_asset(
                                 session,
@@ -3304,7 +3579,9 @@ fn walk_node(
                 }
                 "audio" => {
                     // Embed audio source
+                    let mut has_direct_src = false;
                     if let Some(audio_attr_src_value) = get_node_attr(node, "src") {
+                        has_direct_src = !audio_attr_src_value.trim().is_empty();
                         if session.options.output_format != MonolithOutputFormat::MHTML {
                             retrieve_and_embed_asset(
                                 session,
@@ -3331,10 +3608,13 @@ fn walk_node(
                             }
                         }
                     }
+                    embed_media_sources(session, document_url, node, false, has_direct_src);
                 }
                 "video" => {
                     // Embed video source
+                    let mut has_direct_src = false;
                     if let Some(video_attr_src_value) = get_node_attr(node, "src") {
+                        has_direct_src = !video_attr_src_value.trim().is_empty();
                         if session.options.output_format != MonolithOutputFormat::MHTML {
                             retrieve_and_embed_asset(
                                 session,
@@ -3361,6 +3641,7 @@ fn walk_node(
                             }
                         }
                     }
+                    embed_media_sources(session, document_url, node, true, has_direct_src);
 
                     // Embed poster images
                     if let Some(video_attr_poster_value) = get_node_attr(node, "poster") {

@@ -148,13 +148,13 @@ mod passing {
         let mut session = Session::new(None, None, options).unwrap();
         session.add_asset(
             &Url::parse("https://example.com/small.jpg").unwrap(),
-            b"SMALL",
+            &b"SMALL".to_vec(),
             "image/jpeg".to_string(),
             String::new(),
         );
         session.add_asset(
             &Url::parse("https://example.com/large.jpg").unwrap(),
-            b"LARGE",
+            &b"LARGE".to_vec(),
             "image/jpeg".to_string(),
             String::new(),
         );
@@ -196,7 +196,7 @@ mod passing {
         ] {
             session.add_asset(
                 &base.join(path).unwrap(),
-                body,
+                &body.to_vec(),
                 media_type.to_string(),
                 String::new(),
             );
@@ -248,13 +248,13 @@ mod passing {
         let mut session = Session::new(None, None, options).unwrap();
         session.add_asset(
             &base.join("small.avif").unwrap(),
-            b"SMALLAVIF",
+            &b"SMALLAVIF".to_vec(),
             "image/avif".to_string(),
             String::new(),
         );
         session.add_asset(
             &base.join("large.jpg").unwrap(),
-            b"LARGEJPG",
+            &b"LARGEJPG".to_vec(),
             "image/jpeg".to_string(),
             String::new(),
         );
@@ -287,7 +287,7 @@ mod passing {
         let mut session = Session::new(None, None, options).unwrap();
         session.add_asset(
             &base.join("fallback.webp").unwrap(),
-            b"FALLBACKWEBP",
+            &b"FALLBACKWEBP".to_vec(),
             "image/webp".to_string(),
             String::new(),
         );
@@ -307,6 +307,97 @@ mod passing {
         .unwrap();
 
         assert!(result.contains("FALLBACKWEBP"), "{result}");
+    }
+
+    #[test]
+    fn video_and_audio_deduplicate_sources_preserving_tracks_and_fallback() {
+        let base = Url::parse("https://example.com/").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session = Session::new(None, None, options).unwrap();
+        for (path, media_type, body) in [
+            ("clip.webm", "video/webm", b"WEBMVID".as_slice()),
+            ("clip.mp4", "video/mp4", b"MP4VID".as_slice()),
+            ("clip.ogv", "video/ogg", b"OGGVID".as_slice()),
+            ("song.wav", "audio/wav", b"WAVAUD".as_slice()),
+            ("song.ogg", "audio/ogg", b"OGGAUD".as_slice()),
+            ("song.mp3", "audio/mpeg", b"MP3AUD".as_slice()),
+            ("song.m4a", "audio/mp4", b"M4AAUD".as_slice()),
+        ] {
+            session.add_asset(
+                &base.join(path).unwrap(),
+                &body.to_vec(),
+                media_type.to_string(),
+                String::new(),
+            );
+        }
+
+        let input = b"<video>\
+            <source src=\"clip.webm\" type=\"video/webm\">\
+            <source src=\"clip.mp4\" type='video/mp4; codecs=\"avc1\"'>\
+            <source src=\"clip.ogv\" type=\"video/ogg\">\
+            <track src=\"data:text/vtt,WEBVTT\">\
+            Fallback text\
+        </video>\
+        <audio>\
+            <source src=\"song.wav\" type=\"audio/wav\">\
+            <source src=\"song.ogg\" type=\"audio/ogg\">\
+            <source src=\"song.mp3\" type=\"audio/mpeg\">\
+            <source src=\"song.m4a\" type=\"audio/mp4\">\
+        </audio>";
+        let dom = html::html_to_dom(input, "utf-8".to_string());
+        html::walk(&mut session, &base, &dom.document);
+        let result = String::from_utf8(html::serialize_document(
+            dom,
+            "utf-8".to_string(),
+            &MonolithOptions::default(),
+        ))
+        .unwrap();
+
+        assert!(result.contains("MP4VID"), "{result}");
+        assert!(!result.contains("WEBMVID"), "{result}");
+        assert!(!result.contains("OGGVID"), "{result}");
+        assert!(result.contains("<track"), "{result}");
+        assert!(result.contains("Fallback text"), "{result}");
+        assert!(result.contains("M4AAUD"), "{result}");
+        assert!(!result.contains("MP3AUD"), "{result}");
+        assert!(!result.contains("OGGAUD"), "{result}");
+        assert!(!result.contains("WAVAUD"), "{result}");
+        assert_eq!(result.matches("<source").count(), 2, "{result}");
+    }
+
+    #[test]
+    fn video_falls_back_to_next_source_when_preferred_is_unavailable() {
+        let base = Url::parse("file:///monolith-no-such-dir/page.html").unwrap();
+        let options = MonolithOptions {
+            silent: true,
+            ..Default::default()
+        };
+        let mut session = Session::new(None, None, options).unwrap();
+        session.add_asset(
+            &base.join("clip.webm").unwrap(),
+            &b"WEBMFALLBACK".to_vec(),
+            "video/webm".to_string(),
+            String::new(),
+        );
+
+        let input = b"<video>\
+            <source src=\"missing.mp4\" type=\"video/mp4\">\
+            <source src=\"clip.webm\" type=\"video/webm\">\
+        </video>";
+        let dom = html::html_to_dom(input, "utf-8".to_string());
+        html::walk(&mut session, &base, &dom.document);
+        let result = String::from_utf8(html::serialize_document(
+            dom,
+            "utf-8".to_string(),
+            &MonolithOptions::default(),
+        ))
+        .unwrap();
+
+        assert!(result.contains("WEBMFALLBACK"), "{result}");
+        assert_eq!(result.matches("<source").count(), 1, "{result}");
     }
 }
 
