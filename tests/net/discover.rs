@@ -16,7 +16,8 @@ mod passing {
     #[test]
     fn discovers_image_set_strings_but_not_their_types() {
         let css = r#"a { background-image: image-set("a.avif" type("image/avif"), "a.png" 2x) }
-        b { background: -webkit-image-set("b.png" 1x, "" 2x) }"#;
+        b { background: -webkit-image-set("b.png" 1x, "" 2x) }
+        c { background-image: image-set("c.png" 2x, "c.webp" 2x, "c.avif" type("image/avif") 2x) }"#;
         let base = Url::parse("https://example.com/css/style.css").unwrap();
 
         let urls: Vec<String> = discover_css_assets(css, &base, &MonolithOptions::default())
@@ -27,9 +28,9 @@ mod passing {
         assert_eq!(
             urls,
             vec![
-                "https://example.com/css/a.avif",
                 "https://example.com/css/a.png",
                 "https://example.com/css/b.png",
+                "https://example.com/css/c.avif",
             ]
         );
     }
@@ -69,10 +70,6 @@ mod passing {
                 },
                 DiscoveredAsset {
                     url: Url::parse("https://cdn.example.com/static/font.woff2").unwrap(),
-                    kind: AssetKind::Other,
-                },
-                DiscoveredAsset {
-                    url: Url::parse("https://cdn.example.com/static/hero.png").unwrap(),
                     kind: AssetKind::Other,
                 },
                 DiscoveredAsset {
@@ -298,6 +295,48 @@ mod passing {
                     url: Url::parse("https://sub.example.com/pic.png").unwrap(),
                     kind: AssetKind::Other,
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn discovers_only_preferred_font_and_picture_variants() {
+        let html = br#"<html>
+        <head>
+            <style>
+                @font-face {
+                    font-family: Inter;
+                    src: url("inter.eot");
+                    src: url("inter.eot?#iefix") format("embedded-opentype"),
+                         url("inter.woff2") format("woff2"),
+                         url("inter.woff") format("woff"),
+                         url("inter.ttf") format("truetype");
+                }
+            </style>
+        </head>
+        <body>
+            <picture>
+                <source media="(prefers-color-scheme: dark)" type="image/avif" srcset="dark-800.avif 800w, dark-1600.avif 1600w">
+                <source media="(prefers-color-scheme: dark)" type="image/webp" srcset="dark-1600.webp 1600w">
+                <source type="image/avif" srcset="hero-400.avif 400w, hero-1600.avif 1600w">
+                <source type="image/webp" srcset="hero-1600.webp 1600w">
+                <img src="hero-800.jpg" srcset="hero-400.jpg 400w, hero-1600.jpg 1600w">
+            </picture>
+        </body>
+        </html>"#;
+        let base = Url::parse("https://example.com/").unwrap();
+        let urls: Vec<String> =
+            discover_html_assets(html, None, &base, &MonolithOptions::default())
+                .iter()
+                .map(|asset| asset.url.to_string())
+                .collect();
+
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/inter.woff2",
+                "https://example.com/dark-1600.avif",
+                "https://example.com/hero-1600.avif",
             ]
         );
     }

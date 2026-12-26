@@ -212,8 +212,8 @@ mod passing {
         assert_eq!(
             embed_css(&mut session, &document_url, STYLE),
             format!(
-                "background-image: image-set(\"{empty_image}\" 1x, \"{empty_image}\" 2x); \
-                background: -webkit-image-set(\"{empty_image}\" 1x, url(\"{empty_image}\") 2x) no-repeat",
+                "background-image: url(\"{empty_image}\"); \
+                background: url(\"{empty_image}\") no-repeat",
                 empty_image = EMPTY_IMAGE_DATA_URL
             )
         );
@@ -233,8 +233,8 @@ mod passing {
 
         assert_eq!(
             embed_css(&mut session, &document_url, STYLE),
-            "background-image: image-set(\"\" type(\"image/avif\"), \"\" 2x); \
-            background: -webkit-image-set(\"\" 1x)"
+            "background-image: url(\"\"); \
+            background: url(\"\")"
         );
     }
 
@@ -875,5 +875,126 @@ mod passing {
             ";
 
         assert_eq!(embed_css(&mut session, &document_url, CSS), CSS_OUT);
+    }
+
+    #[test]
+    fn font_face_picks_woff2_and_drops_overridden_src() {
+        let document_url: Url = Url::parse("https://example.com/style.css").unwrap();
+        let mut session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for (path, media_type, body) in [
+            (
+                "font.eot",
+                "application/vnd.ms-fontobject",
+                b"EOT".as_slice(),
+            ),
+            ("font.woff2", "font/woff2", b"WOFF2".as_slice()),
+            ("font.woff", "font/woff", b"WOFF1".as_slice()),
+            ("font.ttf", "font/ttf", b"TTF".as_slice()),
+            ("font.svg", "image/svg+xml", b"SVG".as_slice()),
+        ] {
+            session.add_asset(
+                &document_url.join(path).unwrap(),
+                body,
+                media_type.to_string(),
+                String::new(),
+            );
+        }
+
+        const CSS: &str = "\
+            @font-face {\n    \
+                font-family: \"Inter\";\n    \
+                src: url(\"font.eot\");\n    \
+                src: local(\"Inter\"),\n         \
+                     url(\"font.eot?#iefix\") format(\"embedded-opentype\"),\n         \
+                     url(\"font.woff2\") format(\"woff2\"),\n         \
+                     url(\"font.woff\") format(\"woff\"),\n         \
+                     url(\"font.ttf\") format(\"truetype\"),\n         \
+                     url(\"font.svg#Inter\") format(\"svg\");\n\
+            }\n";
+
+        let result = embed_css(&mut session, &document_url, CSS);
+
+        assert!(result.contains("local(\"Inter\")"), "{result}");
+        assert!(result.contains("WOFF2"), "{result}");
+        assert!(result.contains("format(\"woff2\")"), "{result}");
+        assert!(!result.contains("EOT"), "{result}");
+        assert!(!result.contains("WOFF1"), "{result}");
+        assert!(!result.contains("TTF"), "{result}");
+        assert!(!result.contains("SVG"), "{result}");
+    }
+
+    #[test]
+    fn font_face_falls_back_when_woff2_is_missing() {
+        let document_url: Url = Url::parse("file:///monolith-no-such-dir/style.css").unwrap();
+        let mut session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.add_asset(
+            &document_url.join("font.woff").unwrap(),
+            b"WOFF1",
+            "font/woff".to_string(),
+            String::new(),
+        );
+
+        const CSS: &str = "@font-face { src: url(missing.woff2), url(font.woff); }";
+        let result = embed_css(&mut session, &document_url, CSS);
+
+        assert!(result.contains("WOFF1"), "{result}");
+        assert!(!result.contains("missing.woff2"), "{result}");
+    }
+
+    #[test]
+    fn image_set_picks_highest_resolution_then_avif_over_webp_over_png() {
+        let document_url: Url = Url::parse("https://example.com/style.css").unwrap();
+        let mut session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (path, media_type, body) in [
+            ("a-1x.avif", "image/avif", b"AVIF1X".as_slice()),
+            ("a-2x.png", "image/png", b"PNG2X".as_slice()),
+            ("b.png", "image/png", b"BPNG".as_slice()),
+            ("b.webp", "image/webp", b"BWEBP".as_slice()),
+            ("b.avif", "image/avif", b"BAVIF".as_slice()),
+        ] {
+            session.add_asset(
+                &document_url.join(path).unwrap(),
+                body,
+                media_type.to_string(),
+                String::new(),
+            );
+        }
+
+        const CSS: &str = "\
+            .a { background-image: image-set(\"a-1x.avif\" type(\"image/avif\") 1x, \"a-2x.png\" 2x); }\n\
+            .b { background-image: image-set(url(\"b.png\") 2x, url(\"b.webp\") type(\"image/webp\") 2x, \"b.avif\" type(\"image/avif\") 192dpi); }\n";
+        let result = embed_css(&mut session, &document_url, CSS);
+
+        assert!(result.contains("PNG2X"), "{result}");
+        assert!(!result.contains("AVIF1X"), "{result}");
+        assert!(result.contains("BAVIF"), "{result}");
+        assert!(!result.contains("BWEBP"), "{result}");
+        assert!(!result.contains("BPNG"), "{result}");
+        assert!(!result.contains("image-set("), "{result}");
     }
 }

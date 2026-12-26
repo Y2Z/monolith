@@ -210,8 +210,9 @@ mod passing {
         // Pictures go by their images
         assert!(!output.contains("ASSET/denied.webp"));
         assert!(output.contains("ASSET/allowed.png"));
-        // Sets of sources are base64-encoded
-        assert!(output.contains(&dataurl::base64::encode(b"ASSET/denied-plain.webp")));
+        // Redundant fallback image is dropped when a preferred <source> succeeds
+        assert!(output.contains("ASSET/denied-plain.webp"));
+        assert!(!output.contains("ASSET/plain.png"));
         assert!(!output.contains(&dataurl::base64::encode(b"ASSET/denied.webp")));
         assert!(errors.contains("/denied.mp4 (blocked by CORS)"));
         assert!(errors.contains("/denied.webp (blocked by CORS)"));
