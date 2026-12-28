@@ -170,6 +170,67 @@ mod passing {
     }
 
     #[test]
+    fn discovers_css_urls_whatever_their_case() {
+        let css = r#"
+            @IMPORT "nested.css";
+            @Font-Face { src: URL("demo.woff2"); }
+            body { background: URL("bg.png"); }
+        "#;
+        let base = Url::parse("https://example.com/styles/main.css").unwrap();
+        let options = MonolithOptions {
+            remove_fonts: true,
+            ..Default::default()
+        };
+
+        let urls: Vec<String> = discover_css_assets(css, &base, &options)
+            .iter()
+            .map(|asset| asset.url.to_string())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://example.com/styles/nested.css",
+                "https://example.com/styles/bg.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn discovers_no_css_urls_that_are_not_assets() {
+        let css = r#"
+            @namespace url(http://www.w3.org/1999/xhtml);
+            @namespace svg url("http://www.w3.org/2000/svg");
+            svg|a { clip-path: url('#clip'); background: url("bg.png"); }
+        "#;
+        let base = Url::parse("https://example.com/styles/main.css").unwrap();
+
+        let urls: Vec<String> = discover_css_assets(css, &base, &MonolithOptions::default())
+            .iter()
+            .map(|asset| asset.url.to_string())
+            .collect();
+        assert_eq!(urls, ["https://example.com/styles/bg.png"]);
+    }
+
+    #[test]
+    fn discovers_no_css_images_wherever_they_are_in_values() {
+        let css = r#"
+            a:hover { background: no-repeat url(a.png) }
+            p { color: red; background: #fff center url("b.png"); src: url("c.bin") }
+        "#;
+        let base = Url::parse("https://example.com/styles/main.css").unwrap();
+        let options = MonolithOptions {
+            remove_images: true,
+            ..Default::default()
+        };
+
+        let urls: Vec<String> = discover_css_assets(css, &base, &options)
+            .iter()
+            .map(|asset| asset.url.to_string())
+            .collect();
+        assert_eq!(urls, ["https://example.com/styles/c.bin"]);
+    }
+
+    #[test]
     fn discovers_table_background_attributes() {
         let html = b"<table background=\"table.png\"><thead background=\"thead.png\">\
             <tr background=\"tr.png\"><th background=\"th.png\"></th></tr></thead>\
