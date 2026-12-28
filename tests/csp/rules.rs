@@ -134,6 +134,26 @@ mod passing {
     }
 
     #[test]
+    fn any_host() {
+        // A star in place of the host stands for every host there is
+        let policies = policies("https://a.b/", "img-src https://*; font-src *:8080");
+        assert!(allows(&policies, Destination::Image, "https://c.d/i.png"));
+        assert!(allows(
+            &policies,
+            Destination::Image,
+            "https://x.c.d/images/i.png"
+        ));
+        assert!(!allows(&policies, Destination::Image, "http://c.d/i.png"));
+        assert!(!allows(&policies, Destination::Image, "data:image/png,"));
+        assert!(allows(
+            &policies,
+            Destination::Font,
+            "https://c.d:8080/f.woff"
+        ));
+        assert!(!allows(&policies, Destination::Font, "https://c.d/f.woff"));
+    }
+
+    #[test]
     fn every_policy_has_to_allow() {
         let policies = policies("https://a.b/", "img-src *, img-src https://c.d");
         assert!(allows(&policies, Destination::Image, "https://c.d/i.png"));
