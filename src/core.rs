@@ -22,11 +22,11 @@ use crate::cors::PageOrigin;
 use crate::csp::{Destination, Policies, Request};
 use crate::har::{is_har, parse_har};
 use crate::html::{
-    add_favicon, base_url_allowed, document_policies, enter_document, find_nodes, get_base_url,
-    get_charset, get_robots, get_title, has_favicon, hash_named_elements, html_to_dom, inject_html,
-    inline_stylesheets, saved_policies, serialize_document, serialize_document_into, set_base_url,
-    set_charset, set_content_security_policies, set_metadata, set_node_attr, set_robots,
-    strip_elements, targets_element_anywhere, walk,
+    add_favicon, base_url_allowed, deduplicate_css_images, document_policies, enter_document,
+    find_nodes, get_base_url, get_charset, get_robots, get_title, has_favicon, hash_named_elements,
+    html_to_dom, inject_html, inline_stylesheets, saved_policies, serialize_document,
+    serialize_document_into, set_base_url, set_charset, set_content_security_policies,
+    set_metadata, set_node_attr, set_robots, strip_elements, targets_element_anywhere, walk,
 };
 use crate::mhtml::{
     ArchivedAsset, MhtmlArchive, is_mhtml, parse_mhtml, percent_decode, write_mhtml_document,
@@ -731,6 +731,7 @@ fn create_monolithic_document_from_bytes(
     // Stylesheets go where they can be as long as they need to be
     if session.options.output_format == MonolithOutputFormat::HTML {
         inline_stylesheets(&dom, &dom.document);
+        deduplicate_css_images(&mut session, &dom);
     }
 
     // Update or add new BASE element to reroute network requests and hash-links

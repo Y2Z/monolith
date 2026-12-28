@@ -1,6 +1,7 @@
 mod add_favicon;
 mod check_integrity;
 mod compose_csp;
+mod deduplicate_css_images;
 mod embed_srcset;
 mod get_base_url;
 mod get_charset;

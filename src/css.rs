@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use cssparser::{
     ParseError, Parser, SourcePosition, Token, serialize_identifier, serialize_string,
@@ -1633,4 +1634,329 @@ pub fn process_css(
     }
 
     Ok(result)
+}
+
+/// Minimum length of an embedded `data:` URL to hoist into a CSS custom property when repeated.
+const MIN_DEDUP_DATA_URL_LEN: usize = 64;
+const CSS_VAR_PREFIX: &str = "--monolith-";
+/// Element CSS properties whose `url(...)` values can safely be replaced with `var(--monolith-N)`.
+/// Excludes `@counter-style` descriptors, where `var()` is not valid CSS.
+const CSS_DEDUPLICABLE_IMAGE_PROPS: &[&str] = &[
+    "background",
+    "background-image",
+    "border-image",
+    "border-image-source",
+    "content",
+    "cursor",
+    "list-style",
+    "list-style-image",
+    "mask",
+    "mask-image",
+    "-webkit-mask",
+    "-webkit-mask-image",
+];
+
+fn is_deduplicable_image_prop(prop_name: &str) -> bool {
+    CSS_DEDUPLICABLE_IMAGE_PROPS
+        .iter()
+        .any(|p| prop_name.eq_ignore_ascii_case(p))
+}
+
+fn is_descriptor_at_rule(rule_name: &str) -> bool {
+    matches!(
+        rule_name,
+        "font-face"
+            | "counter-style"
+            | "property"
+            | "font-feature-values"
+            | "font-palette-values"
+            | "page"
+            | "position-try"
+    )
+}
+
+fn is_deduplicable_data_url(url: &str) -> bool {
+    url.len() >= MIN_DEDUP_DATA_URL_LEN
+        && url
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+        && !url.to_ascii_lowercase().contains("</style")
+}
+
+fn parse_single_string_url_args(parser: &mut Parser) -> Option<String> {
+    parser
+        .parse_nested_block(|nested| -> Result<Option<String>, ParseError<()>> {
+            let Ok(s) = nested.expect_string().map(|s| s.to_string()) else {
+                consume_block(nested);
+                return Ok(None);
+            };
+            if nested.next().is_ok() {
+                consume_block(nested);
+                return Ok(None);
+            }
+            Ok(Some(s))
+        })
+        .unwrap_or(None)
+}
+
+#[derive(Default)]
+pub(crate) struct CssImageCollector {
+    counts: HashMap<String, usize>,
+    order: Vec<String>,
+    next_var_index: usize,
+}
+
+impl CssImageCollector {
+    pub(crate) fn scan(&mut self, css: &str) {
+        let mut parser = Parser::new(css);
+        self.scan_parser(&mut parser);
+    }
+
+    fn record(&mut self, url: &str) {
+        if !is_deduplicable_data_url(url) {
+            return;
+        }
+        if let Some(count) = self.counts.get_mut(url) {
+            *count += 1;
+        } else {
+            self.counts.insert(url.to_string(), 1);
+            self.order.push(url.to_string());
+        }
+    }
+
+    fn observe_ident(&mut self, ident: &str) {
+        if let Some(suffix) = ident.strip_prefix(CSS_VAR_PREFIX)
+            && let Ok(index) = suffix.parse::<usize>()
+        {
+            self.next_var_index = self.next_var_index.max(index.saturating_add(1));
+        }
+    }
+
+    fn scan_parser(&mut self, parser: &mut Parser) {
+        let mut is_descriptor_rule = false;
+        let mut curr_prop = String::new();
+        let mut is_value = false;
+
+        while let Ok(token) = parser.next_including_whitespace_and_comments() {
+            let token = token.clone();
+            match token {
+                Token::Semicolon => {
+                    is_descriptor_rule = false;
+                    curr_prop.clear();
+                    is_value = false;
+                }
+                Token::Colon => {
+                    is_value = true;
+                }
+                Token::Ident(ref value) => {
+                    self.observe_ident(value);
+                    if !is_value {
+                        curr_prop = value.to_string();
+                    }
+                }
+                Token::AtKeyword(ref value) => {
+                    is_descriptor_rule = is_descriptor_at_rule(&value.to_ascii_lowercase());
+                }
+                Token::CurlyBracketBlock => {
+                    if !is_descriptor_rule {
+                        let _ = parser.parse_nested_block(|nested| -> Result<(), ParseError<()>> {
+                            self.scan_parser(nested);
+                            Ok(())
+                        });
+                    } else {
+                        let _ = read_nested_block(parser);
+                    }
+                    is_descriptor_rule = false;
+                    curr_prop.clear();
+                    is_value = false;
+                }
+                Token::ParenthesisBlock | Token::SquareBracketBlock => {
+                    let _ = read_nested_block(parser);
+                }
+                Token::UnquotedUrl(ref value) => {
+                    if is_value && is_deduplicable_image_prop(&curr_prop) {
+                        self.record(value);
+                    }
+                }
+                Token::Function(ref name) => {
+                    if name.eq_ignore_ascii_case("url")
+                        && is_value
+                        && is_deduplicable_image_prop(&curr_prop)
+                    {
+                        if let Some(url_str) = parse_single_string_url_args(parser) {
+                            self.record(&url_str);
+                        }
+                    } else {
+                        let _ = read_nested_block(parser);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Builds the deduplication table: `(url -> var_name)` plus deterministic `(var_name, url)`
+    /// list in order of first appearance. Only URLs appearing 2+ times are included.
+    pub(crate) fn build(self) -> (HashMap<String, String>, Vec<(String, String)>) {
+        let mut vars: HashMap<String, String> = HashMap::new();
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut next_index = self.next_var_index;
+
+        for url in self.order {
+            if self.counts.get(&url).copied().unwrap_or(0) < 2 {
+                continue;
+            }
+            let var_name = format!("{}{}", CSS_VAR_PREFIX, next_index);
+            next_index += 1;
+            vars.insert(url.clone(), var_name.clone());
+            entries.push((var_name, url));
+        }
+
+        (vars, entries)
+    }
+}
+
+pub(crate) fn replace_css_image_data_urls(
+    css: &str,
+    vars: &HashMap<String, String>,
+) -> Option<String> {
+    if vars.is_empty() {
+        return None;
+    }
+    let mut parser = Parser::new(css);
+    let mut out = String::new();
+    let mut changed = false;
+    rewrite_css_image_urls(&mut parser, vars, &mut out, &mut changed);
+    changed.then_some(out)
+}
+
+fn rewrite_css_image_urls(
+    parser: &mut Parser,
+    vars: &HashMap<String, String>,
+    out: &mut String,
+    changed: &mut bool,
+) {
+    let mut copied_until = parser.position();
+    let mut is_descriptor_rule = false;
+    let mut curr_prop = String::new();
+    let mut is_value = false;
+
+    loop {
+        let before_token = parser.state();
+        let Ok(token) = parser.next_including_whitespace_and_comments() else {
+            break;
+        };
+        let token = token.clone();
+        match token {
+            Token::Semicolon => {
+                is_descriptor_rule = false;
+                curr_prop.clear();
+                is_value = false;
+            }
+            Token::Colon => {
+                is_value = true;
+            }
+            Token::Ident(ref value) => {
+                if !is_value {
+                    curr_prop = value.to_string();
+                }
+            }
+            Token::AtKeyword(ref value) => {
+                is_descriptor_rule = is_descriptor_at_rule(&value.to_ascii_lowercase());
+            }
+            Token::CurlyBracketBlock => {
+                if !is_descriptor_rule {
+                    let after_open_state = parser.state();
+                    let after_open_pos = parser.position();
+                    let mut inner = String::new();
+                    let mut inner_changed = false;
+                    let _ = parser.parse_nested_block(|nested| -> Result<(), ParseError<()>> {
+                        rewrite_css_image_urls(nested, vars, &mut inner, &mut inner_changed);
+                        Ok(())
+                    });
+                    if inner_changed {
+                        let has_close = parser.slice_from(after_open_pos).ends_with('}');
+                        let after_block_state = parser.state();
+                        parser.reset(&after_open_state);
+                        out.push_str(parser.slice_from(copied_until));
+                        out.push_str(&inner);
+                        if has_close {
+                            out.push('}');
+                        }
+                        parser.reset(&after_block_state);
+                        copied_until = parser.position();
+                        *changed = true;
+                    }
+                } else {
+                    let _ = read_nested_block(parser);
+                }
+                is_descriptor_rule = false;
+                curr_prop.clear();
+                is_value = false;
+            }
+            Token::ParenthesisBlock | Token::SquareBracketBlock => {
+                let _ = read_nested_block(parser);
+            }
+            Token::UnquotedUrl(ref value) => {
+                if is_value
+                    && is_deduplicable_image_prop(&curr_prop)
+                    && let Some(var_name) = vars.get(value.as_ref())
+                {
+                    let after_token = parser.state();
+                    parser.reset(&before_token);
+                    out.push_str(parser.slice_from(copied_until));
+                    out.push_str("var(");
+                    out.push_str(var_name);
+                    out.push(')');
+                    parser.reset(&after_token);
+                    copied_until = parser.position();
+                    *changed = true;
+                }
+            }
+            Token::Function(ref name) => {
+                let extracted = if name.eq_ignore_ascii_case("url")
+                    && is_value
+                    && is_deduplicable_image_prop(&curr_prop)
+                {
+                    parse_single_string_url_args(parser)
+                } else {
+                    let _ = read_nested_block(parser);
+                    None
+                };
+                if let Some(url_str) = extracted
+                    && let Some(var_name) = vars.get(&url_str)
+                {
+                    let after_token = parser.state();
+                    parser.reset(&before_token);
+                    out.push_str(parser.slice_from(copied_until));
+                    out.push_str("var(");
+                    out.push_str(var_name);
+                    out.push(')');
+                    parser.reset(&after_token);
+                    copied_until = parser.position();
+                    *changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if *changed {
+        out.push_str(parser.slice_from(copied_until));
+    }
+}
+
+/// Formats deduplicated CSS image custom property declarations for injection into `<head>`.
+/// Uses `:root` for broad browser/renderer compatibility; switching to `@property` later
+/// only requires changing this function.
+pub(crate) fn format_css_image_variables(entries: &[(String, String)]) -> String {
+    let mut css = String::from(":root{");
+    for (var_name, data_url) in entries {
+        css.push_str(var_name);
+        css.push_str(":url(");
+        css.push_str(&format_quoted_string(data_url));
+        css.push_str(");");
+    }
+    css.push('}');
+    css
 }

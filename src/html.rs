@@ -23,8 +23,9 @@ use crate::core::{
 use crate::cors::{PageOrigin, RequestMode};
 use crate::csp::{Destination, Inline, Policies, Policy, Request, Restrictions};
 use crate::css::{
-    AttributeSelector, MATCHES_ATTRIBUTE, REWRITTEN_ATTRIBUTES, embed_css, embed_declarations,
-    embed_stylesheet, image_format_rank,
+    AttributeSelector, CssImageCollector, MATCHES_ATTRIBUTE, REWRITTEN_ATTRIBUTES, embed_css,
+    embed_declarations, embed_stylesheet, format_css_image_variables, image_format_rank,
+    replace_css_image_data_urls,
 };
 use crate::js::{attr_is_event_handler, escape_script_end_tag};
 use crate::net::without_credentials;
@@ -1161,6 +1162,97 @@ fn stylesheet_as_style_element(dom: &RcDom, node: &Handle) -> Option<Handle> {
     style.children.borrow_mut().push(text);
 
     Some(style)
+}
+
+/// Hoists CSS image `data:` URLs repeated 2+ times across `<style>` elements and inline
+/// `style="..."` attributes into a single `:root` `<style>` block in `<head>`, replacing each
+/// occurrence with `var(--monolith-N)`.
+pub fn deduplicate_css_images(session: &mut Session, dom: &RcDom) {
+    if session.options.remove_styles {
+        return;
+    }
+    let heads = find_nodes(&dom.document, vec!["html", "head"]);
+    let Some(head) = heads.first() else {
+        return;
+    };
+
+    let mut collector = CssImageCollector::default();
+    collect_dom_css_images(&dom.document, &mut collector);
+    let (vars, entries) = collector.build();
+    if entries.is_empty() {
+        return;
+    }
+
+    rewrite_dom_css_images(session, &dom.document, &vars);
+
+    let vars_css = format_css_image_variables(&entries);
+    let style = create_html_element(dom, "style");
+    let text = create_text_node(&vars_css);
+    text.parent.set(Some(Rc::downgrade(&style)));
+    style.children.borrow_mut().push(text);
+    name_by_nonce(session, &style, Destination::Style);
+    style.parent.set(Some(Rc::downgrade(head)));
+    head.children.borrow_mut().push(style);
+}
+
+fn is_css_style_element(node: &Handle) -> bool {
+    get_node_name(node) == Some("style")
+        && get_node_attr(node, "type")
+            .is_none_or(|t| t.trim().is_empty() || t.trim().eq_ignore_ascii_case("text/css"))
+}
+
+fn collect_dom_css_images(node: &Handle, collector: &mut CssImageCollector) {
+    if is_css_style_element(node) {
+        for child in node.children.borrow().iter() {
+            if let NodeData::Text { ref contents } = child.data {
+                collector.scan(contents.borrow().as_ref());
+            }
+        }
+    }
+    if let Some(style_attr) = get_node_attr(node, "style") {
+        collector.scan(&style_attr);
+    }
+    for child in node.children.borrow().iter() {
+        collect_dom_css_images(child, collector);
+    }
+}
+
+fn rewrite_dom_css_images(session: &mut Session, node: &Handle, vars: &HashMap<String, String>) {
+    if is_css_style_element(node) {
+        let mut style_changed = false;
+        for child in node.children.borrow_mut().iter_mut() {
+            if let NodeData::Text { ref contents } = child.data {
+                let mut tendril = contents.borrow_mut();
+                if let Some(rewritten) = replace_css_image_data_urls(tendril.as_ref(), vars) {
+                    tendril.clear();
+                    tendril.push_slice(&rewritten);
+                    style_changed = true;
+                }
+            }
+        }
+        if style_changed && session.names_elements {
+            let matches_nonce = get_node_attr(node, "nonce").as_deref()
+                == Some(session.saved_content.nonce.as_str());
+            if matches_nonce {
+                session
+                    .saved_content
+                    .add_inline(Inline::Style, &node_text_content(node));
+            }
+        }
+    }
+    if let Some(style_attr) = get_node_attr(node, "style")
+        && let Some(rewritten) = replace_css_image_data_urls(&style_attr, vars)
+    {
+        if session.names_elements {
+            session
+                .saved_content
+                .add_inline(Inline::StyleAttribute, &rewritten);
+        }
+        set_node_attr(node, "style", Some(rewritten));
+    }
+    for child in node.children.borrow().iter() {
+        rewrite_dom_css_images(session, child, vars);
+    }
 }
 
 pub fn create_html_element(dom: &RcDom, name: &str) -> Handle {
@@ -2398,6 +2490,9 @@ fn embed_srcdoc(session: &mut Session, document_url: &Url, srcdoc: &str) -> Stri
     // What's in it isn't anything that could be referencing itself, so it goes past the check
     // that the document itself would get stopped by (it has the URL of what it's in)
     walk_contents(session, &frame_url, &frame_dom.document);
+    if session.options.output_format == MonolithOutputFormat::HTML {
+        deduplicate_css_images(session, &frame_dom);
+    }
     session.environment_encoding = environment_encoding;
     leave_document(session, &frame_dom, inherited, outer);
 
@@ -2614,6 +2709,9 @@ pub fn retrieve_and_embed_asset(
                             false => None,
                         };
                         walk(session, &final_url, &frame_dom.document);
+                        if session.options.output_format == MonolithOutputFormat::HTML {
+                            deduplicate_css_images(session, &frame_dom);
+                        }
                         session.environment_encoding = environment_encoding;
                         if page_origin.is_some() {
                             session.page_origin = page_origin;
