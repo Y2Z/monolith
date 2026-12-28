@@ -764,7 +764,10 @@ fn matches_source(source: &str, url: &Url, origin: &Origin, is_redirected: bool)
     }
 
     let pattern = expression.host.to_ascii_lowercase();
+    // https://www.w3.org/TR/CSP3/#match-hosts
     let host_matches = match pattern.strip_prefix('*') {
+        // A star alone is any host (https://*, *:8080)
+        Some("") => true,
         Some(suffix) => suffix.starts_with('.') && host.ends_with(suffix),
         None => pattern == host,
     };
