@@ -1,7 +1,6 @@
 [![monolith build status on GNU/Linux](https://github.com/Y2Z/monolith/workflows/GNU%2FLinux/badge.svg)](https://github.com/Y2Z/monolith/actions?query=workflow%3AGNU%2FLinux)
 [![monolith build status on macOS](https://github.com/Y2Z/monolith/workflows/macOS/badge.svg)](https://github.com/Y2Z/monolith/actions?query=workflow%3AmacOS)
 [![monolith build status on Windows](https://github.com/Y2Z/monolith/workflows/Windows/badge.svg)](https://github.com/Y2Z/monolith/actions?query=workflow%3AWindows)
-[![Monolith Actor on Apify](https://apify.com/actor-badge?actor=snshn/monolith)](https://apify.com/snshn/monolith?fpr=snshn)
 
 
 ```
@@ -251,25 +250,6 @@ See [`assets/monolith.conf`](assets/monolith.conf) for a commented reference lis
 
 Please set `https_proxy`, `http_proxy`, and `no_proxy` environment variables.
 
-
----------------------------------------------------
-
-### Apify Actor Usage
-
-<a href="https://apify.com/snshn/monolith?fpr=snshn"><img src="https://apify.com/ext/run-on-apify.png" alt="Run Monolith Actor on Apify" width="176" height="39" /></a>
-
-You can run Monolith in the cloud without installation using the [Monolith Actor](https://apify.com/snshn/monolith?fpr=snshn) on [Apify](https://apify.com?fpr=snshn) free of charge.
-
-``` bash
-echo '{"urls": ["https://news.ycombinator.com/"]}' | apify call -so snshn/monolith
-[{
-  "url": "https://news.ycombinator.com/",
-  "status": "0",
-  "kvsUrl": "https://api.apify.com/v2/key-value-stores/of9xNgvpon4elPLbc/records/https___news.ycombinator.com_"
-}]
-```
-
-Read more about the [Monolith Actor](.actor/README.md), including how to use it via the Apify UI, API and CLI without installation.
 
 ---------------------------------------------------
 
