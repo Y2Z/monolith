@@ -35,12 +35,11 @@ mod passing {
                 };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK
-Content-Type: {media_type}
-Content-Length: {}
-Connection: close
-
-{body}",
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: {media_type}\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n\
+                     {body}",
                     body.len(),
                 );
             }
