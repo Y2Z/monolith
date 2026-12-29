@@ -4,7 +4,7 @@ use encoding_rs::{CoderResult, Encoder, Encoding, UTF_8};
 use html5ever::interface::{Attribute, QualName};
 use html5ever::serialize::{SerializeOpts, serialize};
 use html5ever::tendril::{StrTendril, TendrilSink, format_tendril};
-use html5ever::tree_builder::{TreeSink, create_element};
+use html5ever::tree_builder::{NodeOrText, TreeSink, create_element};
 use html5ever::{LocalName, ns};
 use html5ever::{parse_document, parse_fragment};
 use markup5ever_rcdom::{Handle, Node, NodeData, RcDom, SerializableHandle};
@@ -1296,6 +1296,18 @@ pub fn find_nodes(node: &Handle, mut path: Vec<&str>) -> Vec<Handle> {
     }
 
     result
+}
+
+/// Finds the element that a URL's fragment points at: the first one that has that ID
+fn find_node_by_id(node: &Handle, id: &str) -> Option<Handle> {
+    if get_node_attr(node, "id").as_deref() == Some(id) {
+        return Some(node.clone());
+    }
+
+    node.children
+        .borrow()
+        .iter()
+        .find_map(|child_node| find_node_by_id(child_node, id))
 }
 
 pub fn get_base_url(handle: &Handle) -> Option<String> {
@@ -3297,58 +3309,23 @@ fn walk_node(
                                             .read_from(&mut data.as_slice())
                                             .unwrap();
 
-                                            if image_asset_url.fragment().is_some() {
-                                                // Take only that one #fragment symbol from SVG and replace this image|use with that node
-                                                let single_symbol_node = create_element(
-                                                    &svg_dom,
-                                                    QualName::new(
-                                                        None,
-                                                        ns!(),
-                                                        LocalName::from("symbol"),
-                                                    ),
-                                                    vec![],
-                                                );
-                                                for symbol_node in find_nodes(
-                                                    &svg_dom.document,
-                                                    vec!["html", "body", "svg", "defs", "symbol"],
-                                                )
-                                                .iter()
+                                            if let Some(fragment) = image_asset_url.fragment() {
+                                                // Take only what #fragment points at from SVG, as a whole:
+                                                // attributes like viewBox decide what it looks like
+                                                if let Some(target_node) =
+                                                    find_node_by_id(&svg_dom.document, fragment)
                                                 {
-                                                    if get_node_attr(symbol_node, "id")
-                                                        .unwrap_or_default()
-                                                        == image_asset_url.fragment().unwrap()
-                                                    {
-                                                        svg_dom.reparent_children(
-                                                            symbol_node,
-                                                            &single_symbol_node,
-                                                        );
-                                                        set_node_attr(
-                                                            &single_symbol_node,
-                                                            "id",
-                                                            Some(
-                                                                image_asset_url
-                                                                    .fragment()
-                                                                    .unwrap()
-                                                                    .to_string(),
-                                                            ),
-                                                        );
-
-                                                        set_node_attr(
-                                                            node,
-                                                            attr_name,
-                                                            Some(format!(
-                                                                "#{}",
-                                                                image_asset_url.fragment().unwrap()
-                                                            )),
-                                                        );
-
-                                                        break;
-                                                    }
+                                                    svg_dom.remove_from_parent(&target_node);
+                                                    svg_dom.append(
+                                                        node,
+                                                        NodeOrText::AppendNode(target_node),
+                                                    );
+                                                    set_node_attr(
+                                                        node,
+                                                        attr_name,
+                                                        Some(format!("#{}", fragment)),
+                                                    );
                                                 }
-
-                                                node.children
-                                                    .borrow_mut()
-                                                    .push(single_symbol_node.clone());
                                             } else {
                                                 // Replace this image|use with whole DOM of that SVG file
                                                 if let Some(svg_node) = find_nodes(

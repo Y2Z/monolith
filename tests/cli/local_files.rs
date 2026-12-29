@@ -280,7 +280,7 @@ document.body.style.color = "red";
 <button class="tm-votes-lever__button" data-test-id="votes-lever-upvote-button" title="Like" type="button">
   <svg class="tm-svg-img tm-votes-lever__icon" height="24" width="24">
     <title>Like</title>
-    <use xlink:href="#icon-1"><symbol id="icon-1">
+    <use xlink:href="#icon-1"><symbol id="icon-1" viewBox="0 0 24 24">
       <path fill-rule="evenodd" clip-rule="evenodd" d="M10 20h4V10h3l-5-6.5L7 10h3v10Z"></path>
     </symbol></use>
   </svg>
