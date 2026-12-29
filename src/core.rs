@@ -24,9 +24,10 @@ use crate::har::{is_har, parse_har};
 use crate::html::{
     add_favicon, base_url_allowed, deduplicate_css_images, document_policies, enter_document,
     find_nodes, get_base_url, get_charset, get_robots, get_title, has_favicon, hash_named_elements,
-    html_to_dom, inject_html, inline_stylesheets, saved_policies, serialize_document,
-    serialize_document_into, set_base_url, set_charset, set_content_security_policies,
-    set_metadata, set_node_attr, set_robots, strip_elements, targets_element_anywhere, walk,
+    html_to_dom, inject_html, inline_stylesheets, resolve_base_urls, saved_policies,
+    serialize_document, serialize_document_into, set_base_url, set_charset,
+    set_content_security_policies, set_metadata, set_node_attr, set_robots, strip_elements,
+    targets_element_anywhere, walk,
 };
 use crate::mhtml::{
     ArchivedAsset, MhtmlArchive, is_mhtml, parse_mhtml, percent_decode, write_mhtml_document,
@@ -595,6 +596,7 @@ fn create_monolithic_document_from_bytes(
                         }
                         base_url = cleaned;
                     } else {
+                        resolve_base_urls(&dom, &base_url);
                         base_url = allowed_base_url;
                     }
                 }

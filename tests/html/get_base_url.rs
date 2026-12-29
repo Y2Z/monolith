@@ -45,6 +45,25 @@ mod passing {
             Some("https://www.discogs.com/".to_string())
         );
     }
+
+    #[test]
+    fn first_tag_has_no_href() {
+        let html = "<!doctype html>
+<html>
+    <head>
+        <base target=\"_blank\" />
+        <base href=\"https://musicbrainz.org\" />
+    </head>
+    <body>
+    </body>
+</html>";
+        let dom = html::html_to_dom(html.as_bytes(), "".to_string());
+
+        assert_eq!(
+            html::get_base_url(&dom.document),
+            Some("https://musicbrainz.org".to_string())
+        );
+    }
 }
 
 //  ███████╗ █████╗ ██╗██╗     ██╗███╗   ██╗ ██████╗
