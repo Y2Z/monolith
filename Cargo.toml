@@ -30,7 +30,7 @@ license = "0BSD"
 
 [dependencies]
 brotli-decompressor = "=6.4.2" # Used for reading WARC archives
-chrono = "=0.4.45" # Used for formatting timestamps
+chrono = "=0.4.46" # Used for formatting timestamps
 clap = { version = "=4.6.10", features = [
     "derive",
 ], optional = true } # Used for processing CLI arguments
@@ -50,7 +50,7 @@ eframe = { version = "=0.38.0", default-features = false, features = [
     "x11",
 ], optional = true } # Used for GUI
 encoding_rs = "=0.8.44" # Used for parsing and converting document charsets
-flate2 = "=1.1.11" # Used for reading WARC archives
+flate2 = "=1.2.0" # Used for reading WARC archives
 html5ever = "=0.40.1" # Used for all things DOM
 markup5ever_rcdom = "=0.40.1" # Used for manipulating DOM
 sha2 = "=0.11.3" # Used for calculating checksums during integrity checks
@@ -66,7 +66,7 @@ url = "=2.5.9" # Used for parsing URLs
 
 # Used for making network requests
 [dependencies.reqwest]
-version = "=0.13.5"
+version = "=0.13.6"
 optional = true
 default-features = false
 features = [
@@ -79,7 +79,7 @@ features = [
 ]
 
 [target.'cfg(unix)'.dependencies]
-libc = { version = "=0.2.191", optional = true } # Used for ending browsers along with their helper processes
+libc = { version = "=0.2.192", optional = true } # Used for ending browsers along with their helper processes
 
 [build-dependencies]
 winresource = { version = "=0.1.34", optional = true } # Used for embedding the icon into Windows executables
