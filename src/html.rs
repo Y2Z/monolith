@@ -3309,6 +3309,7 @@ fn walk_node(
                                             .read_from(&mut data.as_slice())
                                             .unwrap();
 
+                                            let mut did_inline = false;
                                             if let Some(fragment) = image_asset_url.fragment() {
                                                 // Take only what #fragment points at from SVG, as a whole:
                                                 // attributes like viewBox decide what it looks like
@@ -3325,6 +3326,9 @@ fn walk_node(
                                                         attr_name,
                                                         Some(format!("#{}", fragment)),
                                                     );
+                                                    did_inline = true;
+                                                } else {
+                                                    set_node_attr(node, attr_name, None);
                                                 }
                                             } else {
                                                 // Replace this image|use with whole DOM of that SVG file
@@ -3335,19 +3339,22 @@ fn walk_node(
                                                 .first()
                                                 {
                                                     svg_dom.reparent_children(svg_node, node);
+                                                    did_inline = true;
                                                 }
                                                 // TODO: decide if we resort to using data URL here or stick with embedding the DOM
                                             }
 
-                                            // What got brought in is relative to where it came from
-                                            child_document_url = Some(final_url.clone());
-                                            inlined_svg = Some(InlinedSvg {
-                                                requested_url: image_asset_url_without_fragment,
-                                                final_url: final_url_without_fragment,
-                                                fragment: image_asset_url
-                                                    .fragment()
-                                                    .map(str::to_string),
-                                            });
+                                            if did_inline {
+                                                // What got brought in is relative to where it came from
+                                                child_document_url = Some(final_url.clone());
+                                                inlined_svg = Some(InlinedSvg {
+                                                    requested_url: image_asset_url_without_fragment,
+                                                    final_url: final_url_without_fragment,
+                                                    fragment: image_asset_url
+                                                        .fragment()
+                                                        .map(str::to_string),
+                                                });
+                                            }
                                         } else {
                                             // It's likely a raster image; embed it as data URL
                                             let image_asset_data: String = create_data_url(

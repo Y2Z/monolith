@@ -1057,6 +1057,37 @@ mod passing {
     }
 
     #[test]
+    fn svg_use_clears_unmatched_fragment() {
+        let page_url: Url = Url::parse("https://example.com/page.html").unwrap();
+        let sprite_url: Url = Url::parse("https://example.com/sprite.svg").unwrap();
+        let sprite = "<svg xmlns=\"http://www.w3.org/2000/svg\"><symbol id=\"sym\"></symbol></svg>";
+        let page = "\
+            <svg><use href=\"sprite.svg#missing\" xlink:href=\"sprite.svg#missing\"></use></svg>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.add_asset(
+            &sprite_url,
+            &sprite.as_bytes().to_vec(),
+            "image/svg+xml".to_string(),
+            "".to_string(),
+        );
+
+        let dom = html::html_to_dom(page.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &page_url, &dom.document);
+
+        let output = serialized(&dom);
+        assert!(output.contains("<svg><use></use></svg>"), "{output}");
+        assert!(!output.contains("missing"), "{output}");
+    }
+
+    #[test]
     fn preserves_script_type_json() {
         let html = "<script id=\"data\" type=\"application/json\">{\"mono\":\"lith\"}</script>";
         let dom = html::html_to_dom(html.as_bytes(), "".to_string());
