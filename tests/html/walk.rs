@@ -1007,6 +1007,56 @@ mod passing {
     }
 
     #[test]
+    fn svg_use_brings_in_whole_element() {
+        let page_url: Url = Url::parse("https://example.com/page.html").unwrap();
+        let sprite_url: Url = Url::parse("https://example.com/sprite.svg").unwrap();
+        let sprite = "\
+            <svg xmlns=\"http://www.w3.org/2000/svg\" id=\"root\">\
+                <symbol id=\"sym\" viewBox=\"0 0 512 512\" fill=\"red\"><path d=\"M0 0\"/></symbol>\
+                <defs><g id=\"group\"><circle r=\"5\"/></g></defs>\
+                <g><symbol id=\"nested\" viewBox=\"0 0 24 24\"><rect/></symbol></g>\
+            </svg>";
+
+        for (id, expected) in [
+            (
+                "sym",
+                "<symbol id=\"sym\" viewBox=\"0 0 512 512\" fill=\"red\"><path d=\"M0 0\"></path></symbol>",
+            ),
+            ("group", "<g id=\"group\"><circle r=\"5\"></circle></g>"),
+            (
+                "nested",
+                "<symbol id=\"nested\" viewBox=\"0 0 24 24\"><rect></rect></symbol>",
+            ),
+        ] {
+            let page = format!("<svg><use href=\"sprite.svg#{id}\"></use></svg>");
+            let mut session: Session = Session::new(
+                None,
+                None,
+                MonolithOptions {
+                    silent: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            session.add_asset(
+                &sprite_url,
+                &sprite.as_bytes().to_vec(),
+                "image/svg+xml".to_string(),
+                "".to_string(),
+            );
+
+            let dom = html::html_to_dom(page.as_bytes(), "utf-8".to_string());
+            html::walk(&mut session, &page_url, &dom.document);
+
+            let output = serialized(&dom);
+            assert!(
+                output.contains(&format!("<svg><use href=\"#{id}\">{expected}</use></svg>")),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
     fn preserves_script_type_json() {
         let html = "<script id=\"data\" type=\"application/json\">{\"mono\":\"lith\"}</script>";
         let dom = html::html_to_dom(html.as_bytes(), "".to_string());
