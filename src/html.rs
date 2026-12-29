@@ -2479,7 +2479,7 @@ pub fn base_url_allowed(session: &Session, dom: &RcDom, document_url: &Url) -> O
 
 /// Makes URLs of BASE elements absolute. They're relative to the URL of the document, which isn't
 /// what everything else gets resolved against once there's a base URL.
-pub fn resolve_base_urls(dom: &RcDom, document_url: &Url) {
+pub(crate) fn resolve_base_urls(dom: &RcDom, document_url: &Url) {
     if document_url.scheme() != "http" && document_url.scheme() != "https" {
         return;
     }
