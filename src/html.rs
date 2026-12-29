@@ -1299,12 +1299,10 @@ pub fn find_nodes(node: &Handle, mut path: Vec<&str>) -> Vec<Handle> {
 }
 
 pub fn get_base_url(handle: &Handle) -> Option<String> {
-    if let Some(base_node) = find_nodes(handle, vec!["html", "head", "base"]).first() {
-        // Only the first base tag matters (we ignore the rest, if there's any)
-        return get_node_attr(base_node, "href");
-    }
-
-    None
+    // Only the first base tag that has href matters (we ignore the rest, if there's any)
+    find_nodes(handle, vec!["html", "head", "base"])
+        .iter()
+        .find_map(|base_node| get_node_attr(base_node, "href"))
 }
 
 pub fn get_charset(node: &Handle) -> Option<String> {
@@ -2467,6 +2465,23 @@ pub fn base_url_allowed(session: &Session, dom: &RcDom, document_url: &Url) -> O
     Some(base_url)
 }
 
+/// Makes URLs of BASE elements absolute. They're relative to the URL of the document, which isn't
+/// what everything else gets resolved against once there's a base URL.
+pub fn resolve_base_urls(dom: &RcDom, document_url: &Url) {
+    if document_url.scheme() != "http" && document_url.scheme() != "https" {
+        return;
+    }
+    for base in find_nodes(&dom.document, vec!["html", "head", "base"]) {
+        if let Some(href) = get_node_attr(&base, "href") {
+            set_node_attr(
+                &base,
+                "href",
+                Some(resolve_url(document_url, &href).to_string()),
+            );
+        }
+    }
+}
+
 /// Documents that frames have in their srcdoc attributes are the same as any other, they just
 /// don't come from anywhere: they're of the same origin as what they're in, and their URLs get
 /// resolved the same way, unless they say otherwise with BASE elements of their own.
@@ -2482,7 +2497,10 @@ fn embed_srcdoc(session: &mut Session, document_url: &Url, srcdoc: &str) -> Stri
     let policies = session.content_security.inherited_by(document_url);
     let outer = enter_document(session, &frame_dom, policies);
     let frame_url = match base_url_allowed(session, &frame_dom, document_url) {
-        Some(base_url) => base_url,
+        Some(base_url) => {
+            resolve_base_urls(&frame_dom, document_url);
+            base_url
+        }
         None => document_url.clone(),
     };
 
