@@ -45,10 +45,13 @@ const BROWSER_PATH_VARIABLE: &str = "MONOLITH_BROWSER";
 const BROWSER_SCROLL_LIMIT_VARIABLE: &str = "MONOLITH_BROWSER_SCROLL_LIMIT";
 const BROWSER_UNSAFE_REPLAY_VARIABLE: &str = "MONOLITH_BROWSER_UNSAFE_REPLAY";
 const BROWSER_VIEWPORT_VARIABLE: &str = "MONOLITH_BROWSER_VIEWPORT";
+const BROWSER_WAIT_VARIABLE: &str = "MONOLITH_BROWSER_WAIT";
 // What browsers start with on their own is tiny, pages only load what they think can be seen
 const DEFAULT_VIEWPORT: (u32, u32) = (1920, 1080);
 // How many screens to go through, some pages have no end
 const DEFAULT_SCROLL_LIMIT: u32 = 30;
+// Maximum seconds to wait for the network and page assets to finish loading
+const DEFAULT_WAIT: u64 = 15;
 // Whatever comes into view gets requested quickly, this keeps long pages from taking forever
 const SCROLL_QUIET_PERIOD: Duration = Duration::from_millis(400);
 const SCROLL_STEP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -130,7 +133,7 @@ const CHALLENGE_SELF_SOLVE_TIMEOUT: Duration = Duration::from_secs(8);
 // How long a person gets to deal with a challenge
 const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(300);
 const CHALLENGE_POLL_INTERVAL: Duration = Duration::from_millis(500);
-// Used when no timeout is specified, same as what network requests use
+// Safety ceiling for browser navigation and scrolling
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
 // Keeps the browser from contacting anything other than what the page asks for
@@ -210,6 +213,21 @@ const SCROLL_TO_TOP_SCRIPT: &str = r#"(() => {
     }
 })()"#;
 
+// Ask the browser to fetch native lazy-loaded images right away instead of waiting for scroll
+const EAGER_LOAD_IMAGES_SCRIPT: &str = r#"(() => {
+    for (const img of document.querySelectorAll('img[loading="lazy"]')) {
+        img.loading = "eager";
+    }
+})()"#;
+
+const HAS_PENDING_IMAGES_SCRIPT: &str = r#"Array.from(document.images).some((img) => {
+    const src = img.currentSrc || img.getAttribute("src");
+    return Boolean(src) && !img.complete;
+})"#;
+
+const HAS_PENDING_FONTS_SCRIPT: &str =
+    r#"Boolean(document.fonts && document.fonts.status === "loading")"#;
+
 // Anything larger than this has to be retrieved again by Monolith
 const MAX_CAPTURED_RESPONSE_SIZE: u64 = 200_000_000;
 
@@ -280,12 +298,10 @@ fn visit_page(
     is_visible: bool,
 ) -> Result<Option<CapturedPage>, String> {
     let options = &session.options;
+    let wait = choose_wait(options)?;
+    let scroll_limit = choose_scroll_limit(options)?;
     let mut browser = Browser::launch(executable, options, is_visible, session.cancel_flag())?;
-    let timeout = match options.timeout {
-        0 => DEFAULT_TIMEOUT,
-        seconds => Duration::from_secs(seconds),
-    };
-    let mut deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + DEFAULT_TIMEOUT;
 
     let target_url = Url::parse(url).ok();
     let target_origin = session
@@ -306,7 +322,8 @@ fn visit_page(
         deadline,
     )?;
     let context = connection.open_page(url, deadline)?;
-    connection.wait_for_network_to_settle(deadline);
+    connection.eager_load_images(&context, deadline);
+    connection.wait_for_page_to_settle(&context, wait);
 
     let challenge_timeout = match is_visible {
         true => CHALLENGE_TIMEOUT,
@@ -316,11 +333,17 @@ fn visit_page(
         if !connection.wait_for_challenge_to_go_away(&context, challenge_timeout)? {
             return Ok(None);
         }
-        deadline = Instant::now() + timeout;
-        connection.wait_for_network_to_settle(deadline);
+        deadline = Instant::now() + DEFAULT_TIMEOUT;
+        connection.eager_load_images(&context, deadline);
+        connection.wait_for_page_to_settle(&context, wait);
     }
 
-    connection.scroll_through_page(&context, choose_scroll_limit(options)?, deadline);
+    if scroll_limit > 0 {
+        deadline = deadline.max(Instant::now() + DEFAULT_TIMEOUT);
+        connection.scroll_through_page(&context, scroll_limit, wait, deadline);
+        connection.eager_load_images(&context, deadline);
+        connection.wait_for_page_to_settle(&context, wait);
+    }
 
     let mut page = connection.take_snapshot(&context, deadline)?;
     page.assets = connection.collect_assets();
@@ -478,6 +501,28 @@ fn choose_scroll_limit(options: &MonolithOptions) -> Result<u32, String> {
         Some(value) => parse_scroll_limit(&value.to_string_lossy())
             .map_err(|error| format!("{}: {}", BROWSER_SCROLL_LIMIT_VARIABLE, error)),
         None => Ok(DEFAULT_SCROLL_LIMIT),
+    }
+}
+
+/// Reads how many seconds to wait for assets to finish loading, zero means not waiting at all.
+#[doc(hidden)]
+pub fn parse_wait(value: &str) -> Result<u64, String> {
+    value
+        .trim()
+        .parse()
+        .map_err(|_| format!("\"{}\" is not a number of seconds", value))
+}
+
+fn choose_wait(options: &MonolithOptions) -> Result<Duration, String> {
+    if let Some(seconds) = options.browser_wait {
+        return Ok(Duration::from_secs(seconds));
+    }
+
+    match env::var_os(BROWSER_WAIT_VARIABLE) {
+        Some(value) => parse_wait(&value.to_string_lossy())
+            .map(Duration::from_secs)
+            .map_err(|error| format!("{}: {}", BROWSER_WAIT_VARIABLE, error)),
+        None => Ok(Duration::from_secs(DEFAULT_WAIT)),
     }
 }
 
@@ -1695,8 +1740,55 @@ impl<'a> Connection<'a> {
         Ok(false)
     }
 
-    fn wait_for_network_to_settle(&mut self, deadline: Instant) {
-        self.wait_for_network(NETWORK_QUIET_PERIOD, NETWORK_QUIET_TIMEOUT, deadline);
+    fn eager_load_images(&mut self, context: &str, deadline: Instant) {
+        if self.options.remove_images {
+            return;
+        }
+        let deadline = deadline.max(Instant::now() + NETWORK_QUIET_TIMEOUT);
+        let _ = self.evaluate(EAGER_LOAD_IMAGES_SCRIPT, context, deadline);
+    }
+
+    fn has_pending_assets(&mut self, context: &str, deadline: Instant) -> bool {
+        if !self.options.remove_images
+            && self
+                .evaluate(HAS_PENDING_IMAGES_SCRIPT, context, deadline)
+                .is_ok_and(|value| value == true)
+        {
+            return true;
+        }
+        if !self.options.remove_fonts
+            && self
+                .evaluate(HAS_PENDING_FONTS_SCRIPT, context, deadline)
+                .is_ok_and(|value| value == true)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn wait_for_page_to_settle(&mut self, context: &str, wait: Duration) {
+        if wait.is_zero() {
+            return;
+        }
+        let wait_deadline = Instant::now() + wait;
+        let mut quiet_since = Instant::now();
+
+        while Instant::now() < wait_deadline {
+            if !self.requests_in_flight.is_empty() {
+                quiet_since = Instant::now();
+            } else if quiet_since.elapsed() >= NETWORK_QUIET_PERIOD {
+                if !self.has_pending_assets(context, wait_deadline) {
+                    return;
+                }
+                quiet_since = Instant::now();
+            }
+
+            match self.read(Instant::now() + NETWORK_POLL_INTERVAL) {
+                Ok(Some(message)) => self.observe(&message),
+                Ok(None) => {}
+                Err(_) => return,
+            }
+        }
     }
 
     fn wait_for_network(&mut self, quiet_period: Duration, timeout: Duration, deadline: Instant) {
@@ -1719,7 +1811,13 @@ impl<'a> Connection<'a> {
     }
 
     /// Lets the page see all of itself, a lot of what's on pages only loads once it's in view.
-    fn scroll_through_page(&mut self, context: &str, limit: u32, deadline: Instant) {
+    fn scroll_through_page(
+        &mut self,
+        context: &str,
+        limit: u32,
+        wait: Duration,
+        deadline: Instant,
+    ) {
         let mut was_at_end = false;
 
         for screen in 0..limit {
@@ -1730,7 +1828,10 @@ impl<'a> Connection<'a> {
                 break;
             };
             let is_at_end = is_at_end == true;
-            self.wait_for_network(SCROLL_QUIET_PERIOD, SCROLL_STEP_TIMEOUT, deadline);
+            if !wait.is_zero() {
+                let step_timeout = SCROLL_STEP_TIMEOUT.min(wait);
+                self.wait_for_network(SCROLL_QUIET_PERIOD, step_timeout, deadline);
+            }
 
             // Reaching the end twice means that nothing new has shown up in the meantime
             if is_at_end && was_at_end {
@@ -1748,7 +1849,6 @@ impl<'a> Connection<'a> {
 
         if limit > 0 {
             let _ = self.evaluate(SCROLL_TO_TOP_SCRIPT, context, deadline);
-            self.wait_for_network(SCROLL_QUIET_PERIOD, SCROLL_STEP_TIMEOUT, deadline);
         }
     }
 

@@ -28,6 +28,8 @@ pub(crate) struct Config {
     pub(crate) browser_unsafe_replay: Option<bool>,
     #[cfg_attr(not(feature = "browser"), allow(dead_code))]
     pub(crate) browser_viewport: Option<(u32, u32)>,
+    #[cfg_attr(not(feature = "browser"), allow(dead_code))]
+    pub(crate) browser_wait: Option<u64>,
     pub(crate) cookie_file: Option<String>,
     pub(crate) domains: Option<Vec<String>>,
     pub(crate) encoding: Option<String>,
@@ -95,6 +97,11 @@ impl Config {
             && let Some(viewport) = self.browser_viewport
         {
             options.browser_viewport = Some(viewport);
+        }
+        if env::var_os("MONOLITH_BROWSER_WAIT").is_none()
+            && let Some(wait) = self.browser_wait
+        {
+            options.browser_wait = Some(wait);
         }
     }
 }
@@ -227,6 +234,13 @@ fn set_scalar(config: &mut Config, key: &str, value: String) -> Result<(), Strin
         }
         "browser_unsafe_replay" => config.browser_unsafe_replay = Some(parse_bool(&value)?),
         "browser_viewport" => config.browser_viewport = Some(parse_viewport(&value)?),
+        "browser_wait" => {
+            config.browser_wait = Some(
+                value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid browser_wait \"{}\"", value))?,
+            );
+        }
         "cookie_file" => config.cookie_file = Some(value),
         "encoding" => config.encoding = Some(value),
         "ignore_errors" => config.ignore_errors = Some(parse_bool(&value)?),

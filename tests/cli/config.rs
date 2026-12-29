@@ -367,6 +367,7 @@ mod failing {
             ("domains = [a.test] extra\n", "unexpected text after ']'"),
             ("headers = [\"NoColon\"]\n", "invalid header"),
             ("browser_viewport = 0x100\n", "browser_viewport"),
+            ("browser_wait = -1\n", "invalid browser_wait"),
             ("browser_color_scheme = sepia\n", "browser_color_scheme"),
             ("user_agent = \"Firefox\n", "unterminated quoted string"),
             (

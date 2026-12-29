@@ -335,6 +335,7 @@ Supported keys:
 .BR browser_scroll_limit ,
 .BR browser_unsafe_replay ,
 .BR browser_viewport ,
+.BR browser_wait ,
 .BR cookie_file ,
 .BR domains ,
 .BR encoding ,
@@ -435,6 +436,16 @@ mode as
 .IB WIDTH x HEIGHT
 (default:
 .IR 1920x1080 ).
+.TP
+.B MONOLITH_BROWSER_WAIT
+Maximum time (in seconds) to wait for the network, images, and fonts to finish
+loading after navigation and scrolling in
+.B \-B
+mode (default:
+.BR 15 ;
+set to
+.B 0
+to skip waiting).
 .TP
 .BR http_proxy ", " https_proxy ", " no_proxy
 Standard proxy configuration environment variables (also recognized in
