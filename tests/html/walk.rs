@@ -1007,6 +1007,77 @@ mod passing {
     }
 
     #[test]
+    fn form_submission_urls_become_absolute() {
+        let page_url: Url = Url::parse("https://example.com/shop/cart.html").unwrap();
+        let page = "\
+            <html><body>\
+                <form action=\"update\">\
+                    <button formaction=\"/checkout\">Buy</button>\
+                    <input type=\"submit\" formaction=\"save?later=1\">\
+                    <button formaction=\"https://pay.example.com/\">Pay</button>\
+                    <button name=\"plain\">Update</button>\
+                </form>\
+            </body></html>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dom = html::html_to_dom(page.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &page_url, &dom.document);
+
+        assert_eq!(
+            serialized(&dom),
+            "\
+            <html><head></head><body>\
+                <form action=\"https://example.com/shop/update\">\
+                    <button formaction=\"https://example.com/checkout\">Buy</button>\
+                    <input type=\"submit\" formaction=\"https://example.com/shop/save?later=1\">\
+                    <button formaction=\"https://pay.example.com/\">Pay</button>\
+                    <button name=\"plain\">Update</button>\
+                </form>\
+            </body></html>"
+        );
+    }
+
+    #[test]
+    fn attribute_selectors_match_what_formaction_had() {
+        let page_url: Url = Url::parse("https://example.com/shop/cart.html").unwrap();
+        let page = "\
+            <style>[formaction=\"/checkout\"] { color: green }</style>\
+            <form><button formaction=\"/checkout\">Buy</button></form>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dom = html::html_to_dom(page.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &page_url, &dom.document);
+
+        let output = serialized(&dom);
+        assert!(
+            output.contains(":is([formaction=\"/checkout\"], [data-monolith-matches~=\"0\"])"),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                "<button formaction=\"https://example.com/checkout\" data-monolith-matches=\"0\">"
+            ),
+            "{output}"
+        );
+    }
+
+    #[test]
     fn svg_use_brings_in_whole_element() {
         let page_url: Url = Url::parse("https://example.com/page.html").unwrap();
         let sprite_url: Url = Url::parse("https://example.com/sprite.svg").unwrap();

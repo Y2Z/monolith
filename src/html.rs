@@ -2896,6 +2896,14 @@ fn rewritten_attributes(node: &Handle) -> OriginalAttributes {
     elements
 }
 
+/// Ensures that what forms get submitted to is a full URL
+fn resolve_form_action(document_url: &Url, node: &Handle, attr_name: &str) {
+    if let Some(action) = get_node_attr(node, attr_name) {
+        let action_full_url: Url = resolve_url(document_url, &action);
+        set_node_attr(node, attr_name, Some(action_full_url.to_string()));
+    }
+}
+
 /// Walks what's in the document (or in a fragment of one), then gives its elements the numbers
 /// of attribute selectors that match what they had before, in attributes that the walk has
 /// changed (see css::AttributeSelector). Stylesheets can come after the elements they apply to,
@@ -3150,6 +3158,8 @@ fn walk_node(
                     }
                 }
                 "input" => {
+                    resolve_form_action(document_url, node, "formaction");
+
                     if let Some(input_attr_type_value) = get_node_attr(node, "type")
                         && input_attr_type_value.eq_ignore_ascii_case("image")
                         && let Some(input_attr_src_value) = get_node_attr(node, "src")
@@ -3594,12 +3604,10 @@ fn walk_node(
                     }
                 }
                 "form" => {
-                    if let Some(form_attr_action_value) = get_node_attr(node, "action") {
-                        // Modify action property to ensure it's a full URL
-                        let form_action_full_url: Url =
-                            resolve_url(document_url, &form_attr_action_value);
-                        set_node_attr(node, "action", Some(form_action_full_url.to_string()));
-                    }
+                    resolve_form_action(document_url, node, "action");
+                }
+                "button" => {
+                    resolve_form_action(document_url, node, "formaction");
                 }
                 "iframe" if get_node_attr(node, "srcdoc").is_some() => {
                     let srcdoc = get_node_attr(node, "srcdoc").unwrap_or_default();
