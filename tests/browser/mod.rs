@@ -18,6 +18,7 @@ mod parse_portal_color_scheme;
 mod parse_scroll_limit;
 mod parse_unsafe_replay;
 mod parse_viewport;
+mod parse_wait;
 mod parse_windows_color_scheme;
 mod profile_preferences;
 mod snap_name;

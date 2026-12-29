@@ -218,6 +218,8 @@ The browser pretends to have a 1920x1080 viewport, set `MONOLITH_BROWSER_VIEWPOR
 
 Pages get scrolled through before being saved, since a lot of them only load things as they come into view. Set `MONOLITH_BROWSER_SCROLL_LIMIT` to the number of screens to go through (30 by default, `0` turns it off), pages that never end stop there.
 
+After loading and scrolling, Monolith waits up to 15 seconds for the network, images, and fonts to finish loading (exiting early once everything settles). Set `MONOLITH_BROWSER_WAIT` to a number of seconds to adjust that limit on slow connections, or `0` to skip waiting.
+
 Set `MONOLITH_BROWSER_DISABLE_JS` to `1` to keep the browser from running the page's JavaScript, frames included, so the page gets saved the way it was sent, before any scripts got to change it. That's separate from `-j`, which removes JavaScript from the saved document.
 
 If Monolith gets interrupted, it takes the browser and its temporary files down with it.

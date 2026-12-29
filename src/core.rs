@@ -198,6 +198,9 @@ pub struct MonolithOptions {
     /// Overrides MONOLITH_BROWSER_VIEWPORT: width and height of what the page gets to see
     #[cfg(feature = "browser")]
     pub browser_viewport: Option<(u32, u32)>,
+    /// Overrides MONOLITH_BROWSER_WAIT: maximum seconds to wait for assets to load, zero for none
+    #[cfg(feature = "browser")]
+    pub browser_wait: Option<u64>,
     pub domains: Option<Vec<String>>,
     pub whitelist_domains: bool,
     pub encoding: Option<String>,
