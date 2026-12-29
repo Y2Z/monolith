@@ -39,10 +39,11 @@ const CSS_PROPS_WITH_IMAGE_URLS: &[&str] = &[
 
 /// Attributes that don't keep their values: those become data URLs, absolute URLs, or have
 /// what they point at embedded (see AttributeSelector)
-pub(crate) const REWRITTEN_ATTRIBUTES: [&str; 9] = [
+pub(crate) const REWRITTEN_ATTRIBUTES: [&str; 10] = [
     "action",
     "background",
     "data",
+    "formaction",
     "href",
     "poster",
     "src",
