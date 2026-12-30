@@ -391,7 +391,7 @@ fn push_part(mhtml: &mut Vec<u8>, media_type: &str, charset: &str, url: Option<&
     mhtml.extend_from_slice(b"\r\n");
 }
 
-fn is_html_media_type(media_type: &str) -> bool {
+pub(crate) fn is_html_media_type(media_type: &str) -> bool {
     media_type.eq_ignore_ascii_case("text/html")
         || media_type.eq_ignore_ascii_case("application/xhtml+xml")
 }
