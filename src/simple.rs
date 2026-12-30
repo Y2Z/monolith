@@ -180,6 +180,8 @@ const KEPT_ATTRIBUTES: [&str; 12] = [
     "alt", "cite", "colspan", "datetime", "dir", "href", "id", "lang", "rowspan", "src", "srcset",
     "title",
 ];
+const LAZY_SRC_ATTRS: [&str; 3] = ["data-src", "data-lazy-src", "data-original"];
+const LAZY_SRCSET_ATTRS: [&str; 2] = ["data-srcset", "data-lazy-srcset"];
 
 /// Code with lines shorter than this fits on paper at its usual size
 const MIN_MEASURED_COLUMNS: usize = 60;
@@ -197,7 +199,10 @@ details ul li + li, details ol li + li { margin-top: 0.2rem; }
 details { margin: 0.25rem 0; }
 summary { cursor: pointer; }
 img, video { height: auto; max-width: 100%; }
-video, figure img { display: block; width: 100%; }
+svg { max-width: 100%; }
+svg[viewBox] { height: auto; }
+video { display: block; width: 100%; }
+figure img { display: block; }
 figure { margin: 1rem 0; }
 pre { background: color-mix(in srgb, currentcolor 6%, transparent); border-radius: 0.35rem; overflow-x: auto; padding: 0.85rem 1rem; }
 pre, code { font-size: 0.9em; }
@@ -605,12 +610,21 @@ fn is_distraction(node: &Handle) -> bool {
 }
 
 fn remove_distractions(node: &Handle) {
-    node.children
-        .borrow_mut()
-        .retain(|child| get_node_name(child).is_none() || !is_distraction(child));
+    remove_distractions_inner(node, false);
+}
+
+fn remove_distractions_inner(node: &Handle, in_svg: bool) {
+    node.children.borrow_mut().retain(|child| {
+        get_node_name(child).is_none()
+            || if in_svg {
+                !is_element(child, &REMOVED_ELEMENTS) && !is_hidden(child)
+            } else {
+                !is_distraction(child)
+            }
+    });
 
     for child in node.children.borrow().iter() {
-        remove_distractions(child);
+        remove_distractions_inner(child, in_svg || is_element(child, &["svg"]));
     }
 }
 
@@ -660,16 +674,17 @@ fn paragraph_score(text: &str) -> f64 {
 fn score_paragraphs(
     node: &Handle,
     ancestors: &mut Vec<Handle>,
-    scores: &mut HashMap<*const Node, (Handle, f64)>,
+    scores: &mut HashMap<*const Node, (Handle, f64, usize)>,
 ) {
     if is_paragraph(node) {
         let text = inner_text(node);
         if text.chars().count() >= MIN_PARAGRAPH_LENGTH {
             let score = paragraph_score(&text);
             for (distance, ancestor) in ancestors.iter().rev().take(SCORED_ANCESTORS).enumerate() {
+                let order = scores.len();
                 let entry = scores
                     .entry(Rc::as_ptr(ancestor))
-                    .or_insert_with(|| (ancestor.clone(), initial_score(ancestor)));
+                    .or_insert_with(|| (ancestor.clone(), initial_score(ancestor), order));
                 entry.1 += score / (distance + 1) as f64;
             }
         }
@@ -800,13 +815,13 @@ fn find_article(body: &Handle) -> Option<Vec<Handle>> {
         return Some(vec![article]);
     }
 
-    let mut scores: HashMap<*const Node, (Handle, f64)> = HashMap::new();
+    let mut scores: HashMap<*const Node, (Handle, f64, usize)> = HashMap::new();
     score_paragraphs(body, &mut vec![], &mut scores);
 
     // Lots of links make for a poor article, no matter how much text there is
     let final_score = |node: &Handle, score: f64| score * (1.0 - link_density(node));
     let mut final_scores: HashMap<*const Node, f64> = HashMap::new();
-    for (key, (node, score)) in scores.iter() {
+    for (key, (node, score, _)) in scores.iter() {
         final_scores.insert(*key, final_score(node, *score));
     }
 
@@ -817,10 +832,10 @@ fn find_article(body: &Handle) -> Option<Vec<Handle>> {
         })
     };
 
-    let Some((mut best, mut best_score)) = scores
+    let Some((mut best, mut best_score, _)) = scores
         .iter()
-        .map(|(key, (node, _))| (node.clone(), final_scores[key]))
-        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(key, (node, _, order))| (node.clone(), final_scores[key], *order))
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
     else {
         return fallback_main();
     };
@@ -1098,6 +1113,95 @@ fn clean_table_rows(node: &Handle, is_data_table: bool) {
     set_children(node, kept);
 }
 
+fn is_placeholder_src(src: Option<&str>) -> bool {
+    match src.map(str::trim) {
+        None | Some("") => true,
+        Some(value) => value.len() <= 512 && value.to_ascii_lowercase().starts_with("data:"),
+    }
+}
+
+fn first_lazy_url(node: &Handle, attrs: &[&str], reject_data_url: bool) -> Option<String> {
+    attrs.iter().find_map(|attr| {
+        let value = get_node_attr(node, attr)?;
+        let trimmed = value.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty()
+            || lower.starts_with("javascript:")
+            || lower.starts_with("about:")
+            || (reject_data_url && lower.starts_with("data:"))
+        {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+/// Promotes lazy-loaded media URLs before non-essential attributes are stripped
+fn promote_lazy_media(node: &Handle) {
+    if !is_element(node, &["audio", "img", "source", "video"]) {
+        return;
+    }
+    let current_src = get_node_attr(node, "src");
+    if is_placeholder_src(current_src.as_deref()) {
+        let has_data_src = current_src
+            .as_deref()
+            .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("data:"));
+        if let Some(real_src) = first_lazy_url(node, &LAZY_SRC_ATTRS, has_data_src) {
+            set_node_attr(node, "src", Some(real_src));
+        }
+    }
+    if is_element(node, &["img", "source"]) {
+        let has_srcset = get_node_attr(node, "srcset").is_some_and(|s| !s.trim().is_empty());
+        if !has_srcset && let Some(real_srcset) = first_lazy_url(node, &LAZY_SRCSET_ATTRS, true) {
+            set_node_attr(node, "srcset", Some(real_srcset));
+        }
+    }
+}
+
+fn retain_allowed_attrs(node: &Handle) {
+    let name = get_node_name(node).unwrap_or_default().to_ascii_lowercase();
+    let extra: &[&str] = match name.as_str() {
+        "audio" => &["controls", "loop", "muted"],
+        "details" => &["open"],
+        "img" => &["sizes"],
+        "ol" => &["reversed", "start", "type"],
+        "source" => &["media", "sizes", "type"],
+        "th" => &["scope"],
+        "track" => &["default", "kind", "label", "srclang"],
+        "video" => &["controls", "loop", "muted", "poster"],
+        _ => &[],
+    };
+
+    if let NodeData::Element { attrs, .. } = &node.data {
+        attrs.borrow_mut().retain(|attr| {
+            let name = attr.name.local.as_str();
+            KEPT_ATTRIBUTES.contains(&name) || extra.contains(&name)
+        });
+    }
+}
+
+fn tidy_svg(node: &Handle) {
+    if let NodeData::Element { attrs, .. } = &node.data {
+        attrs.borrow_mut().retain(|attr| {
+            let name = attr.name.local.as_str();
+            name != "class" && !name.starts_with("data-") && !name.starts_with("on")
+        });
+    }
+
+    let mut children: Vec<Handle> = Vec::new();
+    for child in node.children.take() {
+        if matches!(child.data, NodeData::Comment { .. }) {
+            continue;
+        }
+        if get_node_name(&child).is_some() {
+            tidy_svg(&child);
+        }
+        children.push(child);
+    }
+    set_children(node, children);
+}
+
 /// Cleans up what's left of the document, innermost elements go first
 fn tidy_children(dom: &RcDom, parent: &Handle, strip_link_clutter: bool) {
     let mut children: Vec<Handle> = Vec::new();
@@ -1107,7 +1211,18 @@ fn tidy_children(dom: &RcDom, parent: &Handle, strip_link_clutter: bool) {
             continue;
         }
         if get_node_name(&child).is_some() {
-            retain_node_attrs(&child, &KEPT_ATTRIBUTES);
+            if is_element(&child, &["svg"]) {
+                tidy_svg(&child);
+                children.push(child);
+                continue;
+            }
+            promote_lazy_media(&child);
+            retain_allowed_attrs(&child);
+            if is_element(&child, &["audio", "video"])
+                && get_node_attr(&child, "controls").is_none()
+            {
+                set_node_attr(&child, "controls", Some(String::new()));
+            }
             tidy_children(dom, &child, strip_link_clutter);
 
             if is_element(&child, &["center"]) {
