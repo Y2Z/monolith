@@ -509,4 +509,111 @@ mod passing {
         assert!(result.contains("color-scheme: light dark"));
         assert!(!result.contains("<style></style>"));
     }
+
+    #[test]
+    fn keeps_inline_svg_attributes_and_strips_unsafe_ones() {
+        let html = format!(
+            "<html><head></head><body><article><p>{0}</p><p>{0}</p>\
+             <svg class=\"diagram\" viewBox=\"0 0 200 100\" width=\"200\" height=\"100\" onclick=\"evil()\">\
+             <!-- note --><script>bad()</script>\
+             <g class=\"footer\"><path d=\"M0 0L100 100\" fill=\"none\" stroke=\"currentColor\" data-track=\"1\"></path></g>\
+             </svg>\
+             <svg class=\"social-icon\" viewBox=\"0 0 16 16\"><path d=\"M1 1\"></path></svg>\
+             </article></body></html>",
+            PARAGRAPH
+        );
+
+        let result = simplify(&html, true);
+
+        assert!(result.contains("viewBox=\"0 0 200 100\""));
+        assert!(result.contains("width=\"200\""));
+        assert!(result.contains("d=\"M0 0L100 100\""));
+        assert!(result.contains("stroke=\"currentColor\""));
+        assert!(!result.contains("onclick"));
+        assert!(!result.contains("data-track"));
+        assert!(!result.contains("class="));
+        assert!(!result.contains("<script"));
+        assert!(!result.contains("<!--"));
+        assert!(!result.contains("M1 1"));
+        assert!(result.contains("svg[viewBox] { height: auto; }"));
+        assert!(result.contains("figure img { display: block; }"));
+    }
+
+    #[test]
+    fn keeps_playable_media_and_semantic_attributes() {
+        let html = format!(
+            "<html><head></head><body><article><p>{0}</p><p>{0}</p>\
+             <video src=\"clip.mp4\" poster=\"thumb.jpg\" autoplay=\"\" class=\"player\">\
+             <track kind=\"subtitles\" src=\"en.vtt\" srclang=\"en\" label=\"English\" default=\"\"></video>\
+             <picture><source media=\"(min-width: 800px)\" srcset=\"big.webp\" sizes=\"100vw\" type=\"image/webp\">\
+             <img src=\"small.jpg\" sizes=\"50vw\"></picture>\
+             <details open=\"\"><summary>More</summary><p>Details</p></details>\
+             <ol start=\"5\" reversed=\"\" type=\"a\"><li>Fifth</li></ol>\
+             <table><thead><tr><th scope=\"col\">Name</th></tr></thead><tbody><tr><td>Val</td></tr></tbody></table>\
+             </article></body></html>",
+            PARAGRAPH
+        );
+
+        let result = simplify(&html, false);
+
+        assert!(result.contains("controls=\"\""));
+        assert!(result.contains("poster=\"thumb.jpg\""));
+        assert!(!result.contains("autoplay"));
+        assert!(!result.contains("class="));
+        assert!(result.contains("kind=\"subtitles\""));
+        assert!(result.contains("srclang=\"en\""));
+        assert!(result.contains("media=\"(min-width: 800px)\""));
+        assert!(result.contains("type=\"image/webp\""));
+        assert!(result.contains("sizes=\"50vw\""));
+        assert!(result.contains("<details open=\"\">"));
+        assert!(result.contains("start=\"5\""));
+        assert!(result.contains("reversed=\"\""));
+        assert!(result.contains("scope=\"col\""));
+    }
+
+    #[test]
+    fn promotes_lazy_loaded_media_without_overwriting_real_sources() {
+        let large_data_url = format!("data:image/png;base64,{}", "A".repeat(600));
+        let html = format!(
+            "<html><head></head><body><article><p>{0}</p><p>{0}</p>\
+             <img data-src=\"lazy.jpg\" data-srcset=\"lazy.jpg 1x, lazy2.jpg 2x\">\
+             <img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" data-lazy-src=\"real.jpg\">\
+             <img src=\"already.jpg\" data-src=\"other.jpg\">\
+             <img src=\"{large_data_url}\" data-src=\"remote.png\">\
+             <img data-src=\"javascript:alert(1)\">\
+             <picture><source data-srcset=\"pic.webp 1x\" type=\"image/webp\"><img data-original=\"pic.jpg\"></picture>\
+             </article></body></html>",
+            PARAGRAPH
+        );
+
+        let result = simplify(&html, false);
+
+        assert!(result.contains("src=\"lazy.jpg\""));
+        assert!(result.contains("srcset=\"lazy.jpg 1x, lazy2.jpg 2x\""));
+        assert!(result.contains("src=\"real.jpg\""));
+        assert!(result.contains("src=\"already.jpg\""));
+        assert!(!result.contains("other.jpg"));
+        assert!(result.contains(&large_data_url));
+        assert!(!result.contains("remote.png"));
+        assert!(!result.contains("javascript:"));
+        assert!(result.contains("srcset=\"pic.webp 1x\""));
+        assert!(result.contains("src=\"pic.jpg\""));
+    }
+
+    #[test]
+    fn breaks_equal_article_scores_deterministically() {
+        let html = format!(
+            "<html><head></head><body>\
+             <div><div><div><div><p>Alpha. {0}</p><p>{0}</p></div></div></div></div>\
+             <div><div><div><div><p>Bravo. {0}</p><p>{0}</p></div></div></div></div>\
+             </body></html>",
+            PARAGRAPH
+        );
+
+        for _ in 0..20 {
+            let result = simplify(&html, false);
+            assert!(result.contains("Alpha."));
+            assert!(!result.contains("Bravo."));
+        }
+    }
 }
