@@ -1359,6 +1359,39 @@ mod passing {
     }
 
     #[test]
+    fn tracks_become_data_urls() {
+        let url: Url = Url::parse("https://example.com/page.html").unwrap();
+        let html = "<video src=\"data:video/mp4,\">\
+            <track kind=\"subtitles\" src=\"subtitles.vtt\" srclang=\"en\"><track src=\"\"></video>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.add_asset(
+            &Url::parse("https://example.com/subtitles.vtt").unwrap(),
+            &b"WEBVTT".to_vec(),
+            "text/vtt".to_string(),
+            "".to_string(),
+        );
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        let output = serialized(&dom);
+        assert!(
+            output.contains(
+                "<track kind=\"subtitles\" src=\"data:text/vtt,WEBVTT\" srclang=\"en\"><track src=\"\">"
+            ),
+            "{output}"
+        );
+    }
+
+    #[test]
     fn attribute_selectors_match_what_attributes_had() {
         let url: Url = Url::parse("https://example.com/page.html").unwrap();
         // Stylesheets can come after what they apply to

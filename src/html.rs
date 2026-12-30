@@ -1385,7 +1385,7 @@ pub fn get_parent_node(child: &Handle) -> Handle {
     parent
 }
 
-/// How what SOURCE elements point at gets requested: the way their AUDIO or VIDEO element says,
+/// How what SOURCE and TRACK elements point at gets requested: the way their AUDIO or VIDEO element says,
 /// or the IMG element of their PICTURE element (it comes after them), see cors.rs.
 pub fn source_request_mode(node: &Handle) -> RequestMode {
     let Some(parent) = node
@@ -2554,7 +2554,7 @@ pub fn retrieve_and_embed_asset(
         ("img" | "audio" | "video" | "link", _) => {
             RequestMode::of_attribute(crossorigin.as_deref())
         }
-        ("source", _) => source_request_mode(node),
+        ("source" | "track", _) => source_request_mode(node),
         _ => RequestMode::NoCors,
     };
     let is_stylesheet_link = node_name == "link"
@@ -3390,12 +3390,16 @@ fn walk_node(
                         }
                     }
                 }
-                "source" => {
+                "source" | "track" => {
                     let parent_node = get_parent_node(node);
-                    if !matches!(
-                        get_node_name(&parent_node),
-                        Some("audio" | "video" | "picture")
-                    ) && let Some(source_src) = get_node_attr(node, "src")
+                    // Sources are handled together with the element they're in, tracks aren't
+                    if (name.local.as_str() == "track"
+                        || !matches!(
+                            get_node_name(&parent_node),
+                            Some("audio" | "video" | "picture")
+                        ))
+                        && let Some(source_src) = get_node_attr(node, "src")
+                        && !source_src.trim().is_empty()
                     {
                         if session.options.output_format != MonolithOutputFormat::MHTML {
                             retrieve_and_embed_asset(

@@ -2040,8 +2040,8 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
                         }
                     }
                 }
-                "source" => {
-                    if !matches!(parent_name, "audio" | "video" | "picture") {
+                "source" | "track" => {
+                    if name == "track" || !matches!(parent_name, "audio" | "video" | "picture") {
                         // What's requested in CORS mode is left for when it's needed (see cors.rs)
                         let skip_source_cors =
                             !include_cors && source_request_mode(node) != RequestMode::NoCors;
