@@ -28,6 +28,7 @@ use crate::css::{
     replace_css_image_data_urls,
 };
 use crate::js::{attr_is_event_handler, escape_script_end_tag};
+use crate::mhtml::is_html_media_type;
 use crate::net::without_credentials;
 use crate::replay::rewrite_imports;
 use crate::session::Session;
@@ -2671,7 +2672,7 @@ pub fn retrieve_and_embed_asset(
                     // Create and embed data URL (decoded stylesheets are always stored as UTF-8)
                     let css_data_url = create_data_url(&media_type, "utf-8", css, &final_url, None);
                     set_node_attr(node, attr_name, Some(css_data_url));
-                } else if is_frame {
+                } else if is_frame && (media_type.is_empty() || is_html_media_type(&media_type)) {
                     // The frame's own URL can be where the request redirected to, even if it was
                     // requested by another one
                     if session.is_expanding(&final_url) {

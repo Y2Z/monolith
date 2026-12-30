@@ -162,6 +162,47 @@ mod passing {
     }
 
     #[test]
+    fn frames_keep_files_that_are_not_html() {
+        let url: Url = Url::parse("https://example.com/page.html").unwrap();
+        let html = "<iframe src=\"doc.pdf\"></iframe><iframe src=\"notes.txt\"></iframe>\
+            <iframe src=\"page2.html\"></iframe>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (name, data, media_type) in [
+            ("doc.pdf", "%PDF", "application/pdf"),
+            ("notes.txt", "a b", "text/plain"),
+            ("page2.html", "hi", "text/html"),
+        ] {
+            session.add_asset(
+                &Url::parse(&format!("https://example.com/{name}")).unwrap(),
+                &data.as_bytes().to_vec(),
+                media_type.to_string(),
+                "".to_string(),
+            );
+        }
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        let output = serialized(&dom);
+        let frames: Vec<String> = iframe_data_urls(&output)
+            .iter()
+            .map(|url| decoded_data_url(url))
+            .collect();
+        assert_eq!(
+            frames,
+            ["%PDF", "a b", "<html><head></head><body>hi</body></html>"]
+        );
+    }
+
+    #[test]
     fn sources_that_only_scripts_know_about_get_left_alone() {
         let url = Url::from_file_path(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/_data_/svg/index.html"),
