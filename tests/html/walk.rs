@@ -1169,6 +1169,95 @@ mod passing {
     }
 
     #[test]
+    fn svg_use_brings_in_what_element_refers_to() {
+        let page_url: Url = Url::parse("https://example.com/page.html").unwrap();
+        let sprite_url: Url = Url::parse("https://example.com/img/sprite.svg").unwrap();
+        let sprite = "\
+            <svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">\
+                <defs>\
+                    <linearGradient id=\"stops\"><stop offset=\"0\"/></linearGradient>\
+                    <linearGradient id=\"paint\" xlink:href=\"#stops\"/>\
+                    <clipPath id=\"clip\"><rect/></clipPath>\
+                    <path id=\"unrelated\"/>\
+                </defs>\
+                <path id=\"part\" d=\"M0 0\"/>\
+                <symbol id=\"nested\"><use href=\"#part\"/></symbol>\
+                <symbol id=\"painted\"><rect fill=\"url(#paint)\"/></symbol>\
+                <symbol id=\"clipped\"><g style=\"clip-path: url('#clip')\"/></symbol>\
+                <symbol id=\"inner\"><mask id=\"m\"/><g mask=\"url(#m)\"/></symbol>\
+                <symbol id=\"loop\"><use href=\"#loop\"/><use href=\"#gone\"/></symbol>\
+                <symbol id=\"picture\"><image href=\"dot.png\"/><use href=\"#part\"/></symbol>\
+            </svg>";
+
+        for (id, expected) in [
+            (
+                "nested",
+                "<symbol id=\"nested\"><use href=\"#part\"></use></symbol>\
+                 <path id=\"part\" d=\"M0 0\"></path>",
+            ),
+            (
+                "painted",
+                "<symbol id=\"painted\"><rect fill=\"url(#paint)\"></rect></symbol>\
+                 <linearGradient id=\"paint\" xlink:href=\"#stops\"></linearGradient>\
+                 <linearGradient id=\"stops\"><stop offset=\"0\"></stop></linearGradient>",
+            ),
+            (
+                "clipped",
+                "<symbol id=\"clipped\"><g style=\"clip-path: url(&quot;#clip&quot;)\"></g></symbol>\
+                 <clipPath id=\"clip\"><rect></rect></clipPath>",
+            ),
+            (
+                "inner",
+                "<symbol id=\"inner\"><mask id=\"m\"></mask><g mask=\"url(#m)\"></g></symbol>",
+            ),
+            (
+                "loop",
+                "<symbol id=\"loop\"><use href=\"#loop\"></use><use href=\"#gone\"></use></symbol>",
+            ),
+            (
+                "picture",
+                "<symbol id=\"picture\"><image href=\"data:image/png,dot\"></image>\
+                 <use href=\"#part\"></use></symbol><path id=\"part\" d=\"M0 0\"></path>",
+            ),
+        ] {
+            let page = format!("<svg><use href=\"img/sprite.svg#{id}\"></use><g></g></svg>");
+            let mut session: Session = Session::new(
+                None,
+                None,
+                MonolithOptions {
+                    silent: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            session.add_asset(
+                &sprite_url,
+                &sprite.as_bytes().to_vec(),
+                "image/svg+xml".to_string(),
+                "".to_string(),
+            );
+            session.add_asset(
+                &Url::parse("https://example.com/img/dot.png").unwrap(),
+                &b"dot".to_vec(),
+                "image/png".to_string(),
+                "".to_string(),
+            );
+
+            let dom = html::html_to_dom(page.as_bytes(), "utf-8".to_string());
+            html::walk(&mut session, &page_url, &dom.document);
+
+            // Browsers don't apply gradients and such that are within USE elements
+            let output = serialized(&dom);
+            assert!(
+                output.contains(&format!(
+                    "<svg><use href=\"#{id}\"></use><defs>{expected}</defs><g></g></svg>"
+                )),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
     fn svg_use_clears_unmatched_fragment() {
         let page_url: Url = Url::parse("https://example.com/page.html").unwrap();
         let sprite_url: Url = Url::parse("https://example.com/sprite.svg").unwrap();
