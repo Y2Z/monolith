@@ -1385,6 +1385,19 @@ pub fn get_parent_node(child: &Handle) -> Handle {
     parent
 }
 
+/// Puts a node that has no parent right after another one
+fn insert_after(node: &Handle, new_node: Handle) {
+    let parent_node = get_parent_node(node);
+    let mut siblings = parent_node.children.borrow_mut();
+    if let Some(index) = siblings
+        .iter()
+        .position(|sibling| Rc::ptr_eq(sibling, node))
+    {
+        new_node.parent.set(Some(Rc::downgrade(&parent_node)));
+        siblings.insert(index + 1, new_node);
+    }
+}
+
 /// How what SOURCE and TRACK elements point at gets requested: the way their AUDIO or VIDEO element says,
 /// or the IMG element of their PICTURE element (it comes after them), see cors.rs.
 pub fn source_request_mode(node: &Handle) -> RequestMode {
@@ -1497,6 +1510,53 @@ pub fn is_favicon(attr_value: &str) -> bool {
 
 fn is_noscript(node: &Handle) -> bool {
     matches!(&node.data, NodeData::Element { name, .. } if name.ns == ns!(html) && &*name.local == "noscript")
+}
+
+/// IDs that attributes of given node and its descendants refer to, both the way links do ("#id")
+/// and the way properties like fill and clip-path do ("url(#id)")
+fn referenced_ids(node: &Handle) -> Vec<String> {
+    let mut ids = vec![];
+
+    if let NodeData::Element { attrs, .. } = &node.data {
+        for attr in attrs.borrow().iter() {
+            if &*attr.name.local == "href" || &*attr.name.local == "xlink:href" {
+                ids.extend(attr.value.trim().strip_prefix('#').map(str::to_string));
+            } else {
+                for part in attr.value.split("url(").skip(1) {
+                    if let Some((url, _)) = part.split_once(')') {
+                        let url = url.trim().trim_matches(['"', '\'']);
+                        ids.extend(url.strip_prefix('#').map(str::to_string));
+                    }
+                }
+            }
+        }
+    }
+    for child_node in node.children.borrow().iter() {
+        ids.extend(referenced_ids(child_node));
+    }
+
+    ids
+}
+
+/// Takes everything that given element refers to (directly or not) out of the document it's from,
+/// other than what's within that element
+fn take_referenced_elements(dom: &RcDom, element: &Handle) -> Vec<Handle> {
+    let mut taken = vec![element.clone()];
+    let mut ids = referenced_ids(element);
+
+    while let Some(id) = ids.pop() {
+        if taken
+            .iter()
+            .all(|node| find_node_by_id(node, &id).is_none())
+            && let Some(node) = find_node_by_id(&dom.document, &id)
+        {
+            dom.remove_from_parent(&node);
+            ids.extend(referenced_ids(&node));
+            taken.push(node);
+        }
+    }
+
+    taken.split_off(1)
 }
 
 /// Parses HTML as a fragment, as if it were the inner HTML of a `context` element.
@@ -2985,6 +3045,8 @@ fn walk_node(
             let mut expansions_to_leave: Vec<(String, Option<String>)> = Vec::new();
             // External SVG contents brought into this element are relative to where that SVG is
             let mut child_document_url: Option<Url> = None;
+            // External SVG contents that have to be next to this element, rather than within it
+            let mut svg_defs: Option<Handle> = None;
 
             match name.local.as_str() {
                 "meta" => {
@@ -3328,10 +3390,40 @@ fn walk_node(
                                                     find_node_by_id(&svg_dom.document, fragment)
                                                 {
                                                     svg_dom.remove_from_parent(&target_node);
-                                                    svg_dom.append(
-                                                        node,
-                                                        NodeOrText::AppendNode(target_node),
+                                                    let referenced_nodes = take_referenced_elements(
+                                                        &svg_dom,
+                                                        &target_node,
                                                     );
+                                                    if referenced_ids(&target_node).is_empty() {
+                                                        svg_dom.append(
+                                                            node,
+                                                            NodeOrText::AppendNode(target_node),
+                                                        );
+                                                    } else {
+                                                        // Browsers don't render what's within USE,
+                                                        // gradients and such don't work from there
+                                                        let defs =
+                                                            svg_defs.get_or_insert_with(|| {
+                                                                create_element(
+                                                                    &svg_dom,
+                                                                    QualName::new(
+                                                                        None,
+                                                                        ns!(svg),
+                                                                        LocalName::from("defs"),
+                                                                    ),
+                                                                    vec![],
+                                                                )
+                                                            });
+                                                        for svg_node in [target_node]
+                                                            .into_iter()
+                                                            .chain(referenced_nodes)
+                                                        {
+                                                            svg_dom.append(
+                                                                defs,
+                                                                NodeOrText::AppendNode(svg_node),
+                                                            );
+                                                        }
+                                                    }
                                                     set_node_attr(
                                                         node,
                                                         attr_name,
@@ -3879,12 +3971,21 @@ fn walk_node(
                 for child_node in node.children.borrow().iter() {
                     original_attributes.extend(rewritten_attributes(child_node));
                 }
+                if let Some(svg_defs) = &svg_defs {
+                    original_attributes.extend(rewritten_attributes(svg_defs));
+                }
             }
 
             // Dig deeper
             let child_document_url: &Url = child_document_url.as_ref().unwrap_or(document_url);
-            for child_node in node.children.borrow().iter() {
+            // (children can get siblings along the way, those have been walked already)
+            let child_nodes: Vec<Handle> = node.children.borrow().clone();
+            for child_node in child_nodes.iter() {
                 walk_node(session, child_document_url, child_node, original_attributes);
+            }
+            if let Some(svg_defs) = svg_defs {
+                walk_node(session, child_document_url, &svg_defs, original_attributes);
+                insert_after(node, svg_defs);
             }
 
             for (expansion_key, alias) in expansions_to_leave {
