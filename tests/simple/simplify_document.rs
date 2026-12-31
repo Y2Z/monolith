@@ -616,4 +616,123 @@ mod passing {
             assert!(!result.contains("Bravo."));
         }
     }
+
+    #[test]
+    fn keeps_article_inside_unlikely_layout_wrappers_while_dropping_comments() {
+        let html = format!(
+            "<html><head></head><body>\
+             <div id=\"ad-portal\"><div class=\"site_header\">\
+             <article><p>Main story. {0}</p><p>{0}</p></article>\
+             </div></div>\
+             <div id=\"comments\"><article class=\"comment-body\">\
+             <p>Reader comment. {0}</p><p>{0}</p></article></div>\
+             </body></html>",
+            PARAGRAPH
+        );
+
+        let result = simplify(&html, false);
+
+        assert!(result.contains("Main story."));
+        assert!(!result.contains("Reader comment."));
+    }
+
+    #[test]
+    fn retries_without_unlikely_stripping_when_page_would_be_empty() {
+        let grid_page = format!(
+            "<html><head></head><body>\
+             <nav><a href=\"/\">Home</a></nav>\
+             <div class=\"two-col-sidebar-right\"><div><p>Grid article. {0}</p><p>{0}</p></div></div>\
+             </body></html>",
+            PARAGRAPH
+        );
+        let dom = html::html_to_dom(grid_page.as_bytes(), "".to_string());
+        assert!(simplify_document(&dom, false));
+        let result = String::from_utf8_lossy(&html::serialize_document(
+            dom,
+            "".to_string(),
+            &MonolithOptions::default(),
+        ))
+        .to_string();
+        assert!(result.contains("Grid article."));
+        assert!(!result.contains("Home"));
+
+        let thread_page = format!(
+            "<html><head></head><body>\
+             <div class=\"comment-tree\">\
+             <div class=\"comment\"><p>First reply. {0}</p></div>\
+             <div class=\"comment\"><p>Second reply. {0}</p></div>\
+             </div></body></html>",
+            PARAGRAPH
+        );
+        let dom = html::html_to_dom(thread_page.as_bytes(), "".to_string());
+        assert!(simplify_document(&dom, false));
+        let result = String::from_utf8_lossy(&html::serialize_document(
+            dom,
+            "".to_string(),
+            &MonolithOptions::default(),
+        ))
+        .to_string();
+        assert!(result.contains("First reply."));
+        assert!(result.contains("Second reply."));
+    }
+
+    #[test]
+    fn keeps_mislabelled_wrapper_with_direct_prose_paragraphs() {
+        let html = format!(
+            "<html><head></head><body><article>\
+             <div id=\"share-btns-wrapper\">\
+             <p>Article lead. {0}</p><p>{0}</p>\
+             <div class=\"widget-gallery\"><ul><li><p>Gallery caption. {0}</p></li></ul></div>\
+             </div></article></body></html>",
+            PARAGRAPH
+        );
+
+        let result = simplify(&html, false);
+
+        assert!(result.contains("Article lead."));
+        assert!(!result.contains("Gallery caption."));
+    }
+
+    #[test]
+    fn promotes_across_intermediate_wrappers_for_multi_section_articles() {
+        let html = format!(
+            "<html><head></head><body><div class=\"col-main\">\
+             <div class=\"step\"><div class=\"step-content\"><span>Step 1</span><div class=\"content\"><p>First step. {0}</p></div></div></div>\
+             <div class=\"step\"><div class=\"step-content\"><span>Step 2</span><div class=\"content\"><p>Second step. {0}</p></div></div></div>\
+             <div class=\"step\"><div class=\"step-content\"><span>Step 3</span><div class=\"content\"><p>Third step. {0}</p></div></div></div>\
+             </div></body></html>",
+            PARAGRAPH
+        );
+
+        let result = simplify(&html, false);
+
+        assert!(result.contains("First step."));
+        assert!(result.contains("Second step."));
+        assert!(result.contains("Third step."));
+    }
+
+    #[test]
+    fn scores_and_keeps_short_cjk_articles() {
+        let p =
+            "東京の天気は晴れで、風が穏やかに吹いており、公園では多くの人が散歩を楽しんでいる。";
+        let html = format!(
+            "<html><head><title>記事</title></head><body>\
+             <nav><a href=\"/\">ホーム</a></nav>\
+             <div class=\"content\"><p>{p}</p><p>{p}</p><p>{p}</p><p>{p}</p></div>\
+             <footer>フッター</footer></body></html>"
+        );
+
+        let dom = html::html_to_dom(html.as_bytes(), "".to_string());
+        assert!(simplify_document(&dom, false));
+        let result = String::from_utf8_lossy(&html::serialize_document(
+            dom,
+            "".to_string(),
+            &MonolithOptions::default(),
+        ))
+        .to_string();
+
+        assert_eq!(result.matches("東京の天気").count(), 4);
+        assert!(!result.contains("ホーム"));
+        assert!(!result.contains("フッター"));
+    }
 }
