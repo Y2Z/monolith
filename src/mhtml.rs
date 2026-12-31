@@ -13,6 +13,7 @@ use dataurl::{MimeType, base64};
 use url::Url;
 
 use crate::core::{detect_media_type, is_plaintext_media_type};
+use crate::replay::is_html;
 use crate::session::Session;
 use crate::source_maps::remove_source_map_reference;
 use crate::url::clean_url;
@@ -211,7 +212,7 @@ pub fn parse_mhtml(data: &[u8], fallback_url: Option<&Url>) -> Option<MhtmlArchi
         archive
             .assets
             .iter()
-            .position(|asset| is_html_media_type(&asset.media_type))
+            .position(|asset| is_html(&asset.media_type))
             .unwrap_or(0)
     });
 
@@ -389,11 +390,6 @@ fn push_part(mhtml: &mut Vec<u8>, media_type: &str, charset: &str, url: Option<&
     }
     // The line break before the next boundary belongs to the boundary, not the part's contents
     mhtml.extend_from_slice(b"\r\n");
-}
-
-pub(crate) fn is_html_media_type(media_type: &str) -> bool {
-    media_type.eq_ignore_ascii_case("text/html")
-        || media_type.eq_ignore_ascii_case("application/xhtml+xml")
 }
 
 /// Returns the multipart boundary and the Content-ID of the root part ("start" parameter, if given).

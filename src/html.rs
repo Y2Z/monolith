@@ -28,9 +28,8 @@ use crate::css::{
     replace_css_image_data_urls,
 };
 use crate::js::{attr_is_event_handler, escape_script_end_tag};
-use crate::mhtml::is_html_media_type;
 use crate::net::without_credentials;
-use crate::replay::rewrite_imports;
+use crate::replay::{is_html, rewrite_imports};
 use crate::session::Session;
 use crate::source_maps::{remove_source_map_reference, remove_source_map_reference_from_text};
 use crate::url::{
@@ -1520,12 +1519,34 @@ fn referenced_ids(node: &Handle) -> Vec<String> {
     if let NodeData::Element { attrs, .. } = &node.data {
         for attr in attrs.borrow().iter() {
             if &*attr.name.local == "href" || &*attr.name.local == "xlink:href" {
-                ids.extend(attr.value.trim().strip_prefix('#').map(str::to_string));
+                ids.extend(
+                    attr.value
+                        .trim()
+                        .strip_prefix('#')
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string),
+                );
             } else {
-                for part in attr.value.split("url(").skip(1) {
-                    if let Some((url, _)) = part.split_once(')') {
-                        let url = url.trim().trim_matches(['"', '\'']);
-                        ids.extend(url.strip_prefix('#').map(str::to_string));
+                let mut rest: &str = &attr.value;
+                while let Some(ch) = rest.chars().next() {
+                    if rest
+                        .get(..4)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("url("))
+                    {
+                        rest = &rest[4..];
+                        if let Some((url, after)) = rest.split_once(')') {
+                            let url = url.trim().trim_matches(['"', '\'']).trim();
+                            ids.extend(
+                                url.strip_prefix('#')
+                                    .filter(|id| !id.is_empty())
+                                    .map(str::to_string),
+                            );
+                            rest = after;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        rest = &rest[ch.len_utf8()..];
                     }
                 }
             }
@@ -1540,9 +1561,8 @@ fn referenced_ids(node: &Handle) -> Vec<String> {
 
 /// Takes everything that given element refers to (directly or not) out of the document it's from,
 /// other than what's within that element
-fn take_referenced_elements(dom: &RcDom, element: &Handle) -> Vec<Handle> {
+fn take_referenced_elements(dom: &RcDom, element: &Handle, mut ids: Vec<String>) -> Vec<Handle> {
     let mut taken = vec![element.clone()];
-    let mut ids = referenced_ids(element);
 
     while let Some(id) = ids.pop() {
         if taken
@@ -2732,7 +2752,7 @@ pub fn retrieve_and_embed_asset(
                     // Create and embed data URL (decoded stylesheets are always stored as UTF-8)
                     let css_data_url = create_data_url(&media_type, "utf-8", css, &final_url, None);
                     set_node_attr(node, attr_name, Some(css_data_url));
-                } else if is_frame && (media_type.is_empty() || is_html_media_type(&media_type)) {
+                } else if is_frame && (media_type.is_empty() || is_html(&media_type)) {
                     // The frame's own URL can be where the request redirected to, even if it was
                     // requested by another one
                     if session.is_expanding(&final_url) {
@@ -2957,11 +2977,24 @@ fn rewritten_attributes(node: &Handle) -> OriginalAttributes {
     elements
 }
 
+fn is_javascript_url(value: &str) -> bool {
+    value
+        .trim()
+        .get(..11)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
+}
+
 /// Ensures that what forms get submitted to is a full URL
-fn resolve_form_action(document_url: &Url, node: &Handle, attr_name: &str) {
+fn resolve_form_action(session: &Session, document_url: &Url, node: &Handle, attr_name: &str) {
     if let Some(action) = get_node_attr(node, attr_name) {
-        let action_full_url: Url = resolve_url(document_url, &action);
-        set_node_attr(node, attr_name, Some(action_full_url.to_string()));
+        if is_javascript_url(&action) {
+            if session.options.remove_js {
+                set_node_attr(node, attr_name, Some("javascript:;".to_string()));
+            }
+        } else {
+            let action_full_url: Url = resolve_url(document_url, &action);
+            set_node_attr(node, attr_name, Some(action_full_url.to_string()));
+        }
     }
 }
 
@@ -3221,7 +3254,7 @@ fn walk_node(
                     }
                 }
                 "input" => {
-                    resolve_form_action(document_url, node, "formaction");
+                    resolve_form_action(session, document_url, node, "formaction");
 
                     if let Some(input_attr_type_value) = get_node_attr(node, "type")
                         && input_attr_type_value.eq_ignore_ascii_case("image")
@@ -3390,16 +3423,19 @@ fn walk_node(
                                                     find_node_by_id(&svg_dom.document, fragment)
                                                 {
                                                     svg_dom.remove_from_parent(&target_node);
-                                                    let referenced_nodes = take_referenced_elements(
-                                                        &svg_dom,
-                                                        &target_node,
-                                                    );
-                                                    if referenced_ids(&target_node).is_empty() {
+                                                    let target_ids = referenced_ids(&target_node);
+                                                    if target_ids.is_empty() {
                                                         svg_dom.append(
                                                             node,
                                                             NodeOrText::AppendNode(target_node),
                                                         );
                                                     } else {
+                                                        let referenced_nodes =
+                                                            take_referenced_elements(
+                                                                &svg_dom,
+                                                                &target_node,
+                                                                target_ids,
+                                                            );
                                                         // Browsers don't render what's within USE,
                                                         // gradients and such don't work from there
                                                         let defs =
@@ -3519,11 +3555,7 @@ fn walk_node(
                 }
                 "a" | "area" => {
                     if let Some(anchor_attr_href_value) = get_node_attr(node, "href") {
-                        if anchor_attr_href_value
-                            .clone()
-                            .trim()
-                            .starts_with("javascript:")
-                        {
+                        if is_javascript_url(&anchor_attr_href_value) {
                             if session.options.remove_js {
                                 // Replace with empty JS call to preserve original behavior
                                 set_node_attr(node, "href", Some("javascript:;".to_string()));
@@ -3701,10 +3733,10 @@ fn walk_node(
                     }
                 }
                 "form" => {
-                    resolve_form_action(document_url, node, "action");
+                    resolve_form_action(session, document_url, node, "action");
                 }
                 "button" => {
-                    resolve_form_action(document_url, node, "formaction");
+                    resolve_form_action(session, document_url, node, "formaction");
                 }
                 "iframe" if get_node_attr(node, "srcdoc").is_some() => {
                     let srcdoc = get_node_attr(node, "srcdoc").unwrap_or_default();
