@@ -12,7 +12,7 @@ const MIN_ARTICLE_LENGTH: usize = 250;
 /// Anything shorter than this isn't considered to be a paragraph
 const MIN_PARAGRAPH_LENGTH: usize = 25;
 /// Ancestors of a paragraph that get credit for it
-const SCORED_ANCESTORS: usize = 3;
+const SCORED_ANCESTORS: usize = 5;
 /// Ancestors scoring this much of what the best element got take its place
 const PROMOTION_RATIO: f64 = 0.75;
 const SIBLING_MIN_SCORE: f64 = 10.0;
@@ -240,10 +240,23 @@ pub fn simplify_document(dom: &RcDom, add_styles: bool) -> bool {
     let byline: Option<String> = find_byline(head, body);
 
     place_streamed_contents(body);
-    remove_distractions(body);
+    remove_hard_distractions(body, false);
+    let mut removed_unlikely: Vec<(Handle, Vec<Handle>)> = Vec::new();
+    remove_unlikely_distractions(body, &mut removed_unlikely);
 
-    // Pages with nothing that resembles an article simply get whatever is left of them
-    if let Some(article) = find_article(body) {
+    // Pages with nothing that resembles an article simply get whatever is left of them;
+    // if stripping unlikely class/id names left hardly any text, restore them and retry
+    let article = find_article(body).or_else(|| {
+        if text_length(body) < MIN_ARTICLE_LENGTH && !removed_unlikely.is_empty() {
+            for (parent, children) in removed_unlikely.into_iter().rev() {
+                set_children(&parent, children);
+            }
+            find_article(body)
+        } else {
+            None
+        }
+    });
+    if let Some(article) = article {
         set_children(body, article);
     }
     for root in find_nodes(&dom.document, vec!["html"]).iter() {
@@ -322,8 +335,25 @@ fn inner_text(node: &Handle) -> String {
     text.split_whitespace().collect::<Vec<&str>>().join(" ")
 }
 
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+    )
+}
+
+/// Character count weighting CJK ideographs/kana/hangul as 2, since each carries more meaning
+fn effective_length(text: &str) -> usize {
+    text.chars().map(|c| if is_cjk(c) { 2 } else { 1 }).sum()
+}
+
 fn text_length(node: &Handle) -> usize {
-    inner_text(node).chars().count()
+    effective_length(&inner_text(node))
 }
 
 fn link_text_length(node: &Handle) -> usize {
@@ -576,18 +606,42 @@ fn is_hidden(node: &Handle) -> bool {
         || style.contains("visibility:hidden")
 }
 
-fn is_distraction(node: &Handle) -> bool {
+fn is_hard_distraction(node: &Handle) -> bool {
     if is_element(node, &REMOVED_ELEMENTS) || is_hidden(node) {
         return true;
     }
 
     let role = get_node_attr(node, "role").unwrap_or_default();
-    if REMOVED_ROLES.contains(&role.to_lowercase().as_str()) {
-        return true;
-    }
+    REMOVED_ROLES.contains(&role.to_lowercase().as_str())
+}
 
+fn contains_main_content(node: &Handle) -> bool {
+    node.children.borrow().iter().any(|child| {
+        if get_node_name(child).is_none() {
+            return false;
+        }
+        if is_element(child, &["main"])
+            || get_node_attr(child, "role").is_some_and(|r| r.eq_ignore_ascii_case("main"))
+        {
+            return true;
+        }
+        if is_element(child, &["article"])
+            && !has_any_word(&name_words(child), &["comment", "disqus"])
+            && text_length(child) >= MIN_ARTICLE_LENGTH
+            && link_density(child) < PROSE_MAX_LINK_DENSITY
+        {
+            return true;
+        }
+        contains_main_content(child)
+    })
+}
+
+fn is_unlikely_distraction(node: &Handle) -> bool {
     // Never drop individual table cells by class name: it shifts colspan alignment in other rows
     if is_element(node, &["article", "body", "main", "td", "th"]) {
+        return false;
+    }
+    if get_node_attr(node, "role").is_some_and(|r| r.eq_ignore_ascii_case("main")) {
         return false;
     }
 
@@ -606,25 +660,64 @@ fn is_distraction(node: &Handle) -> bool {
         return non_comment;
     }
 
+    if !has_any_word(&words, &["comment", "disqus"]) {
+        // Site layout wrappers (e.g. "site_header", "ad-portal", "render-target-modal") sometimes
+        // enclose the actual <main> or <article>; don't discard them by class/id name alone
+        if contains_main_content(node) {
+            return false;
+        }
+        // Mislabelled wrappers (e.g. a share widget wrapping article paragraphs) holding
+        // substantial low-link-density direct paragraphs aren't clutter
+        if is_element(node, &["div", "section"]) && link_density(node) < 0.25 {
+            let direct_p_chars: usize = node
+                .children
+                .borrow()
+                .iter()
+                .filter(|child| is_element(child, &["p"]))
+                .map(text_length)
+                .sum();
+            if direct_p_chars >= MIN_ARTICLE_LENGTH {
+                return false;
+            }
+        }
+    }
+
     true
 }
 
-fn remove_distractions(node: &Handle) {
-    remove_distractions_inner(node, false);
-}
-
-fn remove_distractions_inner(node: &Handle, in_svg: bool) {
+fn remove_hard_distractions(node: &Handle, in_svg: bool) {
     node.children.borrow_mut().retain(|child| {
         get_node_name(child).is_none()
             || if in_svg {
                 !is_element(child, &REMOVED_ELEMENTS) && !is_hidden(child)
             } else {
-                !is_distraction(child)
+                !is_hard_distraction(child)
             }
     });
 
     for child in node.children.borrow().iter() {
-        remove_distractions_inner(child, in_svg || is_element(child, &["svg"]));
+        remove_hard_distractions(child, in_svg || is_element(child, &["svg"]));
+    }
+}
+
+fn remove_unlikely_distractions(node: &Handle, saved: &mut Vec<(Handle, Vec<Handle>)>) {
+    let has_unlikely = node
+        .children
+        .borrow()
+        .iter()
+        .any(|child| get_node_name(child).is_some() && is_unlikely_distraction(child));
+    if has_unlikely {
+        let old_children = node.children.borrow().clone();
+        saved.push((node.clone(), old_children));
+        node.children
+            .borrow_mut()
+            .retain(|child| get_node_name(child).is_none() || !is_unlikely_distraction(child));
+    }
+
+    for child in node.children.borrow().iter() {
+        if get_node_name(child).is_some() && !is_element(child, &["svg"]) {
+            remove_unlikely_distractions(child, saved);
+        }
     }
 }
 
@@ -665,8 +758,10 @@ fn is_paragraph(node: &Handle) -> bool {
 }
 
 fn paragraph_score(text: &str) -> f64 {
-    let length = text.chars().count() as f64;
-    let commas = text.matches(',').count() as f64;
+    let length = effective_length(text) as f64;
+    let commas = text
+        .matches([',', '\u{3001}', '\u{ff0c}', '\u{060c}'])
+        .count() as f64;
     1.0 + commas + (length / 100.0).min(3.0)
 }
 
@@ -678,7 +773,7 @@ fn score_paragraphs(
 ) {
     if is_paragraph(node) {
         let text = inner_text(node);
-        if text.chars().count() >= MIN_PARAGRAPH_LENGTH {
+        if effective_length(&text) >= MIN_PARAGRAPH_LENGTH {
             let score = paragraph_score(&text);
             for (distance, ancestor) in ancestors.iter().rev().take(SCORED_ANCESTORS).enumerate() {
                 let order = scores.len();
@@ -846,16 +941,24 @@ fn find_article(body: &Handle) -> Option<Vec<Handle>> {
 
     // Articles can get split into multiple containers, which have to be taken as a whole
     loop {
-        let parent = get_parent_node(&best);
-        if Rc::ptr_eq(&parent, body) {
-            break;
-        }
-        match final_scores.get(&Rc::as_ptr(&parent)) {
-            Some(score) if *score >= best_score * PROMOTION_RATIO => {
-                best = parent;
-                best_score = best_score.max(final_scores[&Rc::as_ptr(&best)]);
+        let mut promoted = false;
+        let mut ancestor = get_parent_node(&best);
+        for _ in 0..SCORED_ANCESTORS {
+            if Rc::ptr_eq(&ancestor, body) {
+                break;
             }
-            _ => break,
+            if let Some(&score) = final_scores.get(&Rc::as_ptr(&ancestor))
+                && score >= best_score * PROMOTION_RATIO
+            {
+                best = ancestor;
+                best_score = best_score.max(score);
+                promoted = true;
+                break;
+            }
+            ancestor = get_parent_node(&ancestor);
+        }
+        if !promoted {
+            break;
         }
     }
 
