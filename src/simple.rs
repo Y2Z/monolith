@@ -376,7 +376,16 @@ fn name_words(node: &Handle) -> Vec<String> {
     let class = get_node_attr(node, "class").unwrap_or_default();
     let id = get_node_attr(node, "id").unwrap_or_default();
 
-    format!("{class} {id}")
+    split_into_words(&format!("{class} {id}"))
+}
+
+/// Words that class names of the element are made of
+fn class_words(node: &Handle) -> Vec<String> {
+    split_into_words(&get_node_attr(node, "class").unwrap_or_default())
+}
+
+fn split_into_words(names: &str) -> Vec<String> {
+    names
         .to_lowercase()
         .split_whitespace()
         .filter(|name| !name.contains(UTILITY_CLASS_CHARS))
@@ -645,7 +654,15 @@ fn is_unlikely_distraction(node: &Handle) -> bool {
         return false;
     }
 
-    let words = name_words(node);
+    let words = if is_element(node, &HEADINGS) {
+        // IDs of headings usually repeat their text, e.g. "related-work", and being called a header
+        // doesn't make a heading the header of the website
+        let mut words = class_words(node);
+        words.retain(|word| word != "header");
+        words
+    } else {
+        name_words(node)
+    };
     if !has_any_word(&words, &UNLIKELY_WORDS) || has_any_word(&words, &LIKELY_WORDS) {
         return false;
     }
@@ -715,7 +732,12 @@ fn remove_unlikely_distractions(node: &Handle, saved: &mut Vec<(Handle, Vec<Hand
     }
 
     for child in node.children.borrow().iter() {
-        if get_node_name(child).is_some() && !is_element(child, &["svg"]) {
+        // Class names inside of code are about its syntax, e.g. "hljs-tag", and links that headings
+        // consist of are often called "header"
+        if get_node_name(child).is_some()
+            && !is_element(child, &["code", "pre", "svg"])
+            && !is_element(child, &HEADINGS)
+        {
             remove_unlikely_distractions(child, saved);
         }
     }
