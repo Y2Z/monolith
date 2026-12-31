@@ -1087,6 +1087,42 @@ mod passing {
     }
 
     #[test]
+    fn form_javascript_actions_are_neutralized_when_js_removed() {
+        let page_url: Url = Url::parse("https://example.com/shop/cart.html").unwrap();
+        let page = "\
+            <html><body>\
+                <form action=\"javascript:alert(1)\">\
+                    <button formaction=\"JavaScript:buy()\">Buy</button>\
+                    <input type=\"submit\" formaction=\" javascript:save()\">\
+                </form>\
+            </body></html>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                remove_js: true,
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dom = html::html_to_dom(page.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &page_url, &dom.document);
+
+        assert_eq!(
+            serialized(&dom),
+            "\
+            <html><head></head><body>\
+                <form action=\"javascript:;\">\
+                    <button formaction=\"javascript:;\">Buy</button>\
+                    <input type=\"submit\" formaction=\"javascript:;\">\
+                </form>\
+            </body></html>"
+        );
+    }
+
+    #[test]
     fn attribute_selectors_match_what_formaction_had() {
         let page_url: Url = Url::parse("https://example.com/shop/cart.html").unwrap();
         let page = "\
@@ -1184,6 +1220,7 @@ mod passing {
                 <symbol id=\"nested\"><use href=\"#part\"/></symbol>\
                 <symbol id=\"painted\"><rect fill=\"url(#paint)\"/></symbol>\
                 <symbol id=\"clipped\"><g style=\"clip-path: url('#clip')\"/></symbol>\
+                <symbol id=\"upper\"><rect fill=\"URL( '#paint' )\"/></symbol>\
                 <symbol id=\"inner\"><mask id=\"m\"/><g mask=\"url(#m)\"/></symbol>\
                 <symbol id=\"loop\"><use href=\"#loop\"/><use href=\"#gone\"/></symbol>\
                 <symbol id=\"picture\"><image href=\"dot.png\"/><use href=\"#part\"/></symbol>\
@@ -1205,6 +1242,12 @@ mod passing {
                 "clipped",
                 "<symbol id=\"clipped\"><g style=\"clip-path: url(&quot;#clip&quot;)\"></g></symbol>\
                  <clipPath id=\"clip\"><rect></rect></clipPath>",
+            ),
+            (
+                "upper",
+                "<symbol id=\"upper\"><rect fill=\"URL( '#paint' )\"></rect></symbol>\
+                 <linearGradient id=\"paint\" xlink:href=\"#stops\"></linearGradient>\
+                 <linearGradient id=\"stops\"><stop offset=\"0\"></stop></linearGradient>",
             ),
             (
                 "inner",
