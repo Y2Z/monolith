@@ -358,6 +358,18 @@ struct ImageCandidate {
     media_type: Option<String>,
 }
 
+impl ImageCandidate {
+    /// Whether the descriptor makes the image show up in a size other than its own, which only
+    /// works for as long as the image stays in srcset
+    fn is_scaled(&self) -> bool {
+        match parse_srcset_descriptor(&self.descriptor) {
+            SrcSetDescriptor::Width(_) => true,
+            SrcSetDescriptor::Density(density) => density != 1.0,
+            SrcSetDescriptor::Invalid => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum SrcSetDescriptor {
     Width(u64),
@@ -622,6 +634,7 @@ fn embed_image_candidates_on_img(
     document_url: &Url,
     img_node: &Handle,
     candidates: &[ImageCandidate],
+    sizes: Option<String>,
     mode: RequestMode,
 ) {
     let had_src = get_node_attr(img_node, "src").is_some();
@@ -641,7 +654,23 @@ fn embed_image_candidates_on_img(
     }
 
     let order = rank_image_candidates(candidates);
-    let mut fallback_remote: Option<String> = None;
+    let mut fallback_remote: Option<(&ImageCandidate, String)> = None;
+    // Images keep their descriptors (and sizes), the element would otherwise go from the size
+    // it has on the page to that of the image itself
+    let set_image = |candidate: &ImageCandidate, url: &str| {
+        if candidate.is_scaled() {
+            // Empty src isn't an image to choose from, but keeps selectors like img[src] matching
+            set_node_attr(img_node, "src", had_src.then(String::new));
+            set_node_attr(
+                img_node,
+                "srcset",
+                Some(format_srcset_entry(url, &candidate.descriptor)),
+            );
+            set_node_attr(img_node, "sizes", sizes.clone());
+        } else {
+            set_node_attr(img_node, "src", Some(url.to_string()));
+        }
+    };
 
     for idx in order {
         let candidate = &candidates[idx];
@@ -649,7 +678,7 @@ fn embed_image_candidates_on_img(
 
         if session.options.output_format == MonolithOutputFormat::MHTML {
             if session.is_allowed(&full_url, &Request::to(Destination::Image)) {
-                set_node_attr(img_node, "src", Some(full_url.to_string()));
+                set_image(candidate, full_url.as_ref());
                 session.log_asset_url_as(&full_url, mode);
                 return;
             }
@@ -661,14 +690,14 @@ fn embed_image_candidates_on_img(
                 &Request::to(Destination::Image),
             ) {
                 Ok(Some((data, final_url, media_type, charset))) => {
-                    let data_url = create_data_url(
-                        &media_type,
-                        &charset,
-                        data,
-                        &final_url,
-                        full_url.fragment(),
-                    );
-                    set_node_attr(img_node, "src", Some(data_url));
+                    let create_url = if candidate.is_scaled() {
+                        create_srcset_data_url
+                    } else {
+                        create_data_url
+                    };
+                    let data_url =
+                        create_url(&media_type, &charset, data, &final_url, full_url.fragment());
+                    set_image(candidate, &data_url);
                     return;
                 }
                 Ok(None) => {}
@@ -676,14 +705,18 @@ fn embed_image_candidates_on_img(
                     if fallback_remote.is_none()
                         && (full_url.scheme() == "http" || full_url.scheme() == "https")
                     {
-                        fallback_remote = Some(full_url.to_string());
+                        fallback_remote = Some((candidate, full_url.to_string()));
                     }
                 }
             }
         }
     }
 
-    set_node_attr(img_node, "src", fallback_remote);
+    if let Some((candidate, url)) = fallback_remote {
+        set_image(candidate, &url);
+    } else {
+        set_node_attr(img_node, "src", None);
+    }
 }
 
 fn embed_picture(session: &mut Session, document_url: &Url, picture_node: &Handle) {
@@ -702,6 +735,16 @@ fn embed_picture(session: &mut Session, document_url: &Url, picture_node: &Handl
     let mut media_groups: Vec<(String, Handle, Vec<ImageCandidate>)> = Vec::new();
     let mut sources_to_remove: Vec<Handle> = Vec::new();
     let mut unconditional: Vec<ImageCandidate> = Vec::new();
+    // Browsers go with the first element that fits, it's the one that says how wide the image is
+    let mut sizes: Option<String> = None;
+    let has_widths = |candidates: &[ImageCandidate]| {
+        candidates.iter().any(|candidate| {
+            matches!(
+                parse_srcset_descriptor(&candidate.descriptor),
+                SrcSetDescriptor::Width(_)
+            )
+        })
+    };
 
     for child in &children {
         if get_node_name(child) != Some("source") {
@@ -731,6 +774,9 @@ fn embed_picture(session: &mut Session, document_url: &Url, picture_node: &Handl
                 media_groups.push((media_key, child.clone(), items));
             }
         } else if img_node.is_some() {
+            if !has_widths(&unconditional) {
+                sizes = get_node_attr(child, "sizes");
+            }
             unconditional.extend(items);
             sources_to_remove.push(child.clone());
         } else if let Some((_, _, group)) = media_groups.iter_mut().find(|(k, _, _)| k.is_empty()) {
@@ -762,6 +808,9 @@ fn embed_picture(session: &mut Session, document_url: &Url, picture_node: &Handl
         if let Some(img_srcset) = get_node_attr(&img, "srcset")
             && !img_srcset.is_empty()
         {
+            if !has_widths(&unconditional) {
+                sizes = get_node_attr(&img, "sizes");
+            }
             for item in parse_srcset(&img_srcset) {
                 unconditional.push(ImageCandidate {
                     path: item.path.to_string(),
@@ -780,7 +829,7 @@ fn embed_picture(session: &mut Session, document_url: &Url, picture_node: &Handl
                 media_type: None,
             });
         }
-        embed_image_candidates_on_img(session, document_url, &img, &unconditional, mode);
+        embed_image_candidates_on_img(session, document_url, &img, &unconditional, sizes, mode);
     }
 }
 
@@ -3249,6 +3298,7 @@ fn walk_node(
                             document_url,
                             node,
                             &candidates,
+                            get_node_attr(node, "sizes"),
                             mode,
                         );
                     }

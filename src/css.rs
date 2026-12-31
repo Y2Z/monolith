@@ -820,6 +820,15 @@ fn format_css_url(url: &str) -> String {
     format!("url({})", format_quoted_string(url))
 }
 
+/// image-set() is what images of resolutions other than 1x stay in, for them not to grow
+fn format_css_image(image: &str, resolution: f64) -> String {
+    if resolution == 1.0 {
+        image.to_string()
+    } else {
+        format!("image-set({} {}x)", image, resolution)
+    }
+}
+
 fn format_font_src_declaration(
     session: &mut Session,
     document_url: &Url,
@@ -1105,7 +1114,7 @@ fn process_image_set(
     }
 
     let order = rank_image_set_candidates(&candidates);
-    let mut fallback_remote: Option<String> = None;
+    let mut fallback_remote: Option<(String, f64)> = None;
 
     for idx in order {
         let candidate = &candidates[idx];
@@ -1117,7 +1126,10 @@ fn process_image_set(
         if session.options.output_format == MonolithOutputFormat::MHTML {
             if session.is_allowed(&resolved_url, &url_request(rule_name)) {
                 session.log_asset_url_as(&resolved_url, url_mode(rule_name));
-                return Some(format_css_url(resolved_url.as_ref()));
+                return Some(format_css_image(
+                    &format_css_url(resolved_url.as_ref()),
+                    candidate.resolution,
+                ));
             }
         } else {
             match session.retrieve_for(
@@ -1134,14 +1146,17 @@ fn process_image_set(
                         &final_url,
                         resolved_url.fragment(),
                     );
-                    return Some(format_css_url(&data_url));
+                    return Some(format_css_image(
+                        &format_css_url(&data_url),
+                        candidate.resolution,
+                    ));
                 }
                 Ok(None) => {}
                 Err(_) => {
                     if fallback_remote.is_none()
                         && (resolved_url.scheme() == "http" || resolved_url.scheme() == "https")
                     {
-                        fallback_remote = Some(resolved_url.to_string());
+                        fallback_remote = Some((resolved_url.to_string(), candidate.resolution));
                     }
                 }
             }
@@ -1149,7 +1164,7 @@ fn process_image_set(
     }
 
     match fallback_remote {
-        Some(remote) => Some(format_css_url(&remote)),
+        Some((remote, resolution)) => Some(format_css_image(&format_css_url(&remote), resolution)),
         None => Some(format_css_url("")),
     }
 }
@@ -1700,6 +1715,22 @@ fn parse_single_string_url_args(parser: &mut Parser) -> Option<String> {
         .unwrap_or(None)
 }
 
+/// Reads what's left of url() or of image-set() with a single image in it (see process_image_set()),
+/// returns the URL and the resolution of the image. Goes past any other function.
+fn parse_css_image_args(parser: &mut Parser, func_name: &str) -> Option<(String, f64)> {
+    if func_name.eq_ignore_ascii_case("url") {
+        return parse_single_string_url_args(parser).map(|url| (url, 1.0));
+    }
+    let raw_block = read_nested_block(parser);
+    if !is_image_set_function(func_name) {
+        return None;
+    }
+    match parse_image_set(&raw_block)?.as_slice() {
+        [image] if image.media_type.is_none() => Some((image.url.clone(), image.resolution)),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CssImageCollector {
     counts: HashMap<String, usize>,
@@ -1780,11 +1811,8 @@ impl CssImageCollector {
                     }
                 }
                 Token::Function(ref name) => {
-                    if name.eq_ignore_ascii_case("url")
-                        && is_value
-                        && is_deduplicable_image_prop(&curr_prop)
-                    {
-                        if let Some(url_str) = parse_single_string_url_args(parser) {
+                    if is_value && is_deduplicable_image_prop(&curr_prop) {
+                        if let Some((url_str, _)) = parse_css_image_args(parser, name) {
                             self.record(&url_str);
                         }
                     } else {
@@ -1915,24 +1943,19 @@ fn rewrite_css_image_urls(
                 }
             }
             Token::Function(ref name) => {
-                let extracted = if name.eq_ignore_ascii_case("url")
-                    && is_value
-                    && is_deduplicable_image_prop(&curr_prop)
-                {
-                    parse_single_string_url_args(parser)
+                let extracted = if is_value && is_deduplicable_image_prop(&curr_prop) {
+                    parse_css_image_args(parser, name)
                 } else {
                     let _ = read_nested_block(parser);
                     None
                 };
-                if let Some(url_str) = extracted
+                if let Some((url_str, resolution)) = extracted
                     && let Some(var_name) = vars.get(&url_str)
                 {
                     let after_token = parser.state();
                     parser.reset(&before_token);
                     out.push_str(parser.slice_from(copied_until));
-                    out.push_str("var(");
-                    out.push_str(var_name);
-                    out.push(')');
+                    out.push_str(&format_css_image(&format!("var({})", var_name), resolution));
                     parser.reset(&after_token);
                     copied_until = parser.position();
                     *changed = true;

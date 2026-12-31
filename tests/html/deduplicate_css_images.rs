@@ -167,6 +167,27 @@ mod passing {
     }
 
     #[test]
+    fn hoists_repeated_images_of_image_sets() {
+        let sprite = vec![b'S'; 80];
+        let html = "<style>\
+            .a{background:image-set(\"sprite.png\" 1x, \"sprite-2x.png\" 2x) no-repeat}\
+            .b{background-image:image-set(url(sprite-2x.png) 2x)}\
+            .c{background-image:url(sprite-2x.png)}\
+            </style>";
+        let output = run_html(html, &[("sprite-2x.png", "image/png", &sprite)]);
+
+        assert_eq!(output.matches("data:image/png").count(), 1, "{output}");
+        assert!(
+            output.contains(
+                ".a{background:image-set(var(--monolith-0) 2x) no-repeat}\
+                .b{background-image:image-set(var(--monolith-0) 2x)}\
+                .c{background-image:var(--monolith-0)}"
+            ),
+            "{output}"
+        );
+    }
+
+    #[test]
     fn avoids_colliding_with_existing_monolith_variables_on_resave() {
         let existing = sample_data_url("OLD");
         let fresh = sample_data_url("NEW");
