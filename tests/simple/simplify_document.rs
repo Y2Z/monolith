@@ -735,4 +735,45 @@ mod passing {
         assert!(!result.contains("ホーム"));
         assert!(!result.contains("フッター"));
     }
+
+    #[test]
+    fn keeps_tags_in_highlighted_code() {
+        let html = format!(
+            "<html><head></head><body><main><h1>Buttons</h1><p>{0}</p>\
+             <pre><code class=\"hljs\"><span class=\"hljs-tag\">&lt;<span class=\"hljs-name\">button</span>&gt;</span>\
+             Send<span class=\"hljs-tag\">&lt;/<span class=\"hljs-name\">button</span>&gt;</span></code></pre>\
+             <p>{0}</p><p>Use <code><span class=\"token tag\">&lt;input&gt;</span></code> instead.</p>\
+             <p class=\"tags\">Tagged</p></main></body></html>",
+            PARAGRAPH
+        );
+
+        let result = simplify(&html, false);
+
+        assert!(result.contains(
+            "<pre><code><span>&lt;<span>button</span>&gt;</span>\
+             Send<span>&lt;/<span>button</span>&gt;</span></code></pre>"
+        ));
+        assert!(result.contains("Use <code><span>&lt;input&gt;</span></code> instead."));
+        assert!(!result.contains("Tagged"));
+    }
+
+    #[test]
+    fn keeps_headings_named_after_their_text() {
+        let html = format!(
+            "<html><head></head><body><div class=\"header\">Menu</div><main>\
+             <h1 id=\"a\"><a class=\"header\" href=\"#a\">Installation</a></h1><p>{0}</p>\
+             <h2 id=\"b\" class=\"section-header\">Linux</h2><p>{0}</p>\
+             <h2 id=\"related-work\">Related work</h2><p>{0}</p>\
+             <h3 class=\"related-header\">See also</h3></main></body></html>",
+            PARAGRAPH
+        );
+
+        let result = simplify(&html, false);
+
+        assert!(result.contains("<h1 id=\"a\"><a href=\"#a\">Installation</a></h1>"));
+        assert!(result.contains("<h2 id=\"b\">Linux</h2>"));
+        assert!(result.contains("<h2 id=\"related-work\">Related work</h2>"));
+        assert!(!result.contains("Menu"));
+        assert!(!result.contains("See also"));
+    }
 }
