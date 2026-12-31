@@ -139,7 +139,7 @@ mod passing {
     }
 
     #[test]
-    fn img_srcset_collapses_to_highest_resolution_src() {
+    fn img_srcset_collapses_to_highest_resolution() {
         let base = Url::parse("https://example.com/").unwrap();
         let options = MonolithOptions {
             silent: true,
@@ -171,10 +171,67 @@ mod passing {
         ))
         .unwrap();
 
-        assert!(result.contains("LARGE"), "{result}");
-        assert!(!result.contains("SMALL"), "{result}");
-        assert!(!result.contains("srcset="), "{result}");
-        assert!(!result.contains("sizes="), "{result}");
+        // Without the width and sizes the image would be as wide as its file is
+        let large = dataurl::base64::encode(b"LARGE");
+        assert!(
+            result.contains(&format!(
+                "<img src=\"\" srcset=\"data:image/jpeg;base64,{large} 1600w\" sizes=\"100vw\">"
+            )),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn images_keep_the_size_they_are_shown_in() {
+        let base = Url::parse("https://example.com/").unwrap();
+        let large = format!(
+            "data:image/png;base64,{}",
+            dataurl::base64::encode(b"LARGE")
+        );
+
+        for (input, expected) in [
+            (
+                "<img src=\"small.png\" srcset=\"large.png 2x\">",
+                format!("<img src=\"\" srcset=\"{large} 2x\">"),
+            ),
+            (
+                "<img srcset=\"small.png, large.png 1.5x\">",
+                format!("<img srcset=\"{large} 1.5x\">"),
+            ),
+            // Browsers take sizes from the first element that fits
+            (
+                "<picture><source srcset=\"small.png 400w\" sizes=\"300px\">\
+                    <img src=\"small.png\" srcset=\"large.png 800w\"></picture>",
+                format!(
+                    "<picture><img src=\"\" srcset=\"{large} 800w\" sizes=\"300px\"></picture>"
+                ),
+            ),
+        ] {
+            let options = MonolithOptions {
+                silent: true,
+                ..Default::default()
+            };
+            let mut session = Session::new(None, None, options).unwrap();
+            for (path, body) in [("small.png", b"SMALL"), ("large.png", b"LARGE")] {
+                session.add_asset(
+                    &base.join(path).unwrap(),
+                    &body.to_vec(),
+                    "image/png".to_string(),
+                    String::new(),
+                );
+            }
+
+            let dom = html::html_to_dom(input.as_bytes(), "utf-8".to_string());
+            html::walk(&mut session, &base, &dom.document);
+            let result = String::from_utf8(html::serialize_document(
+                dom,
+                "utf-8".to_string(),
+                &MonolithOptions::default(),
+            ))
+            .unwrap();
+
+            assert!(result.contains(&expected), "{input}\n{result}");
+        }
     }
 
     #[test]
@@ -218,10 +275,22 @@ mod passing {
         ))
         .unwrap();
 
-        assert!(result.contains("AVIF1600"), "{result}");
-        assert!(!result.contains("AVIF400"), "{result}");
-        assert!(!result.contains("WEBP1600"), "{result}");
-        assert!(!result.contains("JPEG1600"), "{result}");
+        assert!(
+            result.contains(&dataurl::base64::encode(b"AVIF1600")),
+            "{result}"
+        );
+        assert!(
+            !result.contains(&dataurl::base64::encode(b"AVIF400")),
+            "{result}"
+        );
+        assert!(
+            !result.contains(&dataurl::base64::encode(b"WEBP1600")),
+            "{result}"
+        );
+        assert!(
+            !result.contains(&dataurl::base64::encode(b"JPEG1600")),
+            "{result}"
+        );
         // Media-conditional art direction is preserved, deduplicated to one best source
         assert_eq!(result.matches("<source").count(), 1, "{result}");
         assert!(
@@ -272,8 +341,14 @@ mod passing {
         ))
         .unwrap();
 
-        assert!(result.contains("LARGEJPG"), "{result}");
-        assert!(!result.contains("SMALLAVIF"), "{result}");
+        assert!(
+            result.contains(&dataurl::base64::encode(b"LARGEJPG")),
+            "{result}"
+        );
+        assert!(
+            !result.contains(&dataurl::base64::encode(b"SMALLAVIF")),
+            "{result}"
+        );
         assert!(!result.contains("<source"), "{result}");
     }
 
@@ -307,7 +382,10 @@ mod passing {
         ))
         .unwrap();
 
-        assert!(result.contains("FALLBACKWEBP"), "{result}");
+        assert!(
+            result.contains(&dataurl::base64::encode(b"FALLBACKWEBP")),
+            "{result}"
+        );
         assert!(!result.contains("missing.avif"), "{result}");
     }
 

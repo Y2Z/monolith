@@ -1097,6 +1097,8 @@ mod passing {
         assert!(result.contains("BAVIF"), "{result}");
         assert!(!result.contains("BWEBP"), "{result}");
         assert!(!result.contains("BPNG"), "{result}");
-        assert!(!result.contains("image-set("), "{result}");
+        // Without the resolution images would be twice as large
+        assert_eq!(result.matches("image-set(url(").count(), 2, "{result}");
+        assert_eq!(result.matches(") 2x)").count(), 2, "{result}");
     }
 }
