@@ -53,6 +53,24 @@ mod passing {
     fn mask_image() {
         assert!(css::is_image_url_prop("mask-image"));
     }
+
+    #[test]
+    fn shape_outside() {
+        assert!(css::is_image_url_prop("shape-outside"));
+    }
+
+    #[test]
+    fn with_vendor_prefix() {
+        for prop_name in [
+            "-webkit-border-image",
+            "-webkit-mask",
+            "-webkit-mask-box-image",
+            "-webkit-mask-box-image-source",
+            "-webkit-mask-image",
+        ] {
+            assert!(css::is_image_url_prop(prop_name), "{prop_name}");
+        }
+    }
 }
 
 //  ███████╗ █████╗ ██╗██╗     ██╗███╗   ██╗ ██████╗

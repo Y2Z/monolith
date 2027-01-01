@@ -28,6 +28,12 @@ const CSS_PROPS_WITH_IMAGE_URLS: &[&str] = &[
     "list-style-image",
     "mask",
     "mask-image",
+    "shape-outside",
+    "-webkit-border-image",
+    "-webkit-mask",
+    "-webkit-mask-box-image",
+    "-webkit-mask-box-image-source",
+    "-webkit-mask-image",
     // Specific to @counter-style
     "additive-symbols",
     "negative",
