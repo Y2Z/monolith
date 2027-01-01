@@ -43,8 +43,8 @@ use crate::css::{
 use crate::html::document_policies;
 use crate::html::{
     LinkType, get_base_url, get_charset, get_node_attr, get_node_name, html_to_dom,
-    parse_link_type, preferred_media_urls, preferred_picture_urls, preferred_srcset_url,
-    source_request_mode, strip_elements,
+    is_preloaded_stylesheet, parse_link_type, preferred_media_urls, preferred_picture_urls,
+    preferred_srcset_url, source_request_mode, strip_elements,
 };
 use crate::mhtml::percent_decode;
 #[cfg(feature = "threads")]
@@ -1964,7 +1964,10 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
                             if !options.remove_images {
                                 push_job(jobs, base_url, &href, AssetKind::Other);
                             }
-                        } else if types.contains(&LinkType::Stylesheet) && !options.remove_styles {
+                        } else if (types.contains(&LinkType::Stylesheet)
+                            || is_preloaded_stylesheet(node))
+                            && !options.remove_styles
+                        {
                             push_job(jobs, base_url, &href, AssetKind::Css);
                         } else if types.contains(&LinkType::Manifest) {
                             push_job(jobs, base_url, &href, AssetKind::Other);

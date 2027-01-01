@@ -1775,6 +1775,15 @@ fn register_injected_csp(session: &mut Session, node: &Handle) {
     }
 }
 
+/// Whether LINK is a stylesheet that gets preloaded, and then turned into an actual stylesheet by
+/// its own onload handler, a common way of loading stylesheets without blocking the page:
+/// <link rel="preload" as="style" href="a.css" onload="this.onload=null;this.rel='stylesheet'">
+pub(crate) fn is_preloaded_stylesheet(node: &Handle) -> bool {
+    parse_link_type(&get_node_attr(node, "rel").unwrap_or_default()).contains(&LinkType::Preload)
+        && get_node_attr(node, "as").is_some_and(|value| value.eq_ignore_ascii_case("style"))
+        && get_node_attr(node, "onload").is_some_and(|code| code.contains("stylesheet"))
+}
+
 pub fn parse_link_type(link_attr_rel_value: &str) -> Vec<LinkType> {
     let mut types: Vec<LinkType> = vec![];
 
@@ -3191,6 +3200,19 @@ fn walk_node(
                     }
                 }
                 "link" => {
+                    // Nothing gets preloaded from data URLs, the handler would never run
+                    if is_preloaded_stylesheet(node)
+                        && session.content_security.allows_inline(
+                            Inline::ScriptAttribute,
+                            None,
+                            &get_node_attr(node, "onload").unwrap_or_default(),
+                        )
+                    {
+                        set_node_attr(node, "rel", Some("stylesheet".to_string()));
+                        set_node_attr(node, "as", None);
+                        set_node_attr(node, "onload", None);
+                    }
+
                     let link_node_types: Vec<LinkType> =
                         parse_link_type(&get_node_attr(node, "rel").unwrap_or(String::from("")));
 

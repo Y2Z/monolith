@@ -1559,6 +1559,52 @@ mod passing {
     }
 
     #[test]
+    fn turns_preloaded_stylesheets_into_stylesheets() {
+        let url: Url = Url::parse("https://example.com/page.html").unwrap();
+        for (html, expected) in [
+            (
+                "<link rel=\"preload\" href=\"a.css\" as=\"style\" media=\"screen\" \
+                 onload=\"this.onload=null;this.rel='stylesheet'\">",
+                "<link rel=\"stylesheet\" href=\"data:text/css;charset=utf-8,p{}\" media=\"screen\">",
+            ),
+            // Something else is going to use it
+            (
+                "<link rel=\"preload\" href=\"a.css\" as=\"style\">",
+                "<link href=\"a.css\" as=\"style\">",
+            ),
+            // Browsers don't run the handler
+            (
+                "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'\">\
+                 <link rel=\"preload\" href=\"a.css\" as=\"style\" \
+                 onload=\"this.rel='stylesheet'\">",
+                "<link href=\"a.css\" as=\"style\">",
+            ),
+        ] {
+            let mut session: Session = Session::new(
+                None,
+                None,
+                MonolithOptions {
+                    silent: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            session.add_asset(
+                &Url::parse("https://example.com/a.css").unwrap(),
+                &b"p{}".to_vec(),
+                "text/css".to_string(),
+                "".to_string(),
+            );
+
+            let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+            html::walk(&mut session, &url, &dom.document);
+
+            let output = serialized(&dom);
+            assert!(output.contains(expected), "{output}");
+        }
+    }
+
+    #[test]
     fn frames_keep_doctype_identifiers() {
         let url: Url = Url::parse("https://example.com/page.html").unwrap();
         let doctype = "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">";
