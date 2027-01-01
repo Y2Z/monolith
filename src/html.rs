@@ -1784,6 +1784,19 @@ pub(crate) fn is_preloaded_stylesheet(node: &Handle) -> bool {
         && get_node_attr(node, "onload").is_some_and(|code| code.contains("stylesheet"))
 }
 
+/// Media that onload handler of LINK switches the stylesheet to, another common way of loading
+/// stylesheets without blocking the page:
+/// <link rel="stylesheet" href="a.css" media="print" onload="this.onload=null;this.media='all'">
+fn media_set_by_onload(node: &Handle) -> Option<String> {
+    let code = get_node_attr(node, "onload")?;
+    code.split("media").skip(1).find_map(|rest| {
+        let value = rest.trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let (media, _) = value[1..].split_once(quote)?;
+        Some(media.to_string())
+    })
+}
+
 pub fn parse_link_type(link_attr_rel_value: &str) -> Vec<LinkType> {
     let mut types: Vec<LinkType> = vec![];
 
@@ -3252,6 +3265,18 @@ fn walk_node(
                             }
                         }
                     } else if link_node_types.contains(&LinkType::Stylesheet) {
+                        // The handler gets removed along with other scripts, do what it would've done
+                        if session.options.remove_js
+                            && let Some(media) = media_set_by_onload(node)
+                            && session.content_security.allows_inline(
+                                Inline::ScriptAttribute,
+                                None,
+                                &get_node_attr(node, "onload").unwrap_or_default(),
+                            )
+                        {
+                            set_node_attr(node, "media", Some(media));
+                        }
+
                         // Resolve LINK's href attribute
                         if let Some(link_attr_href_value) = get_node_attr(node, "href") {
                             if session.options.remove_styles {
