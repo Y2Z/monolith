@@ -1034,6 +1034,46 @@ mod passing {
     }
 
     #[test]
+    fn font_face_picks_variable_font_listed_before_static_one() {
+        let document_url: Url = Url::parse("https://example.com/style.css").unwrap();
+        for src in [
+            "url(var.woff2) format(\"woff2 supports variations\"), \
+             url(var.woff2) format(\"woff2-variations\"), url(font.woff) format(\"woff\")",
+            "url(var.woff2) format(\"woff2-variations\"), url(font.woff2) format(\"woff2\")",
+        ] {
+            let mut session = Session::new(
+                None,
+                None,
+                MonolithOptions {
+                    silent: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for (path, media_type, body) in [
+                ("var.woff2", "font/woff2", "VAR"),
+                ("font.woff2", "font/woff2", "STATIC"),
+                ("font.woff", "font/woff", "STATIC"),
+            ] {
+                session.add_asset(
+                    &document_url.join(path).unwrap(),
+                    &body.as_bytes().to_vec(),
+                    media_type.to_string(),
+                    String::new(),
+                );
+            }
+
+            let css = format!("@font-face {{ font-weight: 100 900; src: {src} }}");
+            let result = embed_css(&mut session, &document_url, &css);
+
+            assert!(
+                result.contains("src: url(\"data:font/woff2,VAR\") format(\"woff2-variations\")"),
+                "{result}"
+            );
+        }
+    }
+
+    #[test]
     fn font_face_falls_back_when_woff2_is_missing() {
         let document_url: Url = Url::parse("https://example.com/style.css").unwrap();
         let mut session = Session::new(
