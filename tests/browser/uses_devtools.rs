@@ -24,6 +24,13 @@ mod passing {
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         )));
     }
+
+    #[test]
+    fn moli() {
+        assert!(uses_devtools(Path::new("/usr/bin/moli")));
+        assert!(uses_devtools(Path::new("/usr/local/bin/Moli")));
+        assert!(uses_devtools(Path::new("moli.exe")));
+    }
 }
 
 //  ███████╗ █████╗ ██╗██╗     ██╗███╗   ██╗ ██████╗
@@ -48,5 +55,6 @@ mod failing {
     #[test]
     fn directories_do_not_matter() {
         assert!(!uses_devtools(Path::new("/opt/chrome/firefox")));
+        assert!(!uses_devtools(Path::new("/opt/moli/firefox")));
     }
 }
