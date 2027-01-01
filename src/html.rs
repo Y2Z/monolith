@@ -2279,6 +2279,7 @@ pub fn serialize_document_into(
     if options.unwrap_noscript {
         unwrap_noscripts(&dom.document);
     }
+    complete_doctype(&dom.document);
 
     // UTF-8 is what the serializer makes, it only needs to be changed into something else
     let encoder = Some(document_encoding)
@@ -2304,6 +2305,41 @@ pub fn serialize_document_into(
     serialize(&mut encoder, &serializable, SerializeOpts::default())?;
     encoder.finish()?;
     injector.finish()
+}
+
+/// The serializer only writes the name of DOCTYPE. Identifiers that come after it are what makes
+/// browsers use quirks mode for old pages, those would look different without them, so they get
+/// written as a part of the name.
+fn complete_doctype(document: &Handle) {
+    for child in document.children.borrow_mut().iter_mut() {
+        let NodeData::Doctype {
+            name,
+            public_id,
+            system_id,
+        } = &child.data
+        else {
+            continue;
+        };
+        // Identifiers can't have both kinds of quotes in them
+        let quote = |id: &str| match id.contains('"') {
+            true => format!("'{id}'"),
+            false => format!("\"{id}\""),
+        };
+        let name = match (public_id.is_empty(), system_id.is_empty()) {
+            (true, true) => continue,
+            (true, false) => format!("{name} SYSTEM {}", quote(system_id)),
+            (false, true) => format!("{name} PUBLIC {}", quote(public_id)),
+            (false, false) => {
+                format!("{name} PUBLIC {} {}", quote(public_id), quote(system_id))
+            }
+        };
+        let doctype = Node::new(NodeData::Doctype {
+            name: name.into(),
+            public_id: StrTendril::new(),
+            system_id: StrTendril::new(),
+        });
+        *child = doctype;
+    }
 }
 
 /// Changes UTF-8 into another encoding as it gets written, what the encoding can't have
