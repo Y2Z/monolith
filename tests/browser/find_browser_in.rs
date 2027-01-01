@@ -29,6 +29,25 @@ mod passing {
             Some(firefox)
         );
     }
+
+    #[test]
+    fn falls_back_to_moli_when_no_other_browser_is_present() {
+        let directory = TempDir::new().unwrap();
+        let moli = directory.path().join(executable_name("moli"));
+        let chromium = directory.path().join(executable_name("chromium"));
+
+        fs::write(&moli, "").unwrap();
+        assert_eq!(
+            find_browser_in(&[directory.path().to_path_buf()]),
+            Some(moli)
+        );
+
+        fs::write(&chromium, "").unwrap();
+        assert_eq!(
+            find_browser_in(&[directory.path().to_path_buf()]),
+            Some(chromium)
+        );
+    }
 }
 
 //  ███████╗ █████╗ ██╗██╗     ██╗███╗   ██╗ ██████╗
