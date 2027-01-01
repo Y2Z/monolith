@@ -1527,7 +1527,7 @@ mod passing {
     fn embeds_images_of_svg_filters() {
         let url: Url = Url::parse("https://example.com/page.html").unwrap();
         let html = "<svg><filter id=\"f\"><feImage href=\"dot.png\"/>\
-            <feImage xlink:href=\"dot.png\"/><feImage href=\"#dot\"/></filter></svg>";
+            <feImage xlink:href=\"dot.png\"/><feImage href=\" #dot\"/></filter></svg>";
         let mut session: Session = Session::new(
             None,
             None,
@@ -1552,7 +1552,50 @@ mod passing {
             output.contains(
                 "<feImage href=\"data:image/png,dot\"></feImage>\
                  <feImage xlink:href=\"data:image/png,dot\"></feImage>\
-                 <feImage href=\"#dot\"></feImage>"
+                 <feImage href=\" #dot\"></feImage>"
+            ),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn frames_keep_doctype_identifiers() {
+        let url: Url = Url::parse("https://example.com/page.html").unwrap();
+        let doctype = "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">";
+        let frame_html = format!("{doctype}<html><head></head><body>hi</body></html>");
+        let html = format!(
+            "<iframe src=\"old.html\"></iframe>\
+             <iframe srcdoc=\"{}\"></iframe>",
+            frame_html.replace('"', "&quot;")
+        );
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.add_asset(
+            &Url::parse("https://example.com/old.html").unwrap(),
+            &frame_html.as_bytes().to_vec(),
+            "text/html".to_string(),
+            "".to_string(),
+        );
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        let output = serialized(&dom);
+        let frames: Vec<String> = iframe_data_urls(&output)
+            .iter()
+            .map(|url| decoded_data_url(url))
+            .collect();
+        assert_eq!(frames, [frame_html]);
+        assert!(
+            output.contains(
+                "srcdoc=\"&lt;!DOCTYPE html PUBLIC &quot;-//W3C//DTD HTML 4.01 Transitional//EN&quot;&gt;"
             ),
             "{output}"
         );

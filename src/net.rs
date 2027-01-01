@@ -2014,7 +2014,7 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
                         push_job(jobs, base_url, &src, AssetKind::Other);
                     }
                 }
-                "image" => {
+                "image" | "feImage" => {
                     if !options.remove_images {
                         for attr_name in ["href", "xlink:href"] {
                             if let Some(href) = get_node_attr(node, attr_name) {
