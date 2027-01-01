@@ -401,6 +401,10 @@ pub(crate) fn image_format_rank(media_type: Option<&str>, url: &str) -> u8 {
 /// Preference order for `@font-face` formats: WOFF2 > WOFF > OpenType/TrueType > others > legacy EOT/SVG.
 fn font_format_rank(format: Option<&str>, url: &str) -> u8 {
     if let Some(fmt) = format.map(str::trim).filter(|f| !f.is_empty()) {
+        // Variable fonts have formats of their own, "woff2-variations" stands for
+        // format(woff2) tech(variations) (https://www.w3.org/TR/css-fonts-4/#font-face-src-parsing)
+        let lower = fmt.to_ascii_lowercase();
+        let fmt = lower.strip_suffix("-variations").unwrap_or(&lower);
         if fmt.eq_ignore_ascii_case("woff2") {
             return 4;
         }
