@@ -129,6 +129,55 @@ mod passing {
         );
     }
 
+    // "a='メイリオ'" in Shift_JIS
+    const SHIFT_JIS_JS: &[u8] = b"a='\x83\x81\x83\x43\x83\x8a\x83\x49'";
+
+    fn walk_script(attrs: &str, charset: &str, data: &[u8]) -> (Option<String>, String) {
+        let url = Url::parse("https://example.com/").unwrap();
+        let asset = monolith::url::create_data_url("text/javascript", charset, data, &url, None);
+        let source = format!("<script src=\"{}\" {}></script>", asset, attrs);
+        let dom = html::html_to_dom(&source.into_bytes(), "utf-8".to_string());
+        let mut session = Session::new(None, None, MonolithOptions::default()).unwrap();
+        session.environment_encoding = Some(encoding_rs::SHIFT_JIS);
+
+        html::walk(&mut session, &url, &dom.document);
+
+        let nodes = html::find_nodes(&dom.document, vec!["html", "head", "script"]);
+        (html::get_node_attr(&nodes[0], "src"), serialized(&dom))
+    }
+
+    #[test]
+    fn script_encoding() {
+        let utf_8_js = "a='メイリオ'".as_bytes();
+        let bom_js = "\u{feff}a='メイリオ'".as_bytes();
+        for (attrs, charset, data) in [
+            // That of the document
+            ("", "", SHIFT_JIS_JS),
+            // What's declared goes first
+            ("", "utf-8", utf_8_js),
+            ("charset=\"utf-8\"", "", utf_8_js),
+            ("charset=\"utf-8\"", "shift_jis", SHIFT_JIS_JS),
+            ("", "shift_jis", bom_js),
+            // Modules don't care about any of that
+            ("type=\"module\"", "", utf_8_js),
+        ] {
+            let (src, markup) = walk_script(attrs, charset, data);
+            assert_eq!(src, None);
+            assert!(
+                markup.contains(">a='メイリオ'</script>"),
+                "{attrs} {charset}: {markup}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_script_encoding() {
+        let (src, _) = walk_script("defer", "", SHIFT_JIS_JS);
+        let (_, charset, data) = monolith::url::parse_data_url(&Url::parse(&src.unwrap()).unwrap());
+        assert_eq!(charset.to_ascii_lowercase(), "shift_jis");
+        assert_eq!(data, SHIFT_JIS_JS);
+    }
+
     #[test]
     fn frame_encoding() {
         let url = Url::parse("https://example.com/").unwrap();
