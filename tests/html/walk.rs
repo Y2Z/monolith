@@ -1605,6 +1605,74 @@ mod passing {
     }
 
     #[test]
+    fn applies_media_set_by_onload_when_removing_scripts() {
+        let url: Url = Url::parse("https://example.com/page.html").unwrap();
+        for (csp, onload, remove_js, expected) in [
+            (
+                "",
+                "this.onload=null;this.media='all'",
+                true,
+                "media=\"all\">",
+            ),
+            ("", "if(media!='all')media='all'", true, "media=\"all\">"),
+            (
+                "",
+                "this.media = 'screen and (min-width: 1px)'",
+                true,
+                "media=\"screen and (min-width: 1px)\">",
+            ),
+            // Does something else
+            (
+                "",
+                "if(this.media=='print')loaded()",
+                true,
+                "media=\"print\">",
+            ),
+            // Browsers don't run the handler
+            (
+                "script-src 'self'",
+                "this.media='all'",
+                true,
+                "media=\"print\">",
+            ),
+            // The handler is still there to do it
+            (
+                "",
+                "this.media='all'",
+                false,
+                "media=\"print\" onload=\"this.media='all'\">",
+            ),
+        ] {
+            let html = format!(
+                "<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\
+                 <link rel=\"stylesheet\" href=\"a.css\" media=\"print\" onload=\"{onload}\">"
+            );
+            let mut session: Session = Session::new(
+                None,
+                None,
+                MonolithOptions {
+                    remove_js,
+                    silent: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            session.add_asset(
+                &Url::parse("https://example.com/a.css").unwrap(),
+                &b"p{}".to_vec(),
+                "text/css".to_string(),
+                "".to_string(),
+            );
+
+            let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+            html::walk(&mut session, &url, &dom.document);
+
+            let output = serialized(&dom);
+            assert!(output.contains(&format!("p{{}}\" {expected}")), "{output}");
+        }
+    }
+
+    #[test]
     fn frames_keep_doctype_identifiers() {
         let url: Url = Url::parse("https://example.com/page.html").unwrap();
         let doctype = "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">";
