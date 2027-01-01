@@ -1524,6 +1524,41 @@ mod passing {
     }
 
     #[test]
+    fn embeds_images_of_svg_filters() {
+        let url: Url = Url::parse("https://example.com/page.html").unwrap();
+        let html = "<svg><filter id=\"f\"><feImage href=\"dot.png\"/>\
+            <feImage xlink:href=\"dot.png\"/><feImage href=\"#dot\"/></filter></svg>";
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.add_asset(
+            &Url::parse("https://example.com/dot.png").unwrap(),
+            &b"dot".to_vec(),
+            "image/png".to_string(),
+            "".to_string(),
+        );
+
+        let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+        html::walk(&mut session, &url, &dom.document);
+
+        let output = serialized(&dom);
+        assert!(
+            output.contains(
+                "<feImage href=\"data:image/png,dot\"></feImage>\
+                 <feImage xlink:href=\"data:image/png,dot\"></feImage>\
+                 <feImage href=\"#dot\"></feImage>"
+            ),
+            "{output}"
+        );
+    }
+
+    #[test]
     fn attribute_selectors_match_what_attributes_had() {
         let url: Url = Url::parse("https://example.com/page.html").unwrap();
         // Stylesheets can come after what they apply to

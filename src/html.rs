@@ -3370,11 +3370,14 @@ fn walk_node(
                         node.children.borrow_mut().clear();
                     }
                 }
-                "image" => {
+                "image" | "feImage" => {
                     let attr_names: [&str; 2] = ["href", "xlink:href"];
 
                     for attr_name in attr_names.into_iter() {
-                        if let Some(image_attr_href_value) = get_node_attr(node, attr_name) {
+                        // Filters can use elements of the same document as images too
+                        if let Some(image_attr_href_value) = get_node_attr(node, attr_name)
+                            && !image_attr_href_value.starts_with('#')
+                        {
                             if session.options.remove_images {
                                 set_node_attr(node, attr_name, None);
                             } else {
