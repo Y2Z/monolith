@@ -10,6 +10,18 @@ mod passing {
     use monolith::html;
 
     #[test]
+    fn first_recognized_charset_wins() {
+        let html = br#"<meta charset="replacement">
+            <meta http-equiv="content-type" content="text/html;charset=Shift_JIS">
+            <meta charset="utf-8">"#;
+        let dom = html::html_to_dom(html, String::new());
+        assert_eq!(
+            html::get_charset(&dom.document).as_deref(),
+            Some("Shift_JIS")
+        );
+    }
+
+    #[test]
     fn meta_content_type() {
         let html = "<!doctype html>
 <html>

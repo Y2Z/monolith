@@ -1367,10 +1367,12 @@ pub fn get_base_url(handle: &Handle) -> Option<String> {
         .find_map(|base_node| get_node_attr(base_node, "href"))
 }
 
+/// Returns the first usable META encoding, skipping empty or unrecognized labels.
 pub fn get_charset(node: &Handle) -> Option<String> {
     find_nodes(node, vec!["html", "head", "meta"])
         .iter()
-        .find_map(get_meta_charset)
+        .filter_map(get_meta_charset)
+        .find(|label| declared_encoding(label).is_some())
 }
 
 /// Returns the charset a META node declares, either via <meta charset="..." />
