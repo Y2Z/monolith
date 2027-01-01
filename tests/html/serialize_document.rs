@@ -180,6 +180,25 @@ mod passing {
             );
         }
     }
+
+    #[test]
+    fn add_favicon_and_set_base_url_keep_doctype_identifiers() {
+        let doctype = "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">";
+        let html = format!("{doctype}<html><head></head><body></body></html>");
+        let dom = html::html_to_dom(html.as_bytes(), "".to_string());
+        let quirks_mode = dom.quirks_mode.get();
+
+        let dom = html::add_favicon(&dom.document, "data:image/x-icon,".to_string());
+        let dom = html::set_base_url(&dom.document, "https://example.com/".to_string());
+        let result = html::serialize_document(dom, "".to_string(), &MonolithOptions::default());
+        let output = String::from_utf8_lossy(&result);
+
+        assert!(output.starts_with(doctype), "{output}");
+        assert_eq!(
+            html::html_to_dom(&result, "".to_string()).quirks_mode.get(),
+            quirks_mode
+        );
+    }
 }
 
 #[cfg(test)]

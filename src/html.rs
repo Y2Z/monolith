@@ -73,6 +73,7 @@ pub struct SrcSetItem<'a> {
 }
 
 pub fn add_favicon(document: &Handle, favicon_data_url: String) -> RcDom {
+    complete_doctype(document);
     let mut buf: Vec<u8> = Vec::new();
     serialize(
         &mut buf,
@@ -1862,6 +1863,7 @@ pub fn parse_srcset(srcset: &str) -> Vec<SrcSetItem<'_>> {
 }
 
 pub fn set_base_url(document: &Handle, base_href_value: String) -> RcDom {
+    complete_doctype(document);
     let mut buf: Vec<u8> = Vec::new();
     serialize(
         &mut buf,
@@ -2692,6 +2694,7 @@ fn embed_srcdoc(session: &mut Session, document_url: &Url, srcdoc: &str) -> Stri
     session.environment_encoding = environment_encoding;
     leave_document(session, &frame_dom, inherited, outer);
 
+    complete_doctype(&frame_dom.document);
     let mut frame_data: Vec<u8> = Vec::new();
     let serializable: SerializableHandle = frame_dom.document.into();
     serialize(&mut frame_data, &serializable, SerializeOpts::default()).unwrap();
@@ -2917,6 +2920,7 @@ pub fn retrieve_and_embed_asset(
                         }
                         leave_document(session, &frame_dom, inherited, outer);
 
+                        complete_doctype(&frame_dom.document);
                         let mut frame_data: Vec<u8> = Vec::new();
                         let serializable: SerializableHandle = frame_dom.document.into();
                         serialize(&mut frame_data, &serializable, SerializeOpts::default())
@@ -3376,7 +3380,7 @@ fn walk_node(
                     for attr_name in attr_names.into_iter() {
                         // Filters can use elements of the same document as images too
                         if let Some(image_attr_href_value) = get_node_attr(node, attr_name)
-                            && !image_attr_href_value.starts_with('#')
+                            && !image_attr_href_value.trim().starts_with('#')
                         {
                             if session.options.remove_images {
                                 set_node_attr(node, attr_name, None);

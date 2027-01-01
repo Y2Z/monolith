@@ -292,9 +292,25 @@ pub fn simplify_document(dom: &RcDom, add_styles: bool) -> bool {
     if add_styles {
         measure_code(body);
     }
+    normalize_doctype(&dom.document);
     simplify_head(dom, head, add_styles);
 
     has_text
+}
+
+/// Simplified documents use modern reader CSS, so normalize any legacy quirks-mode DOCTYPE
+fn normalize_doctype(document: &Handle) {
+    for child in document.children.borrow_mut().iter_mut() {
+        if matches!(child.data, NodeData::Doctype { .. }) {
+            let doctype = Node::new(NodeData::Doctype {
+                name: "html".into(),
+                public_id: Default::default(),
+                system_id: Default::default(),
+            });
+            doctype.parent.set(Some(Rc::downgrade(document)));
+            *child = doctype;
+        }
+    }
 }
 
 fn set_children(parent: &Handle, children: Vec<Handle>) {

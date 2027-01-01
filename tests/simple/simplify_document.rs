@@ -776,4 +776,17 @@ mod passing {
         assert!(!result.contains("Menu"));
         assert!(!result.contains("See also"));
     }
+
+    #[test]
+    fn normalizes_quirks_doctype_to_standards_mode() {
+        let html = format!(
+            "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">\
+             <html><head><title>Old</title></head><body><article><p>{0}</p><p>{0}</p></article></body></html>",
+            PARAGRAPH
+        );
+
+        let result = simplify(&html, true);
+
+        assert!(result.starts_with("<!DOCTYPE html><html>"), "{result}");
+    }
 }
