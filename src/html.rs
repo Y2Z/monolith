@@ -2974,6 +2974,16 @@ pub fn retrieve_and_embed_asset(
                         let mut script_media_type =
                             get_node_attr(node, "type").unwrap_or(String::from("text/javascript"));
 
+                        // Scripts that don't come with a charset are in the one their element names,
+                        // or in that of the document; modules are always UTF-8
+                        let script_encoding = match script_media_type == "module" {
+                            true => UTF_8,
+                            false => declared_encoding(&charset)
+                                .or_else(|| declared_encoding(&get_node_attr(node, "charset")?))
+                                .or(session.environment_encoding)
+                                .unwrap_or(UTF_8),
+                        };
+
                         // JavaScript modules are a special case that uses `module` instead of a
                         // MIME type.
                         if script_media_type == "module" {
@@ -3018,12 +3028,8 @@ pub fn retrieve_and_embed_asset(
                                 if let NodeData::Text { ref contents } = text_node.data {
                                     let mut tendril = contents.borrow_mut();
                                     tendril.clear();
-                                    let code = match Encoding::for_label(charset.as_bytes()) {
-                                        Some(encoding) => {
-                                            encoding.decode_with_bom_removal(data).0.into_owned()
-                                        }
-                                        None => String::from_utf8_lossy(data).into_owned(),
-                                    };
+                                    // A byte order mark beats any declaration
+                                    let (code, _, _) = script_encoding.decode(data);
                                     tendril.push_slice(&escape_script_end_tag(&code));
                                 }
 
@@ -3032,9 +3038,13 @@ pub fn retrieve_and_embed_asset(
                             }
                         } else {
                             // Create and embed data URL
+                            let charset = match script_encoding == UTF_8 {
+                                true => charset.as_str(),
+                                false => script_encoding.name(),
+                            };
                             let data_url = create_data_url(
                                 &script_media_type,
-                                &charset,
+                                charset,
                                 data,
                                 &final_url,
                                 resolved_url.fragment(),
