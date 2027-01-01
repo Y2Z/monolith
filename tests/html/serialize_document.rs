@@ -154,6 +154,32 @@ mod passing {
                 </html>"
         );
     }
+
+    #[test]
+    fn keeps_identifiers_of_doctype() {
+        for doctype in [
+            "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">",
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">",
+            "<!DOCTYPE html SYSTEM \"about:legacy-compat\">",
+            "<!DOCTYPE html>",
+        ] {
+            let html = format!("{doctype}<html><head></head><body></body></html>");
+            let dom = html::html_to_dom(html.as_bytes(), "".to_string());
+            let quirks_mode = dom.quirks_mode.get();
+            let options = MonolithOptions::default();
+
+            let result = html::serialize_document(dom, "".to_string(), &options);
+
+            assert_eq!(
+                String::from_utf8_lossy(&result),
+                html.replace("DOCTYPE HTML", "DOCTYPE html")
+            );
+            assert_eq!(
+                html::html_to_dom(&result, "".to_string()).quirks_mode.get(),
+                quirks_mode
+            );
+        }
+    }
 }
 
 #[cfg(test)]
