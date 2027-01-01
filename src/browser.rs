@@ -1838,28 +1838,54 @@ impl<'a> Connection<'a> {
             return self.open_devtools_page(url, deadline);
         }
 
-        let context = self.find_or_open_window(deadline)?;
-
         let (width, height) = self.viewport;
-        self.command(
-            "browsingContext.setViewport",
-            json!({"context": context, "viewport": {"height": height, "width": width}}),
-            deadline,
-        )?;
+        let mut retry_until: Option<Instant> = None;
+        let mut should_retry = |reason: &str| {
+            if !is_discarded_context(reason) {
+                return false;
+            }
+            let limit = *retry_until
+                .get_or_insert_with(|| (Instant::now() + WINDOW_WAIT_TIMEOUT).min(deadline));
+            Instant::now() < limit
+        };
 
-        match self.command(
-            "browsingContext.navigate",
-            json!({"context": context, "url": url, "wait": "complete"}),
-            deadline,
-        ) {
-            Ok(_) => Ok(context),
-            // Something on the page never finished, what did finish can still be saved
-            Err(CommandError::TimedOut(_)) => Ok(context),
-            Err(CommandError::Disconnected) => Err(CommandError::Disconnected.into()),
-            Err(CommandError::Failed(reason)) => Err(format!(
-                "could not open page: {}",
-                reason.trim_start_matches("Error: ")
-            )),
+        loop {
+            let context = self.find_or_open_window(deadline)?;
+
+            if let Err(error) = self.command(
+                "browsingContext.setViewport",
+                json!({"context": context, "viewport": {"height": height, "width": width}}),
+                deadline,
+            ) {
+                if let CommandError::Failed(reason) = &error
+                    && should_retry(reason)
+                {
+                    thread::sleep(NETWORK_POLL_INTERVAL);
+                    continue;
+                }
+                return Err(error.into());
+            }
+
+            match self.command(
+                "browsingContext.navigate",
+                json!({"context": context, "url": url, "wait": "complete"}),
+                deadline,
+            ) {
+                Ok(_) => return Ok(context),
+                // Something on the page never finished, what did finish can still be saved
+                Err(CommandError::TimedOut(_)) => return Ok(context),
+                Err(CommandError::Disconnected) => return Err(CommandError::Disconnected.into()),
+                Err(CommandError::Failed(reason)) => {
+                    if should_retry(&reason) {
+                        thread::sleep(NETWORK_POLL_INTERVAL);
+                        continue;
+                    }
+                    return Err(format!(
+                        "could not open page: {}",
+                        reason.trim_start_matches("Error: ")
+                    ));
+                }
+            }
         }
     }
 
@@ -2800,6 +2826,18 @@ pub fn decode_bytes(bytes: &Value) -> Option<Vec<u8>> {
         "string" => Some(value.as_bytes().to_vec()),
         _ => None,
     }
+}
+
+/// Browsers can swap out their initial browsing context while still starting up, leaving commands
+/// aimed at it failing before a page has even been opened.
+#[doc(hidden)]
+pub fn is_discarded_context(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("discardedbrowsingcontexterror")
+        || reason.contains("browsingcontext does no longer exist")
+        || reason.contains("no such frame")
+        || reason.contains("no browsing context")
+        || (reason.contains("browsing context") && reason.contains("not found"))
 }
 
 enum CommandError {

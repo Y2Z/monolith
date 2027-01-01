@@ -5,6 +5,7 @@ mod decode_bytes;
 mod destination_of;
 mod devtools_arguments;
 mod find_browser_in;
+mod is_discarded_context;
 mod is_request_allowed;
 mod is_snap;
 mod is_unsupported_browser;
