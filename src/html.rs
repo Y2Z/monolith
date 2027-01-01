@@ -1789,8 +1789,12 @@ pub(crate) fn is_preloaded_stylesheet(node: &Handle) -> bool {
 /// <link rel="stylesheet" href="a.css" media="print" onload="this.onload=null;this.media='all'">
 fn media_set_by_onload(node: &Handle) -> Option<String> {
     let code = get_node_attr(node, "onload")?;
-    code.split("media").skip(1).find_map(|rest| {
-        let value = rest.trim_start().strip_prefix('=')?.trim_start();
+    code.match_indices("media").find_map(|(index, name)| {
+        if code[..index].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$')) {
+            return None;
+        }
+        let value = code[index + name.len()..].trim_start();
+        let value = value.strip_prefix('=')?.trim_start();
         let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
         let (media, _) = value[1..].split_once(quote)?;
         Some(media.to_string())
@@ -3267,6 +3271,7 @@ fn walk_node(
                     } else if link_node_types.contains(&LinkType::Stylesheet) {
                         // The handler gets removed along with other scripts, do what it would've done
                         if session.options.remove_js
+                            && !session.options.remove_styles
                             && let Some(media) = media_set_by_onload(node)
                             && session.content_security.allows_inline(
                                 Inline::ScriptAttribute,

@@ -1628,6 +1628,13 @@ mod passing {
                 true,
                 "media=\"print\">",
             ),
+            (
+                "",
+                "multimedia='x';this.media='all'",
+                true,
+                "media=\"all\">",
+            ),
+            ("", "multimedia='x'", true, "media=\"print\">"),
             // Browsers don't run the handler
             (
                 "script-src 'self'",
