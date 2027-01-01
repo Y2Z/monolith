@@ -13,6 +13,24 @@ mod passing {
     use monolith::session::Session;
 
     #[test]
+    fn invalid_meta_charset_does_not_hide_a_later_encoding() {
+        for first in [
+            r#"<meta charset="">"#,
+            r#"<meta charset="unknown">"#,
+            r#"<meta http-equiv="Content-Type" content="text/html; charset=bogus">"#,
+        ] {
+            let mut html = first.as_bytes().to_vec();
+            html.extend_from_slice(b"<meta charset=windows-1252><p>caf\xe9</p>");
+            let session = Session::new(None, None, MonolithOptions::default()).unwrap();
+            let doc = create_monolithic_document_from_data(session, html, None, None).unwrap();
+
+            assert_eq!(doc.encoding.as_deref(), Some("windows-1252"), "{first}");
+            let (result, _, _) = encoding_rs::WINDOWS_1252.decode(&doc.data);
+            assert!(result.contains("<p>café</p>"), "{first}: {result}");
+        }
+    }
+
+    #[test]
     fn unlabeled_stylesheet_uses_document_encoding() {
         // "p{font-family:'メイリオ'}" in Shift_JIS, without any charset declared
         let css = b"p{font-family:'\x83\x81\x83\x43\x83\x8a\x83\x49'}";
