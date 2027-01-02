@@ -203,7 +203,7 @@ mod passing {
         }));
         session.add_asset(
             &Url::parse("https://example.com/bad.js").unwrap(),
-            &b"console.log(1);".to_vec(),
+            b"console.log(1);",
             "text/javascript".to_string(),
             "utf-8".to_string(),
         );

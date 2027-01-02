@@ -148,13 +148,13 @@ mod passing {
         let mut session = Session::new(None, None, options).unwrap();
         session.add_asset(
             &Url::parse("https://example.com/small.jpg").unwrap(),
-            &b"SMALL".to_vec(),
+            b"SMALL",
             "image/jpeg".to_string(),
             String::new(),
         );
         session.add_asset(
             &Url::parse("https://example.com/large.jpg").unwrap(),
-            &b"LARGE".to_vec(),
+            b"LARGE",
             "image/jpeg".to_string(),
             String::new(),
         );
@@ -215,7 +215,7 @@ mod passing {
             for (path, body) in [("small.png", b"SMALL"), ("large.png", b"LARGE")] {
                 session.add_asset(
                     &base.join(path).unwrap(),
-                    &body.to_vec(),
+                    body,
                     "image/png".to_string(),
                     String::new(),
                 );
@@ -253,7 +253,7 @@ mod passing {
         ] {
             session.add_asset(
                 &base.join(path).unwrap(),
-                &body.to_vec(),
+                body,
                 media_type.to_string(),
                 String::new(),
             );
@@ -317,13 +317,13 @@ mod passing {
         let mut session = Session::new(None, None, options).unwrap();
         session.add_asset(
             &base.join("small.avif").unwrap(),
-            &b"SMALLAVIF".to_vec(),
+            b"SMALLAVIF",
             "image/avif".to_string(),
             String::new(),
         );
         session.add_asset(
             &base.join("large.jpg").unwrap(),
-            &b"LARGEJPG".to_vec(),
+            b"LARGEJPG",
             "image/jpeg".to_string(),
             String::new(),
         );
@@ -362,7 +362,7 @@ mod passing {
         let mut session = Session::new(None, None, options).unwrap();
         session.add_asset(
             &base.join("fallback.webp").unwrap(),
-            &b"FALLBACKWEBP".to_vec(),
+            b"FALLBACKWEBP",
             "image/webp".to_string(),
             String::new(),
         );
@@ -408,7 +408,7 @@ mod passing {
         ] {
             session.add_asset(
                 &base.join(path).unwrap(),
-                &body.to_vec(),
+                body,
                 media_type.to_string(),
                 String::new(),
             );
@@ -458,7 +458,7 @@ mod passing {
         let mut session = Session::new(None, None, options).unwrap();
         session.add_asset(
             &base.join("clip.webm").unwrap(),
-            &b"WEBMFALLBACK".to_vec(),
+            b"WEBMFALLBACK",
             "video/webm".to_string(),
             String::new(),
         );

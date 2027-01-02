@@ -27,12 +27,7 @@ mod passing {
         let mut session = session();
         let url = Url::parse("https://example.com/image.png#fragment").unwrap();
         let parent_url = Url::parse("https://example.com/").unwrap();
-        session.add_asset(
-            &url,
-            &vec![1, 2, 3],
-            "image/png".to_string(),
-            "".to_string(),
-        );
+        session.add_asset(&url, &[1, 2, 3], "image/png".to_string(), "".to_string());
 
         let (data, _, media_type, _) = session.retrieve_asset(&parent_url, &url).unwrap();
 
@@ -45,7 +40,7 @@ mod passing {
         let mut session = session();
         session.add_asset(
             &Url::parse("https://example.com/a.js").unwrap(),
-            &b"run();".to_vec(),
+            b"run();",
             "text/javascript".to_string(),
             "utf-8".to_string(),
         );
@@ -164,7 +159,7 @@ mod passing {
         session.options.remove_images = false;
         session.add_asset(
             &Url::parse("https://example.com/a.png").unwrap(),
-            &vec![0x89, 0x50, 0x4E, 0x47],
+            &[0x89, 0x50, 0x4E, 0x47],
             "image/png".to_string(),
             "".to_string(),
         );
@@ -217,7 +212,7 @@ mod passing {
         let mut session = session();
         session.add_asset(
             &Url::parse("https://example.com/a.css").unwrap(),
-            &b"p { color: red; }".to_vec(),
+            b"p { color: red; }",
             "text/css".to_string(),
             "utf-8".to_string(),
         );

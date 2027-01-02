@@ -182,7 +182,7 @@ mod passing {
         ] {
             session.add_asset(
                 &Url::parse(&format!("https://example.com/{name}")).unwrap(),
-                &data.as_bytes().to_vec(),
+                data.as_bytes(),
                 media_type.to_string(),
                 "".to_string(),
             );
@@ -797,7 +797,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &url,
-            &html.as_bytes().to_vec(),
+            html.as_bytes(),
             "text/html".to_string(),
             "".to_string(),
         );
@@ -827,13 +827,13 @@ mod passing {
         .unwrap();
         session.add_asset(
             &url_b,
-            &html_b.as_bytes().to_vec(),
+            html_b.as_bytes(),
             "text/html".to_string(),
             "".to_string(),
         );
         session.add_asset(
             &url_a,
-            &html_a.as_bytes().to_vec(),
+            html_a.as_bytes(),
             "text/html".to_string(),
             "".to_string(),
         );
@@ -872,7 +872,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &child_url,
-            &child.as_bytes().to_vec(),
+            child.as_bytes(),
             "text/html".to_string(),
             "".to_string(),
         );
@@ -910,7 +910,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &url,
-            &svg.as_bytes().to_vec(),
+            svg.as_bytes(),
             "image/svg+xml".to_string(),
             "".to_string(),
         );
@@ -949,13 +949,13 @@ mod passing {
         .unwrap();
         session.add_asset(
             &url_b,
-            &svg_b.as_bytes().to_vec(),
+            svg_b.as_bytes(),
             "image/svg+xml".to_string(),
             "".to_string(),
         );
         session.add_asset(
             &url_a,
-            &svg_a.as_bytes().to_vec(),
+            svg_a.as_bytes(),
             "image/svg+xml".to_string(),
             "".to_string(),
         );
@@ -991,7 +991,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &icon_url,
-            &icon.as_bytes().to_vec(),
+            icon.as_bytes(),
             "image/svg+xml".to_string(),
             "".to_string(),
         );
@@ -1032,7 +1032,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &icon_url,
-            &icon.as_bytes().to_vec(),
+            icon.as_bytes(),
             "image/svg+xml".to_string(),
             "".to_string(),
         );
@@ -1188,7 +1188,7 @@ mod passing {
             .unwrap();
             session.add_asset(
                 &sprite_url,
-                &sprite.as_bytes().to_vec(),
+                sprite.as_bytes(),
                 "image/svg+xml".to_string(),
                 "".to_string(),
             );
@@ -1275,13 +1275,13 @@ mod passing {
             .unwrap();
             session.add_asset(
                 &sprite_url,
-                &sprite.as_bytes().to_vec(),
+                sprite.as_bytes(),
                 "image/svg+xml".to_string(),
                 "".to_string(),
             );
             session.add_asset(
                 &Url::parse("https://example.com/img/dot.png").unwrap(),
-                &b"dot".to_vec(),
+                b"dot",
                 "image/png".to_string(),
                 "".to_string(),
             );
@@ -1318,7 +1318,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &sprite_url,
-            &sprite.as_bytes().to_vec(),
+            sprite.as_bytes(),
             "image/svg+xml".to_string(),
             "".to_string(),
         );
@@ -1471,7 +1471,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &Url::parse("https://example.com/doc.pdf").unwrap(),
-            &b"%PDF".to_vec(),
+            b"%PDF",
             "application/pdf".to_string(),
             "".to_string(),
         );
@@ -1506,7 +1506,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &Url::parse("https://example.com/subtitles.vtt").unwrap(),
-            &b"WEBVTT".to_vec(),
+            b"WEBVTT",
             "text/vtt".to_string(),
             "".to_string(),
         );
@@ -1539,7 +1539,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &Url::parse("https://example.com/dot.png").unwrap(),
-            &b"dot".to_vec(),
+            b"dot",
             "image/png".to_string(),
             "".to_string(),
         );
@@ -1593,7 +1593,7 @@ mod passing {
             .unwrap();
             session.add_asset(
                 &Url::parse("https://example.com/a.js").unwrap(),
-                &b"if (1 < 2) a()".to_vec(),
+                b"if (1 < 2) a()",
                 "text/javascript".to_string(),
                 "".to_string(),
             );
@@ -1621,7 +1621,7 @@ mod passing {
         for name in ["old", "new"] {
             session.add_asset(
                 &url.join(&format!("{name}.png")).unwrap(),
-                &name.as_bytes().to_vec(),
+                name.as_bytes(),
                 "image/png".to_string(),
                 "".to_string(),
             );
@@ -1701,7 +1701,7 @@ mod passing {
             .unwrap();
             session.add_asset(
                 &Url::parse("https://example.com/a.css").unwrap(),
-                &b"p{}".to_vec(),
+                b"p{}",
                 "text/css".to_string(),
                 "".to_string(),
             );
@@ -1776,7 +1776,7 @@ mod passing {
             .unwrap();
             session.add_asset(
                 &Url::parse("https://example.com/a.css").unwrap(),
-                &b"p{}".to_vec(),
+                b"p{}",
                 "text/css".to_string(),
                 "".to_string(),
             );
@@ -1810,7 +1810,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &Url::parse("https://example.com/old.html").unwrap(),
-            &frame_html.as_bytes().to_vec(),
+            frame_html.as_bytes(),
             "text/html".to_string(),
             "".to_string(),
         );
@@ -1853,7 +1853,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &Url::parse("https://example.com/img/logo.svg").unwrap(),
-            &b"<svg/>".to_vec(),
+            b"<svg/>",
             "image/svg+xml".to_string(),
             "".to_string(),
         );
@@ -1944,8 +1944,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &Url::parse("https://example.com/pic.svg").unwrap(),
-            &b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect style=\"fill: blue\"/></svg>"
-                .to_vec(),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect style=\"fill: blue\"/></svg>",
             "image/svg+xml".to_string(),
             "".to_string(),
         );
@@ -1981,16 +1980,15 @@ mod passing {
         .unwrap();
         session.add_asset(
             &Url::parse("https://example.com/sprite.svg").unwrap(),
-            &b"<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><symbol id=\"i\">\
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><symbol id=\"i\">\
                 <style>image[href$=\"logo.svg\"] {}</style><image href=\"logo.svg\"/>\
-            </symbol></defs></svg>"
-                .to_vec(),
+            </symbol></defs></svg>",
             "image/svg+xml".to_string(),
             "".to_string(),
         );
         session.add_asset(
             &Url::parse("https://example.com/logo.svg").unwrap(),
-            &b"<svg/>".to_vec(),
+            b"<svg/>",
             "image/svg+xml".to_string(),
             "".to_string(),
         );
@@ -2077,7 +2075,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &Url::parse("https://example.com/logo.svg").unwrap(),
-            &b"<svg/>".to_vec(),
+            b"<svg/>",
             "image/svg+xml".to_string(),
             "".to_string(),
         );
@@ -2155,7 +2153,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &Url::parse("https://example.com/frame.html").unwrap(),
-            &b"<style>a[href^=\"/d\"] {}</style><a href=\"/d\"></a><a href=\"/a\"></a>".to_vec(),
+            b"<style>a[href^=\"/d\"] {}</style><a href=\"/d\"></a><a href=\"/a\"></a>",
             "text/html".to_string(),
             "utf-8".to_string(),
         );
@@ -2210,7 +2208,7 @@ mod passing {
             .unwrap();
             session.add_asset(
                 &url.join("bg.gif").unwrap(),
-                &b"GIF89a".to_vec(),
+                b"GIF89a",
                 "image/gif".to_string(),
                 "".to_string(),
             );

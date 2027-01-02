@@ -1,15 +1,14 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
-#[cfg(feature = "disk-cache")]
 use std::fs::File;
-#[cfg(feature = "disk-cache")]
-use std::io::Write;
 #[cfg(feature = "disk-cache")]
 use std::path::Path;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use chrono::{DateTime, Utc};
+#[cfg(feature = "disk-cache")]
+use redb::backends::FileBackend;
 #[cfg(feature = "disk-cache")]
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
@@ -71,16 +70,10 @@ struct CacheData {
     /// Open on-disk database, or `None` when caching purely in memory
     #[cfg(feature = "disk-cache")]
     db: Option<Database>,
-    #[cfg(feature = "disk-cache")]
-    db_file_path: Option<String>,
     /// Content-Security-Policy headers documents have been received with (see csp.rs)
     policies: HashMap<String, String>,
 }
 
-#[cfg(feature = "disk-cache")]
-const FILE_WRITE_BUF_LEN: usize = 1024 * 64;
-#[cfg(feature = "disk-cache")]
-static ZERO_BUF: [u8; FILE_WRITE_BUF_LEN] = [0; FILE_WRITE_BUF_LEN];
 #[cfg(feature = "disk-cache")]
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("_");
 
@@ -115,13 +108,34 @@ impl CacheData {
             min_file_size,
             metadata: HashMap::new(),
             db,
-            db_file_path,
             policies: HashMap::new(),
         }
     }
 
     #[cfg(not(feature = "disk-cache"))]
     fn new(_min_file_size: usize, _db_file_path: Option<String>) -> CacheData {
+        CacheData {
+            metadata: HashMap::new(),
+            policies: HashMap::new(),
+        }
+    }
+
+    #[cfg(feature = "disk-cache")]
+    fn from_file(min_file_size: usize, file: File) -> CacheData {
+        let db = Database::builder()
+            .create_with_backend(FileBackend::new(file))
+            .ok();
+
+        CacheData {
+            min_file_size,
+            metadata: HashMap::new(),
+            db,
+            policies: HashMap::new(),
+        }
+    }
+
+    #[cfg(not(feature = "disk-cache"))]
+    fn from_file(_min_file_size: usize, _file: File) -> CacheData {
         CacheData {
             metadata: HashMap::new(),
             policies: HashMap::new(),
@@ -192,45 +206,6 @@ impl CacheData {
     fn contains_key(&self, key: &str) -> bool {
         self.metadata.contains_key(key)
     }
-
-    #[cfg(feature = "disk-cache")]
-    fn destroy_database_file(&mut self) {
-        // Close database instance first so no handle remains open when overwriting/unlinking
-        let had_db = self.db.take().is_some();
-        self.metadata.clear();
-        self.policies.clear();
-
-        if !had_db {
-            return;
-        }
-
-        // Overwrite the database file with zeroes so cached assets don't linger on disk
-        let Some(db_file_path) = self.db_file_path.as_deref() else {
-            return;
-        };
-        let Ok(mut file) = File::options().write(true).open(db_file_path) else {
-            return;
-        };
-        let Ok(metadata) = file.metadata() else {
-            return;
-        };
-
-        let mut remaining: u64 = metadata.len();
-        while remaining > 0 {
-            let chunk = remaining.min(ZERO_BUF.len() as u64) as usize;
-            if file.write_all(&ZERO_BUF[..chunk]).is_err() {
-                break;
-            }
-            remaining -= chunk as u64;
-        }
-        let _ = file.flush();
-    }
-
-    #[cfg(not(feature = "disk-cache"))]
-    fn destroy_database_file(&mut self) {
-        self.metadata.clear();
-        self.policies.clear();
-    }
 }
 
 /// Assets kept in memory or in a database on disk (for the large ones).
@@ -244,6 +219,15 @@ impl Cache {
     pub fn new(min_file_size: usize, db_file_path: Option<String>) -> Cache {
         Cache {
             data: Arc::new(RwLock::new(CacheData::new(min_file_size, db_file_path))),
+        }
+    }
+
+    /// Stores large assets in an already-open file (such as an anonymous temporary file that the
+    /// OS removes automatically when closed). Falls back to memory if the database cannot be
+    /// initialized or `disk-cache` is disabled.
+    pub fn from_file(min_file_size: usize, file: File) -> Cache {
+        Cache {
+            data: Arc::new(RwLock::new(CacheData::from_file(min_file_size, file))),
         }
     }
 
@@ -305,9 +289,5 @@ impl Cache {
 
     pub fn contains_key(&self, key: &str) -> bool {
         self.read().contains_key(key)
-    }
-
-    pub fn destroy_database_file(&mut self) {
-        self.write().destroy_database_file()
     }
 }
