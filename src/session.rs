@@ -462,7 +462,7 @@ impl Session {
         self.original_data.get(clean_url(url.clone()).as_str())
     }
 
-    pub fn add_asset(&mut self, url: &Url, data: &Vec<u8>, media_type: String, charset: String) {
+    pub fn add_asset(&mut self, url: &Url, data: &[u8], media_type: String, charset: String) {
         self.add_asset_with_final_url(url, None, data, media_type, charset);
     }
 
@@ -472,7 +472,7 @@ impl Session {
         &mut self,
         url: &Url,
         final_url: Option<&Url>,
-        data: &Vec<u8>,
+        data: &[u8],
         media_type: String,
         charset: String,
     ) {

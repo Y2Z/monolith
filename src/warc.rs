@@ -642,13 +642,6 @@ pub fn create_warc_document(session: &Session) -> Vec<u8> {
     for exchange in session.pending_exchanges() {
         stream.add(exchange);
     }
-    if let Some(cache) = session.cache() {
-        for index in 0..cache.exchange_count() {
-            if let Some(exchange) = cache.exchange(index) {
-                stream.add(&exchange);
-            }
-        }
-    }
 
     stream.take()
 }
