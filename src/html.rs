@@ -262,7 +262,7 @@ pub fn hash_named_elements(session: &mut Session, node: &Handle) {
     if let Some(name) = get_node_name(node)
         && matches!(name, "script" | "style")
         && get_node_attr(node, "nonce").as_deref() == Some(session.saved_content.nonce.as_str())
-        && get_node_attr(node, "src").is_none()
+        && get_node_attr(node, script_source_attr(node)).is_none()
     {
         let inline = match name {
             "script" => Inline::Script,
@@ -1726,7 +1726,7 @@ fn register_injected_csp(session: &mut Session, node: &Handle) {
             }
             "script" => {
                 name_by_nonce(session, node, Destination::Script);
-                if get_node_attr(node, "src").is_none() {
+                if get_node_attr(node, script_source_attr(node)).is_none() {
                     let content = node_text_content(node);
                     if !content.trim().is_empty() {
                         session
@@ -2548,6 +2548,14 @@ fn is_executable_script(node: &Handle) -> bool {
         || ["javascript", "ecmascript", "jscript", "livescript"]
             .iter()
             .any(|kind| script_type.contains(kind))
+}
+
+/// Attribute that SCRIPT elements have their source in, those of SVG use href (or xlink:href).
+pub fn script_source_attr(node: &Handle) -> &'static str {
+    match &node.data {
+        NodeData::Element { name, .. } if name.ns == ns!(svg) => "href",
+        _ => "src",
+    }
 }
 
 /// Text of an element, the way policies see it.
@@ -3721,17 +3729,20 @@ fn walk_node(
                     }
                 }
                 "script" => {
+                    let src_attr_name = script_source_attr(node);
+
                     if session.options.remove_js {
                         // TODO: remove this whole node from DOM instead of messing with it
                         // Empty contents
                         node.children.borrow_mut().clear();
-                        // Remove src attribute
-                        set_node_attr(node, "src", None);
+                        // Remove the source
+                        set_node_attr(node, src_attr_name, None);
                         // Wipe integrity attribute
                         set_node_attr(node, "integrity", None);
                     } else {
                         // Read values of integrity and src attributes
-                        let script_src: &str = &get_node_attr(node, "src").unwrap_or_default();
+                        let script_src: &str =
+                            &get_node_attr(node, src_attr_name).unwrap_or_default();
                         let is_executable = is_executable_script(node);
                         let has_ignored_contents = is_executable
                             && !script_src.is_empty()
@@ -3751,7 +3762,7 @@ fn walk_node(
                             && !session.is_allowed(&resolve_url(document_url, script_src), &request)
                         {
                             // What policies don't allow doesn't get to run (see csp.rs)
-                            set_node_attr(node, "src", None);
+                            set_node_attr(node, src_attr_name, None);
                             set_node_attr(node, "integrity", None);
                         } else if !script_src.is_empty() && session.options.replay && is_module {
                             // Everything that imports it has to end up with the same instance
@@ -3772,7 +3783,7 @@ fn walk_node(
                             let import = script_url.as_str().replace('"', "%22");
                             set_node_attr(
                                 node,
-                                "src",
+                                src_attr_name,
                                 is_intact.then(|| {
                                     format!(
                                         "data:text/javascript;charset=utf-8,import%20%22{}%22",
@@ -3787,13 +3798,17 @@ fn walk_node(
                                     session,
                                     document_url,
                                     node,
-                                    "src",
+                                    src_attr_name,
                                     script_src,
                                 );
                             } else {
                                 let script_src_full_url: Url =
                                     resolve_url(document_url, script_src);
-                                set_node_attr(node, "src", Some(script_src_full_url.to_string()));
+                                set_node_attr(
+                                    node,
+                                    src_attr_name,
+                                    Some(script_src_full_url.to_string()),
+                                );
                                 session.log_asset_url_as(
                                     &script_src_full_url,
                                     RequestMode::of_script(
@@ -3835,7 +3850,7 @@ fn walk_node(
                         }
                         // What's inside of scripts that have a source never runs, it can't start
                         // to do that once the source is gone
-                        if has_ignored_contents && get_node_attr(node, "src").is_none() {
+                        if has_ignored_contents && get_node_attr(node, src_attr_name).is_none() {
                             node.children.borrow_mut().clear();
                         }
                         if is_executable {

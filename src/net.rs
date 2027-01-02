@@ -44,7 +44,7 @@ use crate::html::document_policies;
 use crate::html::{
     LinkType, get_base_url, get_charset, get_node_attr, get_node_name, html_to_dom,
     is_preloaded_stylesheet, parse_link_type, preferred_media_urls, preferred_picture_urls,
-    preferred_srcset_url, source_request_mode, strip_elements,
+    preferred_srcset_url, script_source_attr, source_request_mode, strip_elements,
 };
 use crate::mhtml::percent_decode;
 #[cfg(feature = "threads")]
@@ -2057,7 +2057,7 @@ fn collect_html(node: &Handle, parent_name: &str, ctx: &HtmlCollectCtx<'_>, jobs
                 "script" => {
                     if !options.remove_js
                         && !skip_cors
-                        && let Some(src) = get_node_attr(node, "src")
+                        && let Some(src) = get_node_attr(node, script_source_attr(node))
                     {
                         push_job(jobs, base_url, &src, AssetKind::Other);
                     }

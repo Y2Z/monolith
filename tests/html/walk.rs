@@ -1559,6 +1559,54 @@ mod passing {
     }
 
     #[test]
+    fn embeds_and_removes_scripts_of_svg() {
+        let url: Url = Url::parse("https://example.com/page.html").unwrap();
+        let html = "<svg><script href=\"a.js\"></script>\
+            <script xlink:href=\"a.js\"></script>\
+            <script href=\"a.js\" onload=\"b()\"></script>\
+            <script>c()</script></svg>\
+            <script href=\"a.js\">d()</script>";
+        for (remove_js, expected) in [
+            (
+                false,
+                "<svg><script>if (1 &lt; 2) a()</script>\
+                 <script>if (1 &lt; 2) a()</script>\
+                 <script href=\"data:text/javascript,if (1 %3C 2) a()\" onload=\"b()\"></script>\
+                 <script>c()</script></svg>\
+                 <script href=\"a.js\">d()</script>",
+            ),
+            (
+                true,
+                "<svg><script></script><script></script><script></script><script></script></svg>\
+                 <script href=\"a.js\"></script>",
+            ),
+        ] {
+            let mut session: Session = Session::new(
+                None,
+                None,
+                MonolithOptions {
+                    remove_js,
+                    silent: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            session.add_asset(
+                &Url::parse("https://example.com/a.js").unwrap(),
+                &b"if (1 < 2) a()".to_vec(),
+                "text/javascript".to_string(),
+                "".to_string(),
+            );
+
+            let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+            html::walk(&mut session, &url, &dom.document);
+
+            let output = serialized(&dom);
+            assert!(output.contains(expected), "{output}");
+        }
+    }
+
+    #[test]
     fn prefers_href_over_xlink_href() {
         let url: Url = Url::parse("https://example.com/page.html").unwrap();
         let mut session: Session = Session::new(
