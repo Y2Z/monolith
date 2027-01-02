@@ -12,8 +12,11 @@ mod passing {
         MonolithError, MonolithOptions, MonolithOutputFormat,
         create_monolithic_document_from_capture,
     };
+    use monolith::csp::Destination;
+    use monolith::html;
     use monolith::replay::{CapturedAsset, CapturedPage, HttpDetails, Redirect};
     use monolith::session::Session;
+    use monolith::url::Url;
 
     fn session() -> Session {
         let options = MonolithOptions {
@@ -298,5 +301,173 @@ mod passing {
             create_monolithic_document_from_capture(session(), malformed),
             Err(MonolithError::InvalidInput(_))
         ));
+    }
+
+    fn capture_csp(
+        header: Option<&str>,
+        head_html: &str,
+        extra_assets: Vec<CapturedAsset>,
+    ) -> (monolith::csp::Policies, Vec<String>, Vec<u8>) {
+        let mut doc_asset = asset(
+            "https://a.b/",
+            "document",
+            "text/html",
+            &format!("<html><head>{head_html}</head><body></body></html>"),
+        );
+        if let Some(csp) = header {
+            doc_asset.http.response_headers =
+                vec![("Content-Security-Policy".to_string(), csp.to_string())];
+        }
+        let mut assets = vec![doc_asset];
+        assets.extend(extra_assets);
+        let captured = CapturedPage {
+            assets,
+            content_type: "text/html".to_string(),
+            html: "<html><body>Rendered</body></html>".to_string(),
+            adopted_style_marker: None,
+            title: "App".to_string(),
+            url: "https://a.b/".to_string(),
+        };
+        let doc = create_monolithic_document_from_capture(session(), captured).unwrap();
+        let dom = html::html_to_dom(&doc.data, "utf-8".to_string());
+        let saved_origin = Url::parse("file:///saved.html").unwrap();
+        let policies = html::document_policies(&dom.document, &saved_origin, None);
+        (policies, html::csp_meta_contents(&dom.document), doc.data)
+    }
+
+    #[test]
+    fn replayed_modules_are_allowed_by_rewritten_csp() {
+        let blob = Url::parse("blob:null/module").unwrap();
+        let remote = Url::parse("https://a.b/app.js").unwrap();
+        let app = || {
+            asset(
+                "https://a.b/app.js",
+                "script",
+                "text/javascript",
+                "export const x = 1;",
+            )
+        };
+        let plain = r#"<script type="module" src="/app.js"></script>"#;
+        let nonced = r#"<script type="module" src="/app.js" nonce="abc"></script>"#;
+        let meta = r#"<meta http-equiv="Content-Security-Policy" content="script-src 'self'">"#;
+
+        for (header, head_html) in [
+            (Some("script-src 'self'"), plain.to_string()),
+            (Some("default-src 'self'"), plain.to_string()),
+            (Some("script-src 'self' 'unsafe-inline'"), plain.to_string()),
+            (Some("script-src 'nonce-abc'"), nonced.to_string()),
+            (
+                Some("script-src 'nonce-abc' 'strict-dynamic'"),
+                nonced.to_string(),
+            ),
+            (Some("script-src-elem 'self'"), plain.to_string()),
+            (None, format!("{meta}{plain}")),
+        ] {
+            let (policies, metas, data) = capture_csp(header, &head_html, vec![app()]);
+            let dom = html::html_to_dom(&data, "utf-8".to_string());
+            let script = html::find_nodes(&dom.document, vec!["html", "head", "script"])
+                .into_iter()
+                .find(|n| {
+                    html::get_node_attr(n, "type").as_deref() == Some("module")
+                        && html::get_node_attr(n, "src").is_some()
+                })
+                .expect("rewritten module script should be present");
+            let src = Url::parse(&html::get_node_attr(&script, "src").unwrap()).unwrap();
+            let nonce = html::get_node_attr(&script, "nonce");
+
+            assert!(
+                policies.allows(Destination::Script, &src, nonce.as_deref(), None, false),
+                "header={header:?}: {metas:?} blocked module src {src}"
+            );
+            assert!(
+                policies.allows(Destination::Script, &blob, None, None, false),
+                "header={header:?}: {metas:?} blocked blob module"
+            );
+            assert!(
+                !policies.allows(Destination::Script, &remote, nonce.as_deref(), None, false),
+                "header={header:?}: {metas:?} allowed remote script"
+            );
+        }
+
+        // Disallowed or integrity-failing module scripts must not loosen CSP with data: or blob:
+        let data_url = Url::parse("data:text/javascript,alert(1)").unwrap();
+        let bad_sri = r#"<script type="module" src="/app.js" integrity="sha256-AAAA"></script>"#;
+        for (csp, head_html) in [("script-src 'none'", plain), ("script-src 'self'", bad_sri)] {
+            let (policies, metas, _) = capture_csp(Some(csp), head_html, vec![app()]);
+            assert!(
+                !policies.allows(Destination::Script, &data_url, None, None, false),
+                "csp={csp}: {metas:?} should not allow data:"
+            );
+            assert!(
+                !policies.allows(Destination::Script, &blob, None, None, false),
+                "csp={csp}: {metas:?} should not allow blob:"
+            );
+        }
+    }
+
+    #[test]
+    fn replayed_inline_and_dynamic_imports_allow_blob_modules_under_csp() {
+        let blob = Url::parse("blob:null/module").unwrap();
+        let remote = Url::parse("https://a.b/chunk.js").unwrap();
+        let chunk = || {
+            asset(
+                "https://a.b/chunk.js",
+                "script",
+                "text/javascript",
+                "export const y = 2;",
+            )
+        };
+        let main = || {
+            asset(
+                "https://a.b/main.js",
+                "script",
+                "text/javascript",
+                r#"import("./chunk.js");"#,
+            )
+        };
+
+        for (csp, head_html, extra, allow_blob) in [
+            (
+                "script-src 'nonce-abc'",
+                r#"<script type="module" nonce="abc">import "./chunk.js";</script>"#,
+                vec![chunk()],
+                true,
+            ),
+            (
+                "script-src 'nonce-abc'",
+                r#"<script nonce="abc">import("./chunk.js");</script>"#,
+                vec![chunk()],
+                true,
+            ),
+            (
+                "script-src 'self'",
+                r#"<script src="/main.js"></script>"#,
+                vec![main(), chunk()],
+                true,
+            ),
+            (
+                "script-src 'unsafe-inline'",
+                r#"<script type="module">import "./chunk.js";</script>"#,
+                vec![chunk()],
+                false,
+            ),
+            (
+                "script-src 'self' 'unsafe-inline'",
+                r#"<script type="module">import "https://other.example/chunk.js";</script>"#,
+                vec![chunk()],
+                false,
+            ),
+        ] {
+            let (policies, metas, _) = capture_csp(Some(csp), head_html, extra);
+            assert_eq!(
+                policies.allows(Destination::Script, &blob, None, None, false),
+                allow_blob,
+                "csp={csp} head={head_html}: unexpected blob decision for {metas:?}"
+            );
+            assert!(
+                !policies.allows(Destination::Script, &remote, None, None, false),
+                "csp={csp} head={head_html}: {metas:?} allowed remote script"
+            );
+        }
     }
 }

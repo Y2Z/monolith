@@ -2981,6 +2981,13 @@ pub fn retrieve_and_embed_asset(
                     if node_name == "script" {
                         // Source maps don't come along (see source_maps.rs)
                         let data: &[u8] = remove_source_map_reference(&data);
+                        if session.options.replay
+                            && data
+                                .windows(b"__monolithImport(".len())
+                                .any(|window| window == b"__monolithImport(")
+                        {
+                            session.saved_content.blob.insert(Destination::Script);
+                        }
                         let mut script_media_type =
                             get_node_attr(node, "type").unwrap_or(String::from("text/javascript"));
 
@@ -3779,7 +3786,6 @@ fn walk_node(
                         } else if !script_src.is_empty() && session.options.replay && is_module {
                             // Everything that imports it has to end up with the same instance
                             // of it, so it can't become a separate copy of itself in here
-                            session.saved_content.blob.insert(Destination::Script);
                             let script_url = resolve_url(document_url, script_src);
                             let integrity = get_node_attr(node, "integrity").unwrap_or_default();
                             let is_intact = integrity.is_empty()
@@ -3791,6 +3797,9 @@ fn walk_node(
                                     clean_url(without_credentials(&script_url)).as_ref(),
                                     "integrity check failed",
                                 );
+                            } else {
+                                session.saved_content.data.insert(Destination::Script);
+                                session.saved_content.blob.insert(Destination::Script);
                             }
                             let import = script_url.as_str().replace('"', "%22");
                             set_node_attr(
@@ -3852,7 +3861,37 @@ fn walk_node(
                                         remove_source_map_reference_from_text(tendril.as_ref())
                                             .to_string();
                                     let code = match session.options.replay {
-                                        true => rewrite_imports(&code, document_url).code,
+                                        true => {
+                                            let rewritten = rewrite_imports(&code, document_url);
+                                            let allows_module = |url: &Url| {
+                                                session.content_security.allows(
+                                                    Destination::Script,
+                                                    url,
+                                                    nonce.as_deref(),
+                                                    None,
+                                                    false,
+                                                )
+                                            };
+                                            let has_dynamic_import = !code
+                                                .contains("__monolithImport(")
+                                                && rewritten.code.contains("__monolithImport(");
+                                            if is_executable
+                                                && (rewritten
+                                                    .imports
+                                                    .iter()
+                                                    .filter_map(|url| Url::parse(url).ok())
+                                                    .any(|url| allows_module(&url))
+                                                    || (has_dynamic_import
+                                                        && rewritten.imports.is_empty()
+                                                        && allows_module(document_url)))
+                                            {
+                                                session
+                                                    .saved_content
+                                                    .blob
+                                                    .insert(Destination::Script);
+                                            }
+                                            rewritten.code
+                                        }
                                         false => code,
                                     };
                                     tendril.clear();
