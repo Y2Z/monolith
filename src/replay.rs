@@ -1258,7 +1258,6 @@ pub fn create_page_from_responses(
             let is_page =
                 |response: &ArchivedResponse| response.method == "GET" && response.status == 200;
             let asked_for = without_fragment(wanted_url);
-            let final_url = final_url_of(wanted_url);
             // What has first answered that URL, directly or through redirects: it may redirect
             // elsewhere later on, or only answer after a round trip (signing in)
             kept.iter()
@@ -1270,6 +1269,7 @@ pub fn create_page_from_responses(
                 })
                 // Archives may have stored things out of order
                 .or_else(|| {
+                    let final_url = final_url_of(wanted_url);
                     kept.iter().position(|(response, _)| {
                         is_page(response) && without_fragment(&response.url) == final_url
                     })
