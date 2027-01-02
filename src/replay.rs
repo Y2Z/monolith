@@ -1255,12 +1255,24 @@ pub fn create_page_from_responses(
 
     let root = match wanted_url {
         Some(wanted_url) => {
+            let is_page =
+                |response: &ArchivedResponse| response.method == "GET" && response.status == 200;
+            let asked_for = without_fragment(wanted_url);
             let final_url = final_url_of(wanted_url);
+            // What has first answered that URL, directly or through redirects: it may redirect
+            // elsewhere later on, or only answer after a round trip (signing in)
             kept.iter()
-                .position(|(response, _)| {
-                    response.method == "GET"
-                        && response.status == 200
-                        && without_fragment(&response.url) == final_url
+                .position(|(response, chain)| {
+                    is_page(response)
+                        && std::iter::once(&response.url)
+                            .chain(chain.iter().map(|redirect| &redirect.url))
+                            .any(|url| without_fragment(url) == asked_for)
+                })
+                // Archives may have stored things out of order
+                .or_else(|| {
+                    kept.iter().position(|(response, _)| {
+                        is_page(response) && without_fragment(&response.url) == final_url
+                    })
                 })
                 .ok_or(format!("archive has no page at {}", wanted_url))?
         }
