@@ -1405,16 +1405,16 @@ pub fn get_child_node_by_name(parent: &Handle, node_name: &str) -> Option<Handle
     matching_children.cloned()
 }
 
+/// Value of an attribute. SVG elements can have both href and xlink:href, those have the same name
+/// in different namespaces; the one without a namespace wins, same as in browsers.
 pub fn get_node_attr(node: &Handle, attr_name: &str) -> Option<String> {
     match &node.data {
-        NodeData::Element { attrs, .. } => {
-            for attr in attrs.borrow().iter() {
-                if &*attr.name.local == attr_name {
-                    return Some(attr.value.to_string());
-                }
-            }
-            None
-        }
+        NodeData::Element { attrs, .. } => attrs
+            .borrow()
+            .iter()
+            .filter(|attr| &*attr.name.local == attr_name)
+            .min_by_key(|attr| attr.name.ns != ns!())
+            .map(|attr| attr.value.to_string()),
         _ => None,
     }
 }

@@ -1559,6 +1559,68 @@ mod passing {
     }
 
     #[test]
+    fn prefers_href_over_xlink_href() {
+        let url: Url = Url::parse("https://example.com/page.html").unwrap();
+        let mut session: Session = Session::new(
+            None,
+            None,
+            MonolithOptions {
+                silent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for name in ["old", "new"] {
+            session.add_asset(
+                &url.join(&format!("{name}.png")).unwrap(),
+                &name.as_bytes().to_vec(),
+                "image/png".to_string(),
+                "".to_string(),
+            );
+            session.add_asset(
+                &url.join(&format!("{name}.svg")).unwrap(),
+                &format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\"><g id=\"s\"><text>{name}</text></g></svg>"
+                )
+                .into_bytes(),
+                "image/svg+xml".to_string(),
+                "".to_string(),
+            );
+        }
+
+        // Browsers ignore xlink:href of elements that have href, no matter which one goes first
+        for (html, expected) in [
+            (
+                "<svg><image xlink:href=\"old.png\" href=\"new.png\"/></svg>",
+                "href=\"data:image/png,new\"",
+            ),
+            (
+                "<svg><image href=\"new.png\" xlink:href=\"old.png\"/></svg>",
+                "href=\"data:image/png,new\"",
+            ),
+            (
+                "<svg><filter><feImage xlink:href=\"old.png\" href=\"new.png\"/></filter></svg>",
+                "href=\"data:image/png,new\"",
+            ),
+            (
+                "<svg><use xlink:href=\"old.svg#s\" href=\"new.svg#s\"/></svg>",
+                "<text>new</text>",
+            ),
+            (
+                "<svg><a xlink:href=\"old.html\" href=\"new.html\"></a></svg>",
+                "href=\"https://example.com/new.html\"",
+            ),
+        ] {
+            let dom = html::html_to_dom(html.as_bytes(), "utf-8".to_string());
+            html::walk(&mut session, &url, &dom.document);
+
+            let output = serialized(&dom);
+            assert!(output.contains(expected), "{html} became {output}");
+            assert!(!output.contains("old"), "{html} became {output}");
+        }
+    }
+
+    #[test]
     fn turns_preloaded_stylesheets_into_stylesheets() {
         let url: Url = Url::parse("https://example.com/page.html").unwrap();
         for (html, expected) in [
