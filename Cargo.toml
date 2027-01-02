@@ -108,7 +108,6 @@ gui = [
 ] # Build a GUI executable that includes main() function
 http = ["dep:reqwest"] # Include the built-in blocking HTTP(S) client
 threads = ["dep:rayon"] # Prefetch assets concurrently on a thread pool
-vendored-openssl = [] # Deprecated, being kept as a remnant (probably until 2.15.x/3.x.x)
 
 [lib]
 name = "monolith"
