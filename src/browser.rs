@@ -56,7 +56,7 @@ const DEFAULT_WAIT: u64 = 15;
 const SCROLL_QUIET_PERIOD: Duration = Duration::from_millis(400);
 const SCROLL_STEP_TIMEOUT: Duration = Duration::from_secs(3);
 // Firefox and browsers made out of it, the ones that come with WebDriver BiDi
-const BROWSER_NAMES: [&str; 16] = [
+const BROWSER_NAMES: [&str; 17] = [
     "firefox",
     "firefox-esr",
     "librewolf",
@@ -73,6 +73,7 @@ const BROWSER_NAMES: [&str; 16] = [
     "vivaldi",
     "opera",
     "moli",
+    "blood-browser",
 ];
 // Anything that has these in its name speaks DevTools Protocol, instead of WebDriver BiDi
 const DEVTOOLS_BROWSERS: [&str; 6] = ["brave", "chrome", "chromium", "edge", "opera", "vivaldi"];
@@ -294,6 +295,9 @@ pub(crate) fn render_page_for_session(
     }
     if is_moli(&executable) {
         return Err("page is behind a challenge, and Moli is headless-only".to_string());
+    }
+    if is_blood(&executable) {
+        return Err("page is behind a challenge, and Blood is headless-only".to_string());
     }
     if !has_display() {
         return Err("page is behind a challenge, which takes a display to solve".to_string());
@@ -840,7 +844,7 @@ fn find_browser() -> Result<PathBuf, String> {
         let path = PathBuf::from(path);
         if is_unsupported_browser(&path) {
             return Err(format!(
-                "\"{}\" is not supported, {} has to be based on Firefox or Chromium, or Moli",
+                "\"{}\" is not supported, {} has to be based on Firefox or Chromium, or be Moli or Blood Browser",
                 path.display(),
                 BROWSER_PATH_VARIABLE
             ));
@@ -862,7 +866,7 @@ fn find_browser() -> Result<PathBuf, String> {
     find_browser_in(&directories)
         .or_else(|| find_installed_browsers().into_iter().next())
         .ok_or(format!(
-            "could not find a browser, install Firefox, Chromium, or Moli, or set {} to one",
+            "could not find a browser, install Firefox, Chromium, Moli, or Blood Browser, or set {} to one",
             BROWSER_PATH_VARIABLE
         ))
 }
@@ -875,10 +879,18 @@ pub fn is_moli(path: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("moli"))
 }
 
+/// Tells whether given executable is Blood Browser, a headless-only DevTools browser.
+#[doc(hidden)]
+pub fn is_blood(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().contains("blood-browser"))
+}
+
 /// Tells the two kinds of browsers apart, they speak different languages.
 #[doc(hidden)]
 pub fn uses_devtools(path: &Path) -> bool {
-    if is_moli(path) {
+    if is_moli(path) || is_blood(path) {
         return true;
     }
 
@@ -923,6 +935,56 @@ pub fn devtools_arguments(
     arguments.push("about:blank".into());
 
     arguments
+}
+
+/// Translates standard proxy environment variables into arguments Blood Browser accepts.
+#[doc(hidden)]
+pub fn blood_proxy_arguments(
+    http_proxy: Option<&str>,
+    https_proxy: Option<&str>,
+    no_proxy: Option<&str>,
+) -> Result<Vec<OsString>, String> {
+    let mut arguments = Vec::new();
+    let mut servers = Vec::new();
+    for (scheme, proxy) in [("http", http_proxy), ("https", https_proxy)] {
+        let Some(proxy) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) else {
+            continue;
+        };
+        if proxy.contains('@') {
+            return Err("Blood cannot use a proxy with a username or password, since its arguments are visible to other users".to_string());
+        }
+        servers.push(format!("{}={}", scheme, proxy));
+    }
+    if !servers.is_empty() {
+        arguments.push(format!("--proxy-server={}", servers.join(";")).into());
+    }
+    let mut bypass = Vec::new();
+    let no_proxy = no_proxy.unwrap_or("");
+    for entry in no_proxy.split(|c: char| c == ',' || c.is_whitespace()) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        bypass.push(entry.to_string());
+        let plain = !entry.starts_with('.')
+            && !entry.contains(['*', ':', '/'])
+            && entry.parse::<std::net::Ipv4Addr>().is_err();
+        if plain {
+            bypass.push(format!("*.{}", entry));
+        }
+    }
+    if !bypass.is_empty() {
+        arguments.push(format!("--proxy-bypass-list={}", bypass.join(",")).into());
+    }
+    Ok(arguments)
+}
+
+// Lowercase wins even when empty, mirroring Chromium; uppercase is the fallback.
+fn proxy_from_environment(lower: &str, upper: &str) -> Option<String> {
+    env::var_os(lower)
+        .or_else(|| env::var_os(upper))
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_string_lossy().into_owned())
 }
 
 /// What Moli has to be started with.
@@ -1365,12 +1427,27 @@ impl<'a> Browser<'a> {
         if moli && is_visible {
             return Err("Moli cannot open a visible window".to_string());
         }
+        if is_blood(executable) && is_visible {
+            return Err("Blood cannot open a visible window".to_string());
+        }
         let is_snap = is_snap(executable);
         let color_scheme = choose_color_scheme(options)?;
         let viewport = choose_viewport(options)?;
         let is_js_disabled = choose_js_disabled(options)?;
         let moli_args = if moli {
             Some(moli_arguments(options)?)
+        } else {
+            None
+        };
+        let blood_args = if is_blood(executable) {
+            let http_proxy = proxy_from_environment("http_proxy", "HTTP_PROXY");
+            let https_proxy = proxy_from_environment("https_proxy", "HTTPS_PROXY");
+            let no_proxy = proxy_from_environment("no_proxy", "NO_PROXY");
+            Some(blood_proxy_arguments(
+                http_proxy.as_deref(),
+                https_proxy.as_deref(),
+                no_proxy.as_deref(),
+            )?)
         } else {
             None
         };
@@ -1388,6 +1465,9 @@ impl<'a> Browser<'a> {
                 .map_err(|error| format!("could not create browser profile: {}", error))?;
 
             command.args(devtools_arguments(profile.path(), options, is_visible));
+            if let Some(arguments) = blood_args {
+                command.args(arguments);
+            }
         } else {
             let preferences = profile_preferences(options, color_scheme, is_js_disabled);
             fs::write(profile.path().join("user.js"), preferences)
