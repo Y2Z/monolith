@@ -259,15 +259,17 @@ pub fn set_content_security_policies(dom: &RcDom, policies: &[String]) {
 /// Keeps hashes of what's in elements named by nonce, the way they're about to be saved
 /// (stylesheets may have become STYLE elements, see inline_stylesheets()).
 pub fn hash_named_elements(session: &mut Session, node: &Handle) {
-    if let Some(name) = get_node_name(node)
-        && matches!(name, "script" | "style")
+    // Only scripts can have their source elsewhere, what's in STYLE elements always applies
+    let inline = match get_node_name(node) {
+        Some("script") if get_node_attr(node, script_source_attr(node)).is_none() => {
+            Some(Inline::Script)
+        }
+        Some("style") => Some(Inline::Style),
+        _ => None,
+    };
+    if let Some(inline) = inline
         && get_node_attr(node, "nonce").as_deref() == Some(session.saved_content.nonce.as_str())
-        && get_node_attr(node, script_source_attr(node)).is_none()
     {
-        let inline = match name {
-            "script" => Inline::Script,
-            _ => Inline::Style,
-        };
         session
             .saved_content
             .add_inline(inline, &node_text_content(node));

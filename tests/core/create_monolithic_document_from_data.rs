@@ -52,6 +52,33 @@ mod passing {
         let (result, _, _) = encoding_rs::SHIFT_JIS.decode(&doc.data);
         assert!(result.contains("<style>p{font-family:\"メイリオ\"}</style>"));
     }
+
+    #[test]
+    fn styles_have_no_source_to_look_for() {
+        let policy = |attributes: &str| {
+            let html = format!(
+                "<meta http-equiv=\"Content-Security-Policy\" content=\"style-src 'nonce-a'\">\
+                 <style nonce=\"a\" {attributes}>p{{color:red}}</style>\
+                 <svg><style nonce=\"a\" {attributes}>a{{color:red}}</style></svg>"
+            );
+            let options = MonolithOptions {
+                isolate: true,
+                silent: true,
+                ..Default::default()
+            };
+            let session = Session::new(None, None, options).unwrap();
+            let doc = create_monolithic_document_from_data(session, html.into_bytes(), None, None)
+                .unwrap();
+            let result = String::from_utf8(doc.data).unwrap();
+            let policy = result.split("content=\"style-src ").nth(1).unwrap();
+            policy.split_once('"').unwrap().0.to_string()
+        };
+
+        // Those of the document are allowed by their hashes
+        let expected = policy("");
+        assert_eq!(expected.matches("'sha256-").count(), 2, "{expected}");
+        assert_eq!(policy("src=\"b.css\" href=\"c.css\""), expected);
+    }
 }
 
 #[cfg(test)]
