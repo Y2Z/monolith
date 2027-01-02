@@ -136,6 +136,47 @@ mod passing {
     }
 
     #[test]
+    fn page_that_answers_after_a_round_trip() {
+        let redirect = |url: &str, target: &str| {
+            let mut redirect = entry(url, 302, "", None);
+            redirect["response"]["redirectURL"] = json!(target);
+            redirect
+        };
+
+        let (page, _) = parse_har(
+            &har(vec![
+                redirect("https://a.test/", "https://a.test/login"),
+                redirect("https://a.test/login", "https://sso.test/"),
+                redirect("https://sso.test/", "https://a.test/"),
+                entry("https://a.test/", 200, "text/html", Some("<p>one")),
+            ]),
+            Some("https://a.test/"),
+        )
+        .unwrap();
+
+        assert_eq!(page.html, "<p>one");
+    }
+
+    #[test]
+    fn page_that_redirects_later_on() {
+        let mut redirect = entry("https://a.test/", 302, "", None);
+        redirect["response"]["redirectURL"] = json!("https://a.test/bye");
+
+        let (page, _) = parse_har(
+            &har(vec![
+                entry("https://a.test/", 200, "text/html", Some("<p>one")),
+                redirect,
+                entry("https://a.test/bye", 200, "text/html", Some("<p>bye")),
+            ]),
+            Some("https://a.test/"),
+        )
+        .unwrap();
+
+        assert_eq!(page.url, "https://a.test/");
+        assert_eq!(page.html, "<p>one");
+    }
+
+    #[test]
     fn headers_say_what_text_has_become() {
         let mut page = entry(
             "https://a.test/",
