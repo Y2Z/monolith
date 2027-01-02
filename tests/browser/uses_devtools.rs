@@ -31,6 +31,16 @@ mod passing {
         assert!(uses_devtools(Path::new("/usr/local/bin/Moli")));
         assert!(uses_devtools(Path::new("moli.exe")));
     }
+
+    #[test]
+    fn blood() {
+        assert!(uses_devtools(Path::new(
+            "/home/user/.local/bin/blood-browser"
+        )));
+        assert!(uses_devtools(Path::new("/usr/local/bin/Blood-Browser")));
+        assert!(uses_devtools(Path::new("blood-browser.exe")));
+        assert!(uses_devtools(Path::new("/tmp/blood-browser-linux-x64")));
+    }
 }
 
 //  ███████╗ █████╗ ██╗██╗     ██╗███╗   ██╗ ██████╗
@@ -56,5 +66,6 @@ mod failing {
     fn directories_do_not_matter() {
         assert!(!uses_devtools(Path::new("/opt/chrome/firefox")));
         assert!(!uses_devtools(Path::new("/opt/moli/firefox")));
+        assert!(!uses_devtools(Path::new("/opt/blood-browser/firefox")));
     }
 }
