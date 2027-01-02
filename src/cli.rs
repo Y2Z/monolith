@@ -9,7 +9,6 @@ use std::thread;
 #[cfg(feature = "gui")]
 use clap::CommandFactory;
 use clap::Parser;
-use tempfile::{Builder, NamedTempFile};
 
 use crate::config;
 
@@ -551,27 +550,17 @@ pub(crate) fn run() {
         exit("several documents can't all go to STDOUT, they can as WARC");
     }
 
-    // Set up cache (attempt to create temporary file)
-    let temp_cache_file: Option<NamedTempFile> = Builder::new().prefix("monolith-").tempfile().ok();
-    let mut cache = Cache::new(
-        CACHE_ASSET_FILE_SIZE_THRESHOLD,
-        temp_cache_file
-            .as_ref()
-            .map(|temp_cache_file| temp_cache_file.path().display().to_string()),
-    );
+    // Set up cache backed by an anonymous temporary file (removed automatically by the OS)
+    let cache = match tempfile::tempfile() {
+        Ok(file) => Cache::from_file(CACHE_ASSET_FILE_SIZE_THRESHOLD, file),
+        Err(_) => Cache::new(CACHE_ASSET_FILE_SIZE_THRESHOLD, None),
+    };
 
-    // Clean up if interrupted, none of what's been retrieved is supposed to stay behind
-    let cache_file_path = temp_cache_file
-        .as_ref()
-        .map(|file| file.path().to_path_buf());
-    let _ = ctrlc::set_handler(move || {
+    let _ = ctrlc::set_handler(|| {
         // Shutting the browser down makes whatever it's doing fail, that's not what to report
         INTERRUPTED.store(true, Ordering::SeqCst);
         #[cfg(feature = "browser")]
         browser::shut_down();
-        if let Some(path) = &cache_file_path {
-            let _ = fs::remove_file(path);
-        }
         process::exit(INTERRUPTED_EXIT_CODE);
     });
     let concurrency = targets.len().clamp(1, DEFAULT_TARGET_CONCURRENCY);
@@ -874,12 +863,8 @@ pub(crate) fn run() {
         }
     }
 
-    // Shred and close the cache database before removing the temp file
-    cache.destroy_database_file();
-    drop(cache);
-
     // Exiting doesn't run destructors
-    drop(temp_cache_file);
+    drop(cache);
 
     exit_with(exit_code);
 }

@@ -6,7 +6,7 @@ use std::process::{self, Command};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread;
 use std::time::Duration;
@@ -14,7 +14,6 @@ use std::time::Duration;
 use directories::UserDirs;
 use eframe::egui;
 use encoding_rs::Encoding;
-use tempfile::{Builder, NamedTempFile};
 
 #[cfg(feature = "browser")]
 use monolith::browser;
@@ -1291,21 +1290,9 @@ impl MonolithApp {
     }
 }
 
-// Temporary file of the document being saved, gets deleted if the program exits before that's done
-static TEMP_CACHE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-fn temp_cache_path() -> MutexGuard<'static, Option<PathBuf>> {
-    TEMP_CACHE_PATH
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 fn clean_up() {
     #[cfg(feature = "browser")]
     browser::shut_down();
-    if let Some(path) = temp_cache_path().take() {
-        let _ = fs::remove_file(path);
-    }
 }
 
 pub(crate) fn run(config: Config, initial_archives: Vec<String>) -> eframe::Result {
@@ -2029,18 +2016,11 @@ impl MonolithApp {
                     .unwrap_or_else(|| Arc::clone(&cancel))
             };
 
-            // Set up cache (attempt to create temporary file)
-            let temp_cache_file: Option<NamedTempFile> =
-                Builder::new().prefix("monolith-").tempfile().ok();
-            *temp_cache_path() = temp_cache_file
-                .as_ref()
-                .map(|file| file.path().to_path_buf());
-            let mut cache = Cache::new(
-                CACHE_ASSET_FILE_SIZE_THRESHOLD,
-                temp_cache_file
-                    .as_ref()
-                    .map(|file| file.path().display().to_string()),
-            );
+            // Set up cache backed by an anonymous temporary file (removed automatically by the OS)
+            let cache = match tempfile::tempfile() {
+                Ok(file) => Cache::from_file(CACHE_ASSET_FILE_SIZE_THRESHOLD, file),
+                Err(_) => Cache::new(CACHE_ASSET_FILE_SIZE_THRESHOLD, None),
+            };
 
             let mut cookies: Option<Vec<Cookie>> = None;
             let mut prep_error: Option<String> = None;
@@ -2457,11 +2437,8 @@ impl MonolithApp {
                 }
             }
 
-            // The sessions are gone by now; shred and close the cache database before unlinking
-            cache.destroy_database_file();
+            // The sessions are gone by now; closing the cache releases its anonymous temp file
             drop(cache);
-            drop(temp_cache_file);
-            *temp_cache_path() = None;
 
             // Wake the UI up to find out it's all done (there's no one to send anything to now)
             drop(tx);

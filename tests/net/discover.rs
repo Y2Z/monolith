@@ -287,13 +287,13 @@ mod passing {
         let mut session = Session::new(None, None, options).unwrap();
         session.add_asset(
             &html_assets[0].url,
-            &css.as_bytes().to_vec(),
+            css.as_bytes(),
             "text/css".to_string(),
             "utf-8".to_string(),
         );
         session.add_asset(
             &css_assets[0].url,
-            &b"\x89PNG\r\n\x1a\n".to_vec(),
+            b"\x89PNG\r\n\x1a\n",
             "image/png".to_string(),
             "".to_string(),
         );

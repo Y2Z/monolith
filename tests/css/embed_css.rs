@@ -834,7 +834,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &url,
-            &self_importing.as_bytes().to_vec(),
+            self_importing.as_bytes(),
             "text/css".to_string(),
             "".to_string(),
         );
@@ -862,13 +862,13 @@ mod passing {
         .unwrap();
         session.add_asset(
             &url_b,
-            &b"@import \"a.css\";.b{color:blue}".to_vec(),
+            b"@import \"a.css\";.b{color:blue}",
             "text/css".to_string(),
             "".to_string(),
         );
         session.add_asset(
             &url_a,
-            &b"@import \"b.css\";.a{color:red}".to_vec(),
+            b"@import \"b.css\";.a{color:red}",
             "text/css".to_string(),
             "".to_string(),
         );
@@ -895,7 +895,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &stylesheet_url,
-            &b".shared{color:green}".to_vec(),
+            b".shared{color:green}",
             "text/css".to_string(),
             "".to_string(),
         );
@@ -1004,7 +1004,7 @@ mod passing {
         ] {
             session.add_asset(
                 &document_url.join(path).unwrap(),
-                &body.to_vec(),
+                body,
                 media_type.to_string(),
                 String::new(),
             );
@@ -1057,7 +1057,7 @@ mod passing {
             ] {
                 session.add_asset(
                     &document_url.join(path).unwrap(),
-                    &body.as_bytes().to_vec(),
+                    body.as_bytes(),
                     media_type.to_string(),
                     String::new(),
                 );
@@ -1087,7 +1087,7 @@ mod passing {
         .unwrap();
         session.add_asset(
             &document_url.join("font.woff").unwrap(),
-            &b"WOFF1".to_vec(),
+            b"WOFF1",
             "font/woff".to_string(),
             String::new(),
         );
@@ -1121,7 +1121,7 @@ mod passing {
         ] {
             session.add_asset(
                 &document_url.join(path).unwrap(),
-                &body.to_vec(),
+                body,
                 media_type.to_string(),
                 String::new(),
             );

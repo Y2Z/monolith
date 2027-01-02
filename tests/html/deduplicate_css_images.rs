@@ -29,7 +29,7 @@ mod passing {
         for (path, media_type, body) in assets {
             session.add_asset(
                 &base.join(path).unwrap(),
-                &body.to_vec(),
+                body,
                 (*media_type).to_string(),
                 String::new(),
             );

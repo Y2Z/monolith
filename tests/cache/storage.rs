@@ -119,12 +119,11 @@ mod passing {
 
     #[cfg(feature = "disk-cache")]
     #[test]
-    fn stores_large_assets_on_disk_and_shreds_on_destroy() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let path = file.path().to_path_buf();
-        let mut cache = Cache::new(4, Some(path.display().to_string()));
+    fn stores_large_assets_in_anonymous_temp_file() {
+        let file = tempfile::tempfile().unwrap();
+        let mut cache = Cache::from_file(4, file);
 
-        // Small asset stays in memory; large asset goes to disk
+        // Small asset stays in memory; large asset goes to the on-disk database
         cache.set(
             "https://a.test/small",
             b"abc",
@@ -136,10 +135,6 @@ mod passing {
             &[7; 10_000],
             "application/octet-stream".to_string(),
             "".to_string(),
-        );
-        cache.set_policy(
-            "https://a.test/large",
-            Some("default-src 'none'".to_string()),
         );
 
         assert_eq!(cache.get("https://a.test/small").unwrap().0, b"abc");
@@ -156,17 +151,23 @@ mod passing {
             "utf-8".to_string(),
         );
         assert_eq!(cache.get("https://a.test/large").unwrap().0, b"xy");
+    }
 
-        cache.destroy_database_file();
+    #[cfg(feature = "disk-cache")]
+    #[test]
+    fn stores_large_assets_at_explicit_path() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut cache = Cache::new(4, Some(file.path().display().to_string()));
+        cache.set(
+            "https://a.test/large",
+            &[5; 10_000],
+            "application/octet-stream".to_string(),
+            "".to_string(),
+        );
 
-        assert!(!cache.contains_key("https://a.test/small"));
-        assert!(!cache.contains_key("https://a.test/large"));
-        assert_eq!(cache.get("https://a.test/large"), Err(CacheError::NotFound));
-        assert_eq!(cache.policy("https://a.test/large"), None);
-
-        // Database file has been overwritten with zeroes
-        let on_disk = std::fs::read(&path).unwrap();
-        assert!(!on_disk.is_empty());
-        assert!(on_disk.iter().all(|&byte| byte == 0));
+        assert_eq!(
+            cache.get("https://a.test/large").unwrap().0,
+            vec![5; 10_000]
+        );
     }
 }
