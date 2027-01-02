@@ -2035,7 +2035,7 @@ impl MonolithApp {
             *temp_cache_path() = temp_cache_file
                 .as_ref()
                 .map(|file| file.path().to_path_buf());
-            let cache = Cache::new(
+            let mut cache = Cache::new(
                 CACHE_ASSET_FILE_SIZE_THRESHOLD,
                 temp_cache_file
                     .as_ref()
@@ -2457,10 +2457,11 @@ impl MonolithApp {
                 }
             }
 
-            // The sessions (and the cache database) are gone by now,
-            // so dropping the temp file removes the database from disk
+            // The sessions are gone by now; shred and close the cache database before unlinking
+            cache.destroy_database_file();
             drop(cache);
             drop(temp_cache_file);
+            *temp_cache_path() = None;
 
             // Wake the UI up to find out it's all done (there's no one to send anything to now)
             drop(tx);

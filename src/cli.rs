@@ -437,30 +437,6 @@ pub(crate) fn run() {
     }
     let raw_headers = cfg.headers.unwrap_or_default();
 
-    // Set up cache (attempt to create temporary file)
-    let temp_cache_file: Option<NamedTempFile> = Builder::new().prefix("monolith-").tempfile().ok();
-    let cache = Some(Cache::new(
-        CACHE_ASSET_FILE_SIZE_THRESHOLD,
-        temp_cache_file
-            .as_ref()
-            .map(|temp_cache_file| temp_cache_file.path().display().to_string()),
-    ));
-
-    // Clean up if interrupted, none of what's been retrieved is supposed to stay behind
-    let cache_file_path = temp_cache_file
-        .as_ref()
-        .map(|file| file.path().to_path_buf());
-    let _ = ctrlc::set_handler(move || {
-        // Shutting the browser down makes whatever it's doing fail, that's not what to report
-        INTERRUPTED.store(true, Ordering::SeqCst);
-        #[cfg(feature = "browser")]
-        browser::shut_down();
-        if let Some(path) = &cache_file_path {
-            let _ = fs::remove_file(path);
-        }
-        process::exit(INTERRUPTED_EXIT_CODE);
-    });
-
     // Read and parse cookie file
     let mut cookies: Option<Vec<Cookie>> = None;
     if let Some(opt_cookie_file) = cookie_file_path.clone() {
@@ -476,7 +452,6 @@ pub(crate) fn run() {
                             opt_cookie_file
                         ));
                     }
-                    drop(temp_cache_file);
                     exit_with(1);
                 }
             },
@@ -487,7 +462,6 @@ pub(crate) fn run() {
                         opt_cookie_file
                     ));
                 }
-                drop(temp_cache_file);
                 exit_with(1);
             }
         }
@@ -502,39 +476,32 @@ pub(crate) fn run() {
             }
         }
     };
-    let exit = |message: &str, temp_cache_file: Option<NamedTempFile>| -> ! {
+    let exit = |message: &str| -> ! {
         if !silent {
             print_error_message(&format!("Error: {}", message));
         }
-        drop(temp_cache_file);
         exit_with(1);
     };
 
     // The option is always there, builds that can't do what it asks for say so
     if browser_enabled && cfg!(not(feature = "browser")) {
-        exit(
-            "this build of monolith has no browser support",
-            temp_cache_file,
-        );
+        exit("this build of monolith has no browser support");
     }
     if options.whitelist_domains && options.domains.is_none() {
-        exit(
-            "--whitelist requires at least one domain (via -d/--domain or domains in config)",
-            temp_cache_file,
-        );
+        exit("--whitelist requires at least one domain (via -d/--domain or domains in config)");
     }
     for raw_header in &raw_headers {
         match parse_header(raw_header) {
             Ok(header) => options.headers.push(header),
-            Err(error) => exit(&error, temp_cache_file),
+            Err(error) => exit(&error),
         }
     }
     let stdin_count = cli.targets.iter().filter(|target| *target == "-").count();
     if browser_enabled && stdin_count > 0 {
-        exit("browser can't be used with STDIN", temp_cache_file);
+        exit("browser can't be used with STDIN");
     }
     if stdin_count > 1 {
-        exit("STDIN can only be read once", temp_cache_file);
+        exit("STDIN can only be read once");
     }
 
     // Archives are all there is to work with, if there are any
@@ -542,28 +509,19 @@ pub(crate) fn run() {
     for path in &cli.archives {
         match fs::read(path) {
             Ok(data) => archives.push(data),
-            Err(error) => exit(
-                &format!("could not read archive {}: {}", path, error),
-                temp_cache_file,
-            ),
+            Err(error) => exit(&format!("could not read archive {}: {}", path, error)),
         }
     }
     let archives = match read_archives(archives) {
         Ok(archives) => archives,
-        Err(error) => exit(&error.to_string(), temp_cache_file),
+        Err(error) => exit(&error.to_string()),
     };
     if !archives.is_empty() {
         if browser_enabled {
-            exit(
-                "browser would go online, archives are all there is with -a",
-                temp_cache_file,
-            );
+            exit("browser would go online, archives are all there is with -a");
         }
         if stdin_count > 0 {
-            exit(
-                "targets are URLs of pages in archives with -a, STDIN can't be one",
-                temp_cache_file,
-            );
+            exit("targets are URLs of pages in archives with -a, STDIN can't be one");
         }
     }
 
@@ -589,11 +547,38 @@ pub(crate) fn run() {
         Some(destination) => destination,
         None => DEFAULT_OUTPUT.to_string(),
     };
+    if targets.len() > 1 && !output_format.is_warc() && is_stdout(&destination) {
+        exit("several documents can't all go to STDOUT, they can as WARC");
+    }
+
+    // Set up cache (attempt to create temporary file)
+    let temp_cache_file: Option<NamedTempFile> = Builder::new().prefix("monolith-").tempfile().ok();
+    let mut cache = Cache::new(
+        CACHE_ASSET_FILE_SIZE_THRESHOLD,
+        temp_cache_file
+            .as_ref()
+            .map(|temp_cache_file| temp_cache_file.path().display().to_string()),
+    );
+
+    // Clean up if interrupted, none of what's been retrieved is supposed to stay behind
+    let cache_file_path = temp_cache_file
+        .as_ref()
+        .map(|file| file.path().to_path_buf());
+    let _ = ctrlc::set_handler(move || {
+        // Shutting the browser down makes whatever it's doing fail, that's not what to report
+        INTERRUPTED.store(true, Ordering::SeqCst);
+        #[cfg(feature = "browser")]
+        browser::shut_down();
+        if let Some(path) = &cache_file_path {
+            let _ = fs::remove_file(path);
+        }
+        process::exit(INTERRUPTED_EXIT_CODE);
+    });
     let concurrency = targets.len().clamp(1, DEFAULT_TARGET_CONCURRENCY);
     options.threads = scaled_session_threads(options.threads, concurrency);
     let stdin_data: Option<Vec<u8>> = (stdin_count > 0).then(read_stdin);
     let new_session = || -> Result<Session, monolith::core::MonolithError> {
-        let mut session = Session::new(cache.clone(), cookies.clone(), options.clone())?;
+        let mut session = Session::new(Some(cache.clone()), cookies.clone(), options.clone())?;
         if !archives.is_empty() {
             session.use_archives(&archives);
         }
@@ -719,11 +704,6 @@ pub(crate) fn run() {
                 exit_code = 1;
             }
         }
-    } else if is_stdout(&destination) {
-        exit(
-            "several documents can't all go to STDOUT, they can as WARC",
-            temp_cache_file,
-        );
     } else if !interlink {
         // Save all targets in a single parallel pass (one per hostname) without probing upfront
         let scheduled: Vec<(Option<String>, &String)> = targets
@@ -894,9 +874,9 @@ pub(crate) fn run() {
         }
     }
 
-    // TODO: bring this back
-    // Clean up (shred database file)
-    //cache.unwrap().destroy_database_file();
+    // Shred and close the cache database before removing the temp file
+    cache.destroy_database_file();
+    drop(cache);
 
     // Exiting doesn't run destructors
     drop(temp_cache_file);
